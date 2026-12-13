@@ -302,6 +302,14 @@ fn read_default_model_from(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Returns true for transient Windows NTFS sharing/delete-pending errors
+/// observed when a file is atomically replaced while another reader or writer
+/// briefly holds a handle to it.
+#[cfg(windows)]
+pub(crate) fn is_transient_windows_fs_contention(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 pub(crate) fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -334,6 +342,29 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> io::Resul
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(windows)]
+        {
+            let mut last_err = None;
+            for attempt in 0..20u32 {
+                match fs::rename(&temporary, path) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err) if is_transient_windows_fs_contention(&err) => {
+                        last_err = Some(err);
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            u64::from(attempt + 1).min(10) * 2,
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        #[cfg(not(windows))]
         fs::rename(&temporary, path)?;
         #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;

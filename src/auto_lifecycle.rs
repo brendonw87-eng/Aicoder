@@ -15,6 +15,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -3194,14 +3195,53 @@ pub fn load_workspace_state_with_fallback(
     (PersistedAutoState::default(), None)
 }
 
+fn open_workspace_state_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..20u32 {
+            match fs::File::open(path) {
+                Ok(file) => return Ok(file),
+                Err(err) if config::is_transient_windows_fs_contention(&err) => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        u64::from(attempt + 1).min(10) * 2,
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("could not open workspace state file")))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path)
+    }
+}
+
 /// Loads persisted Auto Mode state for a workspace, returning clean default + warning on corruption.
 pub fn load_workspace_state(
     agent_dir: &Path,
     workspace_root: &Path,
 ) -> (PersistedAutoState, Option<String>) {
     let path = workspace_state_path(agent_dir, workspace_root);
-    let Ok(meta) = fs::metadata(&path) else {
-        return (PersistedAutoState::default(), None);
+    let file = match open_workspace_state_file(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return (PersistedAutoState::default(), None);
+        }
+        Err(_) => {
+            return (
+                PersistedAutoState::default(),
+                Some(format!("Could not read Auto Mode state {}", path.display())),
+            );
+        }
+    };
+    let Ok(meta) = file.metadata() else {
+        return (
+            PersistedAutoState::default(),
+            Some(format!("Could not read Auto Mode state {}", path.display())),
+        );
     };
     if meta.len() > MAX_STATE_FILE_BYTES as u64 {
         return (
@@ -3212,12 +3252,26 @@ pub fn load_workspace_state(
             )),
         );
     }
-    let Ok(bytes) = fs::read(&path) else {
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if file
+        .take(MAX_STATE_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return (
             PersistedAutoState::default(),
             Some(format!("Could not read Auto Mode state {}", path.display())),
         );
-    };
+    }
+    if bytes.len() > MAX_STATE_FILE_BYTES {
+        return (
+            PersistedAutoState::default(),
+            Some(format!(
+                "Auto Mode state {} exceeded {MAX_STATE_FILE_BYTES} bytes; started fresh",
+                path.display()
+            )),
+        );
+    }
     match serde_json::from_slice::<PersistedAutoState>(&bytes) {
         Ok(mut state) => {
             if state.schema_version > 1 {
@@ -8791,7 +8845,7 @@ mod tests {
                     let (read_back, read_warn) = load_workspace_state(&ad, &wdir);
                     assert!(
                         read_warn.is_none(),
-                        "concurrent atomic save must never produce corrupt JSON"
+                        "concurrent atomic save must never produce corrupt JSON (got {read_warn:?})"
                     );
                     assert_eq!(read_back.phase, LifecyclePhase::Implementation);
                 }
