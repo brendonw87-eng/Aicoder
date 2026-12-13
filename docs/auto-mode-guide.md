@@ -1,9 +1,9 @@
 # GoshCoder Intelligent Auto Mode — Practical User Guide
 
-**Applies to:** GoshCoder `2.3.3`  
+**Applies to:** GoshCoder `2.3.4`  
 **Default state:** Disabled (`Manual` mode — zero Jev API calls, no Auto Mode sidebar rows, no active orchestration loop).
 
-This guide walks you step by step from a fresh install to safe initial evaluation, Full Auto operation, the persistent **Engineering Team** sidebar and 25-state waiting taxonomy, autonomous hardening continuation and deterministic hardening completion, long-running background verification monitoring, complete mandatory advisor feedback and bounded revisions, truthful live-vs-persisted CLI status and separated accounting scopes, recovery/troubleshooting (including recovering existing `2.3.1` and `2.3.2` sessions), Tiered AI Engineering methodology, live-provider acceptance testing, and GoshDOS orchestration readiness. Every command, flag, and JSON key in this guide matches the exact `2.3.3` Rust implementation.
+This guide walks you step by step from a fresh install to safe initial evaluation, Full Auto operation, the persistent model-first **Engineering Team** sidebar, compact **Provider Usage** visibility, and 25-state waiting taxonomy, safe in-mission profile reassignment (`/auto profile reapply`) with audit-independence protection and configurable rate-limit recovery, anti-audit-loop scheduling and Ralph resumption, autonomous hardening continuation and deterministic hardening completion, long-running background verification monitoring, complete mandatory advisor feedback and bounded revisions, truthful live-vs-persisted CLI status and separated accounting scopes, recovery/troubleshooting (including replacing Neon with Astra in existing GoshDOS sessions and recovering `2.3.1`/`2.3.2`/`2.3.3` sessions), Tiered AI Engineering methodology, live-provider acceptance testing, and GoshDOS orchestration readiness. Every command, flag, and JSON key in this guide matches the exact `2.3.4` Rust implementation.
 
 For the exhaustive schema and security reference, see [docs/reference.md](reference.md#intelligent-auto-mode-typesafe-jev). For coding agents, Advisor/Arbitrator basics, and usage/allowance tables, see [docs/guide.md](guide.md).
 

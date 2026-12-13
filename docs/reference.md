@@ -3038,16 +3038,21 @@ assumes the answer.
 ## Intelligent Auto Mode (TypeSafe Jev)
 
 **GoshCoder Auto Mode** (added in `2.3.0`, audited in `2.3.1`, hardened in
-`2.3.2`, and upgraded for non-blocking live observability, autonomous hardening
+`2.3.2`, upgraded for non-blocking live observability, autonomous hardening
 continuation, deterministic completion, and complete advisor feedback in
-`2.3.3`; disabled by default) is an optional engineering lifecycle orchestration
+`2.3.3`, and enhanced in `2.3.4` with compact **Provider Usage** visibility,
+model-first coding-agent identity resolution, safe in-mission profile
+reassignment, anti-audit-loop scheduling, and configurable rate-limit recovery;
+disabled by default) is an optional engineering lifecycle orchestration
 system backed by the actual **TypeSafe Jev** structured decision model
 (`src/decision.rs`, `src/auto_config.rs`, `src/summarizer.rs`,
 `src/auto_lifecycle.rs`, `src/auto_runtime.rs`, `src/auto_ui.rs`,
-`src/activity.rs`, `src/background.rs`). For a step-by-step setup walkthrough,
-validated Windows PowerShell script, Engineering Team sidebar guide, Tiered AI
-Engineering methodology, `2.3.1`/`2.3.2` session recovery commands,
-live-provider acceptance checklist, and GoshDOS readiness assessment, see
+`src/activity.rs`, `src/background.rs`, `src/provider_usage.rs`). For a
+step-by-step setup walkthrough, validated Windows PowerShell script,
+Engineering Team & Provider Usage sidebar guide, safe Neon-to-Astra profile
+reassignment commands, Tiered AI Engineering methodology,
+`2.3.1`/`2.3.2`/`2.3.3` session recovery commands, live-provider acceptance
+checklist, and GoshDOS readiness assessment, see
 [docs/auto-mode-guide.md](auto-mode-guide.md).
 
 ### Responsibilities and boundaries
