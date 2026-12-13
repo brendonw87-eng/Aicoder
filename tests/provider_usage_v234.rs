@@ -800,112 +800,217 @@ fn pty_interactive_tui_displays_provider_usage_and_preserves_responsiveness_acro
     .expect("seed persisted state");
 
     let py = r#"
-import os, pty, select, signal, struct, fcntl, termios, time, sys, re
+import errno, os, pty, select, signal, struct, fcntl, termios, time, sys, re, traceback
 
 bin_path = sys.argv[1]
 workdir = sys.argv[2]
 agent_dir = sys.argv[3]
 home_dir = sys.argv[4]
 
-def set_winsize(fd, rows, cols):
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-
-pid, master = pty.fork()
-if pid == 0:
-    os.chdir(workdir)
-    set_winsize(0, 50, 160)
-    env = dict(os.environ)
-    env["HOME"] = home_dir
-    env["GOSHCODER_AGENT_DIR"] = agent_dir
-    env["TERM"] = "xterm-256color"
-    env["OPENROUTER_API_KEY"] = "sk-or-v234-pty"
-    env["OMNIROUTE_API_KEY"] = "sk-omni-v234-pty"
-    env.pop("NO_COLOR", None)
-    os.execvpe(bin_path, [bin_path, "-no-session", "-model", "omni/google/gemini-neon"], env)
-
-def drain(dur, until=None):
-    out = bytearray()
-    replied_da = False
-    end = time.monotonic() + dur
-    while time.monotonic() < end:
-        r, _, _ = select.select([master], [], [], max(0.01, end - time.monotonic()))
-        if r:
-            try:
-                chunk = os.read(master, 65536)
-                if not chunk:
-                    break
-                out.extend(chunk)
-                if not replied_da and b"\x1b[c" in out:
-                    replied_da = True
-                    os.write(master, b"\x1b[?1;2c")
-                if until and until in plain(out.decode("utf-8", errors="replace")):
-                    break
-            except OSError:
-                break
-    return out.decode("utf-8", errors="replace")
-
 ansi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 def plain(s):
     return ansi.sub("", s)
 
-set_winsize(master, 50, 160)
-os.kill(pid, signal.SIGWINCH)
-buf = drain(4.0, until="PROVIDER USAGE")
-buf += drain(0.25)
-p = plain(buf)
-assert "ENGINEERING TEAM" in p, f"missing ENGINEERING TEAM in 160x50 (len={len(buf)}):\n{p[-2000:]}"
-assert "PROVIDER USAGE" in p, f"missing PROVIDER USAGE in 160x50:\n{p[-2000:]}"
-assert "OpenRouter" in p, f"missing OpenRouter in 160x50:\n{p[-2000:]}"
-assert "91.54" in p and "$100" in p, f"missing task budget $91.54/$100 in 160x50:\n{p[-2000:]}"
-assert "Allowance unavailable" in p, f"unpolled coding agents must honestly say Allowance unavailable:\n{p[-2000:]}"
+def set_winsize(fd, rows, cols):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
-# Measure real keypress latency across resize sweep + F2 toggle
-latencies = []
-for (rows, cols) in [(24, 80), (30, 100), (40, 120), (60, 200), (50, 160)]:
-    set_winsize(master, rows, cols)
-    os.kill(pid, signal.SIGWINCH)
-    chunk = drain(0.25)
-    assert len(chunk) > 0, f"no redraw on resize {cols}x{rows}"
+step = "fork"
+pid = -1
+master = -1
+history = bytearray()
+replied_da = False
+eof_seen = False
 
-# Toggle Expanded (F2 = ESC O Q), measure time to first redraw byte
-t0 = time.monotonic()
-os.write(master, b"\x1bOQ")
-r, _, _ = select.select([master], [], [], 1.0)
-assert r, "no response to F2"
-latencies.append((time.monotonic() - t0) * 1000.0)
-exp = plain(drain(0.35))
-assert "expanded role details" in exp or "▾" in exp, f"F2 expanded failed:\n{exp[-1500:]}"
+def cleanup_child():
+    global pid, master
+    if pid > 0:
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == 0:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        except ProcessLookupError:
+            pass
+        pid = -1
+    if master >= 0:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        master = -1
 
-# Focus sidebar (F3 = ESC O R), jump to End (ESC[F) -> reaches Provider Usage, then Enter to fold!
-os.write(master, b"\x1bOR")
-drain(0.2)
-os.write(master, b"\x1b[F")
-scrolled = plain(drain(0.4))
-assert "Provider Usage" in scrolled or "Known task spend" in scrolled or "Remaining" in scrolled, f"F3+End failed to reach Provider Usage:\n{scrolled[-1500:]}"
-os.write(master, b"\r")
-folded = plain(drain(0.25))
-assert "▸" in folded or len(folded) > 0, "Enter fold produced no redraw"
-os.write(master, b"\x1b")  # Esc unfocuses sidebar
-drain(0.15)
+def on_timeout(signum, frame):
+    tail = plain(history.decode("utf-8", errors="replace"))[-1500:]
+    sys.stderr.write(f"\nPTY HARNESS TIMEOUT at step={step!r} eof={eof_seen}\n")
+    traceback.print_stack(frame, file=sys.stderr)
+    sys.stderr.write(f"\n--- PTY TAIL ---\n{tail}\n")
+    sys.stderr.flush()
+    cleanup_child()
+    os._exit(124)
 
-# Clean exit: Ctrl+C twice
-os.write(master, b"\x03")
-time.sleep(0.1)
-os.write(master, b"\x03")
-deadline = time.monotonic() + 5.0
-exited = False
-while time.monotonic() < deadline:
-    wpid, status = os.waitpid(pid, os.WNOHANG)
-    if wpid == pid:
-        exited = True
-        break
-    time.sleep(0.05)
-if not exited:
-    os.kill(pid, signal.SIGKILL)
-    os.waitpid(pid, 0)
-    raise AssertionError("goshcoder did not exit cleanly on Ctrl+C")
-os.close(master)
-print(f"OK pty latency_ms={latencies[0]:.1f}")
+signal.signal(signal.SIGALRM, on_timeout)
+signal.alarm(25)
+
+pid, master = pty.fork()
+if pid == 0:
+    try:
+        os.chdir(workdir)
+        set_winsize(0, 50, 160)
+        env = dict(os.environ)
+        env["HOME"] = home_dir
+        env["GOSHCODER_AGENT_DIR"] = agent_dir
+        env["TERM"] = "xterm-256color"
+        env["OPENROUTER_API_KEY"] = "sk-or-v234-pty"
+        env["OMNIROUTE_API_KEY"] = "sk-omni-v234-pty"
+        env.pop("NO_COLOR", None)
+        os.execvpe(bin_path, [bin_path, "-no-session", "-model", "omni/google/gemini-neon"], env)
+    except BaseException:
+        traceback.print_exc()
+        os._exit(127)
+
+# macOS PTYs have a small (~1 KiB) tty buffer and blocking reads/writes can deadlock
+# if the child blocks flushing a large Ratatui frame while the parent stops draining.
+os.set_blocking(master, False)
+
+def read_available(out):
+    global replied_da, eof_seen
+    got = 0
+    while True:
+        try:
+            chunk = os.read(master, 65536)
+        except BlockingIOError:
+            break
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                break
+            eof_seen = True
+            break
+        if not chunk:
+            eof_seen = True
+            break
+        out.extend(chunk)
+        history.extend(chunk)
+        got += len(chunk)
+        if not replied_da and b"\x1b[c" in history:
+            replied_da = True
+            write_pty(b"\x1b[?1;2c", out)
+    return got
+
+def write_pty(data, sink=None):
+    view = memoryview(data)
+    written = 0
+    deadline = time.monotonic() + 2.0
+    while written < len(view) and time.monotonic() < deadline:
+        if sink is not None:
+            read_available(sink)
+        try:
+            n = os.write(master, view[written:])
+            if n > 0:
+                written += n
+                continue
+        except BlockingIOError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                break
+        _, w, _ = select.select([master], [master], [], 0.05)
+        if sink is not None:
+            read_available(sink)
+        if not w:
+            continue
+    return written
+
+def drain(dur, until=None, quiet=0.06):
+    out = bytearray()
+    end = time.monotonic() + dur
+    matched_at = None
+    while time.monotonic() < end and not eof_seen:
+        rem = max(0.005, end - time.monotonic())
+        if matched_at is not None:
+            rem = min(rem, max(0.005, matched_at + quiet - time.monotonic()))
+            if time.monotonic() >= matched_at + quiet:
+                break
+        r, _, _ = select.select([master], [], [], rem)
+        if r:
+            got = read_available(out)
+            if got > 0 and until and matched_at is None:
+                if until in plain(out.decode("utf-8", errors="replace")):
+                    matched_at = time.monotonic()
+    return out.decode("utf-8", errors="replace")
+
+try:
+    step = "initial_render"
+    set_winsize(master, 50, 160)
+    try:
+        os.kill(pid, signal.SIGWINCH)
+    except ProcessLookupError:
+        pass
+    buf = drain(6.0, until="PROVIDER USAGE", quiet=0.15)
+    buf += drain(0.20)
+    p = plain(buf)
+    assert "ENGINEERING TEAM" in p, f"missing ENGINEERING TEAM in 160x50 (len={len(buf)}):\n{p[-2000:]}"
+    assert "PROVIDER USAGE" in p, f"missing PROVIDER USAGE in 160x50:\n{p[-2000:]}"
+    assert "OpenRouter" in p, f"missing OpenRouter in 160x50:\n{p[-2000:]}"
+    assert "91.54" in p and "$100" in p, f"missing task budget $91.54/$100 in 160x50:\n{p[-2000:]}"
+    assert "Allowance unavailable" in p, f"unpolled coding agents must honestly say Allowance unavailable:\n{p[-2000:]}"
+
+    # Measure real keypress latency across resize sweep + F2 toggle
+    latencies = []
+    for (rows, cols) in [(24, 80), (30, 100), (40, 120), (60, 200), (50, 160)]:
+        step = f"resize_{cols}x{rows}"
+        set_winsize(master, rows, cols)
+        try:
+            os.kill(pid, signal.SIGWINCH)
+        except ProcessLookupError:
+            pass
+        chunk = drain(0.30)
+        assert len(chunk) > 0, f"no redraw on resize {cols}x{rows}"
+
+    # Toggle Expanded (F2 = ESC O Q), measure time to first redraw byte
+    step = "toggle_f2"
+    t0 = time.monotonic()
+    write_pty(b"\x1bOQ")
+    r, _, _ = select.select([master], [], [], 2.0)
+    assert r, "no response to F2"
+    latencies.append((time.monotonic() - t0) * 1000.0)
+    exp = plain(drain(0.40))
+    assert "expanded role details" in exp or "▾" in exp, f"F2 expanded failed:\n{exp[-1500:]}"
+
+    # Focus sidebar (F3 = ESC O R), jump to End (ESC[F) -> reaches Provider Usage, then Enter to fold!
+    step = "sidebar_focus_and_fold"
+    write_pty(b"\x1bOR")
+    drain(0.20)
+    write_pty(b"\x1b[F")
+    scrolled = plain(drain(0.45))
+    assert "Provider Usage" in scrolled or "Known task spend" in scrolled or "Remaining" in scrolled, f"F3+End failed to reach Provider Usage:\n{scrolled[-1500:]}"
+    write_pty(b"\r")
+    folded = plain(drain(0.25))
+    assert "▸" in folded or len(folded) > 0, "Enter fold produced no redraw"
+    write_pty(b"\x1b")  # Esc unfocuses sidebar
+    drain(0.15)
+
+    # Clean exit: Ctrl+C twice while continuously draining master so macOS PTY output never blocks
+    step = "ctrl_c_exit"
+    write_pty(b"\x03")
+    drain(0.15)
+    write_pty(b"\x03")
+    deadline = time.monotonic() + 5.0
+    exited = False
+    while time.monotonic() < deadline:
+        drain(0.05)
+        wpid, status = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            exited = True
+            pid = -1
+            break
+    if not exited:
+        raise AssertionError("goshcoder did not exit cleanly on Ctrl+C")
+    print(f"OK pty latency_ms={latencies[0]:.1f}")
+finally:
+    signal.alarm(0)
+    cleanup_child()
 "#;
 
     let out = Command::new("python3")
