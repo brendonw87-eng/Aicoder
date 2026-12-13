@@ -50,8 +50,10 @@ use crate::{
     agents::{
         self, AllowanceKind, AllowanceSlot, AllowanceSnapshot, AllowanceWindow, Answer, Ask,
         AskKind, Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS,
-        Driver, Event, Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question,
-        Reply, Role, Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
+        Driver, Event, Failure, FailureKind, Finish, LiveContext, ModelIdentitySource, Outcome,
+        Permissions, Question, Reply, ResolvedAgentIdentity, Role, Running, Session, SessionTokens,
+        Spec, ToolEnd, ToolStart, bump_model_identity_revision, normalize_requested_model_key,
+        now_epoch_ms, resolve_agent_model_identity,
     },
     llm,
 };
@@ -174,6 +176,59 @@ impl RpcError {
 
 type Waiter = Sender<Result<Value, RpcError>>;
 
+/// Verified runtime model identity & catalog display names observed from
+/// Muse Code's `session/start`, `session/resume`, `session/modelChanged`, and `model/list`.
+#[derive(Default)]
+struct MuseRuntimeIdentity {
+    by_requested: BTreeMap<String, String>,
+    catalog_names: BTreeMap<String, String>,
+    catalog_default: Option<String>,
+}
+
+impl MuseRuntimeIdentity {
+    fn record_runtime(&mut self, requested_key: &str, model_id: &str) -> bool {
+        let clean = model_id.trim();
+        if clean.is_empty() || agents::is_generic_default_id(clean) {
+            return false;
+        }
+        if self.by_requested.get(requested_key).map(String::as_str) == Some(clean) {
+            return false;
+        }
+        self.by_requested
+            .insert(requested_key.to_owned(), clean.to_owned());
+        true
+    }
+
+    fn record_catalog(&mut self, listed: &Value) -> bool {
+        let mut changed = false;
+        if let Some(models) = listed.get("models").and_then(Value::as_array) {
+            for model in models {
+                let id = text(Some(model), "modelId");
+                if id.is_empty() {
+                    continue;
+                }
+                let display = [text(Some(model), "label"), text(Some(model), "displayName")]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default();
+                if !display.is_empty()
+                    && self.catalog_names.get(&id).map(String::as_str) != Some(display.as_str())
+                {
+                    self.catalog_names.insert(id.clone(), display);
+                    changed = true;
+                }
+                if model.get("isDefault").and_then(Value::as_bool) == Some(true)
+                    && self.catalog_default.as_deref() != Some(id.as_str())
+                {
+                    self.catalog_default = Some(id);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
 /// Context limits reported by `model/list`, used as a fallback until live
 /// `session/contextUsage` notifications report the session's effective window.
 #[derive(Default)]
@@ -226,6 +281,7 @@ struct Host {
     sessions: Mutex<BTreeMap<String, Arc<Shared>>>,
     model_limits: Arc<ModelLimits>,
     allowance: Arc<AllowanceSlot>,
+    runtime_identity: Arc<Mutex<MuseRuntimeIdentity>>,
     alive: AtomicBool,
     /// Whether the connection began with the capability to give a session
     /// MCP servers of its own.
@@ -235,7 +291,11 @@ struct Host {
 }
 
 impl Host {
-    fn start(wire: Wire, allowance: Arc<AllowanceSlot>) -> Arc<Self> {
+    fn start(
+        wire: Wire,
+        allowance: Arc<AllowanceSlot>,
+        runtime_identity: Arc<Mutex<MuseRuntimeIdentity>>,
+    ) -> Arc<Self> {
         let host = Arc::new(Self {
             writer: Mutex::new(wire.input),
             waiting: Mutex::new(BTreeMap::new()),
@@ -243,6 +303,7 @@ impl Host {
             sessions: Mutex::new(BTreeMap::new()),
             model_limits: Arc::new(ModelLimits::default()),
             allowance,
+            runtime_identity,
             alive: AtomicBool::new(true),
             session_mcp: AtomicBool::new(false),
             child: Mutex::new(wire.child),
@@ -274,6 +335,9 @@ impl Host {
     }
 
     fn record_model_limits(&self, listed: &Value) {
+        if lock(&self.runtime_identity).record_catalog(listed) {
+            bump_model_identity_revision();
+        }
         let (limits, default_limit) = self.model_limits.record(listed);
         let sessions = lock(&self.sessions).values().cloned().collect::<Vec<_>>();
         for shared in sessions {
@@ -534,10 +598,12 @@ enum CompactionOrigin {
 
 struct Shared {
     session: String,
+    requested_key: String,
     fold: Mutex<Fold>,
     context: Mutex<MuseContext>,
     model_limits: Arc<ModelLimits>,
     allowance: Arc<AllowanceSlot>,
+    runtime_identity: Arc<Mutex<MuseRuntimeIdentity>>,
     /// What the session left running in the background. It outlives a
     /// turn: such a call usually ends after the turn that started it.
     left: Mutex<Left>,
@@ -729,6 +795,9 @@ impl Shared {
         let model_id = text(Some(params), "modelId");
         if model_id.is_empty() {
             return;
+        }
+        if lock(&self.runtime_identity).record_runtime(&self.requested_key, &model_id) {
+            bump_model_identity_revision();
         }
         let fallback = self.model_limits.get(&model_id);
         let (changed_window, snapshot) = {
@@ -1487,6 +1556,7 @@ pub struct MuseDriver {
     launcher: Launcher,
     host: Mutex<Option<Arc<Host>>>,
     allowance: Arc<AllowanceSlot>,
+    runtime_identity: Arc<Mutex<MuseRuntimeIdentity>>,
     openings: agents::Openings,
     notes: Option<agents::ModelNotes>,
 }
@@ -1506,6 +1576,7 @@ impl MuseDriver {
             launcher,
             host: Mutex::new(None),
             allowance: Arc::new(AllowanceSlot::default()),
+            runtime_identity: Arc::new(Mutex::new(MuseRuntimeIdentity::default())),
             openings: agents::Openings::default(),
             notes: None,
         }
@@ -1547,11 +1618,19 @@ impl MuseDriver {
                 START_TIMEOUT,
             )
         };
-        let mut host = Host::start((self.launcher)()?, Arc::clone(&self.allowance));
+        let mut host = Host::start(
+            (self.launcher)()?,
+            Arc::clone(&self.allowance),
+            Arc::clone(&self.runtime_identity),
+        );
         let mut answer = greet(&host, true);
         if matches!(answer, Ok(Err(_))) {
             host.stop();
-            host = Host::start((self.launcher)()?, Arc::clone(&self.allowance));
+            host = Host::start(
+                (self.launcher)()?,
+                Arc::clone(&self.allowance),
+                Arc::clone(&self.runtime_identity),
+            );
             answer = greet(&host, false);
         } else {
             host.session_mcp.store(true, Ordering::Release);
@@ -1564,13 +1643,17 @@ impl MuseDriver {
             return Err(failure);
         }
         *slot = Some(Arc::clone(&host));
-        // What it offers is asked once, beside whatever was asked for.
-        if let Some(notes) = self.notes.clone() {
+        // Ask `model/list` once in the background for context limits, display
+        // labels, and default model identity (forwarding to `notes` when set).
+        {
             let listing = Arc::clone(&host);
+            let notes = self.notes.clone();
             thread::spawn(move || {
                 if let Ok(listed) = listing.request("model/list", json!({}), REQUEST_TIMEOUT) {
                     listing.record_model_limits(&listed);
-                    notes(PROVIDER_ID, &listed_models(&listed));
+                    if let Some(notes) = notes {
+                        notes(PROVIDER_ID, &listed_models(&listed));
+                    }
                 }
             });
         }
@@ -1686,6 +1769,51 @@ impl Driver for MuseDriver {
         self.allowance.clear();
     }
 
+    fn resolve_model_identity(
+        &self,
+        requested_model: &str,
+        cwd: Option<&Path>,
+    ) -> ResolvedAgentIdentity {
+        let req_key = normalize_requested_model_key(requested_model);
+        let cfg = resolve_agent_model_identity(PROVIDER_ID, requested_model, cwd);
+        let rt = lock(&self.runtime_identity);
+        if let Some(verified_id) = rt.by_requested.get(&req_key) {
+            return ResolvedAgentIdentity {
+                requested_id: cfg.requested_id,
+                resolved_id: Some(verified_id.clone()),
+                official_display_name: rt.catalog_names.get(verified_id).cloned(),
+                source: ModelIdentitySource::VerifiedRuntime,
+                billing_detail: None,
+                effective_effort: None,
+                effort_clamped_from: None,
+            };
+        }
+        if cfg.resolved_id.is_some() {
+            let official_display_name = cfg
+                .resolved_id
+                .as_deref()
+                .and_then(|id| rt.catalog_names.get(id).cloned());
+            return ResolvedAgentIdentity {
+                official_display_name,
+                ..cfg
+            };
+        }
+        if agents::is_generic_default_id(requested_model)
+            && let Some(cat_def) = rt.catalog_default.clone()
+        {
+            return ResolvedAgentIdentity {
+                requested_id: cfg.requested_id,
+                official_display_name: rt.catalog_names.get(&cat_def).cloned(),
+                resolved_id: Some(cat_def),
+                source: ModelIdentitySource::ConfiguredAgent,
+                billing_detail: None,
+                effective_effort: None,
+                effort_clamped_from: None,
+            };
+        }
+        cfg
+    }
+
     fn rest(&self) {
         self.openings.unless_opening(|| {
             let mut slot = lock(&self.host);
@@ -1701,6 +1829,7 @@ impl Driver for MuseDriver {
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
         let _opening = self.openings.begin();
         let host = self.host()?;
+        let requested_key = normalize_requested_model_key(&spec.model);
         let mut params = Map::new();
         params.insert("commandId".to_owned(), json!(command_id()));
         if let Some(model) = spec.model_choice() {
@@ -1813,8 +1942,14 @@ impl Driver for MuseDriver {
                 "Muse Code started a session without saying which.",
             ));
         }
+        let reported_model = text(answer.get("session"), "modelId");
+        if !reported_model.is_empty()
+            && lock(&self.runtime_identity).record_runtime(&requested_key, &reported_model)
+        {
+            bump_model_identity_revision();
+        }
         let effective_model = [
-            text(answer.get("session"), "modelId"),
+            reported_model,
             spec.model_choice().unwrap_or_default().to_owned(),
         ]
         .into_iter()
@@ -1830,6 +1965,7 @@ impl Driver for MuseDriver {
         let hydrated_from_answer = snap_used.is_some() || snap_window.is_some();
         let shared = Arc::new(Shared {
             session: session.clone(),
+            requested_key,
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext {
                 occupancy: snap_used
@@ -1841,6 +1977,7 @@ impl Driver for MuseDriver {
             }),
             model_limits: Arc::clone(&host.model_limits),
             allowance: Arc::clone(&host.allowance),
+            runtime_identity: Arc::clone(&self.runtime_identity),
             left: Mutex::new(Left::default()),
         });
         lock(&host.sessions).insert(session, Arc::clone(&shared));
@@ -2311,56 +2448,130 @@ fn parse_muse_usage(value: &Value, now_ms: i64) -> Option<AllowanceSnapshot> {
     if !usage.is_object() {
         return None;
     }
-    let parse_window = |field: &str, label: &str| -> Option<AllowanceWindow> {
-        let block = usage.get(field)?;
-        if !block.is_object() {
-            return None;
-        }
-        let resets_at = block
-            .get("resetsAtMs")
-            .or_else(|| block.get("resetsAt"))
-            .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
-        let rate_limited = block
-            .get("exhausted")
-            .or_else(|| block.get("rateLimited"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if let Some(used) = block.get("usedPercent").and_then(Value::as_f64) {
-            return Some(AllowanceWindow::from_used_percent(
-                label,
-                used,
-                resets_at,
-                rate_limited || used >= 100.0,
-            ));
-        }
-        if let Some(rem) = block.get("remainingPercent").and_then(Value::as_f64) {
-            return Some(AllowanceWindow::from_remaining_percent(
-                label,
-                rem,
-                resets_at,
-                rate_limited || rem <= 0.0,
-            ));
-        }
-        None
-    };
+    let parse_window_obj =
+        |block: &Value, label: &str, pool: Option<String>| -> Option<AllowanceWindow> {
+            if !block.is_object() {
+                return None;
+            }
+            let reset_val = block.get("resetsAtMs").or_else(|| block.get("resetsAt"));
+            let resets_at =
+                reset_val.and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+            let resets_at_ms = reset_val.and_then(AllowanceSnapshot::parse_reset_ms);
+            let rate_limited = block
+                .get("exhausted")
+                .or_else(|| block.get("rateLimited"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(used) = block.get("usedPercent").and_then(Value::as_f64) {
+                return Some(
+                    AllowanceWindow::from_used_percent(
+                        label,
+                        used,
+                        resets_at,
+                        rate_limited || used >= 100.0,
+                    )
+                    .with_resets_at_ms(resets_at_ms)
+                    .with_pool(pool),
+                );
+            }
+            if let Some(rem) = block.get("remainingPercent").and_then(Value::as_f64) {
+                return Some(
+                    AllowanceWindow::from_remaining_percent(
+                        label,
+                        rem,
+                        resets_at,
+                        rate_limited || rem <= 0.0,
+                    )
+                    .with_resets_at_ms(resets_at_ms)
+                    .with_pool(pool),
+                );
+            }
+            None
+        };
     let mut windows = Vec::new();
-    if let Some(w) = parse_window("window", "window") {
+    if let Some(block) = usage.get("window")
+        && let Some(w) = parse_window_obj(block, "window", None)
+    {
         windows.push(w);
     }
-    if let Some(w) = parse_window("weekly", "weekly") {
+    if let Some(block) = usage.get("weekly")
+        && let Some(w) = parse_window_obj(block, "weekly", None)
+    {
         windows.push(w);
+    }
+    // Preserve optional model-specific quota pools when officially reported
+    // (either as an object keyed by model name or an array of pool objects).
+    if let Some(models_val) = usage.get("modelQuotas").or_else(|| usage.get("models")) {
+        if let Some(models) = models_val.as_object() {
+            for (model_key, model_usage) in models {
+                if let Some(block) = model_usage.get("window")
+                    && let Some(w) = parse_window_obj(block, "window", Some(model_key.clone()))
+                {
+                    windows.push(w);
+                }
+                if let Some(block) = model_usage.get("weekly")
+                    && let Some(w) = parse_window_obj(block, "weekly", Some(model_key.clone()))
+                {
+                    windows.push(w);
+                }
+                if model_usage.get("window").is_none()
+                    && model_usage.get("weekly").is_none()
+                    && let Some(w) =
+                        parse_window_obj(model_usage, "window", Some(model_key.clone()))
+                {
+                    windows.push(w);
+                }
+            }
+        } else if let Some(items) = models_val.as_array() {
+            for item in items {
+                let pool = item
+                    .get("pool")
+                    .or_else(|| item.get("model"))
+                    .or_else(|| item.get("modelId"))
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let label = item
+                    .get("label")
+                    .or_else(|| item.get("windowType"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("window");
+                if let Some(block) = item.get("window")
+                    && let Some(w) = parse_window_obj(block, "window", pool.clone())
+                {
+                    windows.push(w);
+                }
+                if let Some(block) = item.get("weekly")
+                    && let Some(w) = parse_window_obj(block, "weekly", pool.clone())
+                {
+                    windows.push(w);
+                }
+                if item.get("window").is_none()
+                    && item.get("weekly").is_none()
+                    && let Some(w) = parse_window_obj(item, label, pool)
+                {
+                    windows.push(w);
+                }
+            }
+        }
     }
     if windows.is_empty() {
         return None;
     }
     let tier = text(Some(usage), "tier");
+    let account_id = text(Some(usage), "accountId");
+    let auth_scope = if !account_id.is_empty() {
+        format!("agent-signin:{account_id}")
+    } else if tier.is_empty() {
+        "agent-signin".to_owned()
+    } else {
+        format!("agent-signin:{tier}")
+    };
     Some(AllowanceSnapshot {
         provider: PROVIDER_ID.to_owned(),
-        auth_scope: if tier.is_empty() {
-            "agent-signin".to_owned()
-        } else {
-            format!("agent-signin:{tier}")
-        },
+        auth_scope,
         kind: AllowanceKind::Reported,
         plan_label: (!tier.is_empty()).then_some(tier),
         windows,
@@ -2375,15 +2586,18 @@ fn record_muse_quota_error(slot: &Arc<AllowanceSlot>, quota: &Value, now_ms: i64
         "" => "window".to_owned(),
         other => other.to_owned(),
     };
-    let resets_at = quota
-        .get("resetsAtMs")
-        .or_else(|| quota.get("resetsAt"))
-        .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+    let reset_val = quota.get("resetsAtMs").or_else(|| quota.get("resetsAt"));
+    let resets_at = reset_val.and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+    let resets_at_ms = reset_val.and_then(AllowanceSnapshot::parse_reset_ms);
+    let pool = {
+        let model = text(Some(quota), "modelId");
+        (!model.is_empty()).then_some(model)
+    };
     slot.update(|guard| {
         let snapshot = guard.get_or_insert_with(|| AllowanceSnapshot {
             provider: PROVIDER_ID.to_owned(),
             auth_scope: "agent-signin".to_owned(),
-            kind: AllowanceKind::RateLimits,
+            kind: AllowanceKind::Reported,
             plan_label: None,
             windows: Vec::new(),
             note: Some("usage limit reached".to_owned()),
@@ -2392,17 +2606,26 @@ fn record_muse_quota_error(slot: &Arc<AllowanceSlot>, quota: &Value, now_ms: i64
         });
         snapshot.fetched_at_ms = now_ms;
         snapshot.note = Some("usage limit reached".to_owned());
-        if let Some(existing) = snapshot.windows.iter_mut().find(|w| w.label == label) {
+        if let Some(existing) = snapshot
+            .windows
+            .iter_mut()
+            .find(|w| w.label == label && w.pool == pool)
+        {
             existing.rate_limited = true;
             existing.used_percent = Some(100.0);
             existing.remaining_percent = Some(0.0);
             if resets_at.is_some() {
                 existing.resets_at = resets_at;
             }
+            if resets_at_ms.is_some() {
+                existing.resets_at_ms = resets_at_ms;
+            }
         } else {
-            snapshot.windows.push(AllowanceWindow::from_used_percent(
-                label, 100.0, resets_at, true,
-            ));
+            snapshot.windows.push(
+                AllowanceWindow::from_used_percent(label, 100.0, resets_at, true)
+                    .with_resets_at_ms(resets_at_ms)
+                    .with_pool(pool),
+            );
         }
     });
 }
@@ -2577,10 +2800,12 @@ mod tests {
     fn a_call_moved_to_the_background_is_followed_to_its_end() {
         let shared = Shared {
             session: "sess".to_owned(),
+            requested_key: crate::agents::DEFAULT_MODEL.to_owned(),
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
             allowance: Arc::new(AllowanceSlot::default()),
+            runtime_identity: Arc::new(Mutex::new(MuseRuntimeIdentity::default())),
             left: Mutex::new(Left::default()),
         };
         let listen = || {
@@ -3668,10 +3893,12 @@ mod tests {
     fn audit_ended_in_background_is_not_lost_when_turn_receiver_closes() {
         let shared = Shared {
             session: "s-race".to_owned(),
+            requested_key: crate::agents::DEFAULT_MODEL.to_owned(),
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
             allowance: Arc::new(AllowanceSlot::default()),
+            runtime_identity: Arc::new(Mutex::new(MuseRuntimeIdentity::default())),
             left: Mutex::new(Left::default()),
         };
         let (tx, rx) = mpsc::channel();
@@ -3707,10 +3934,12 @@ mod tests {
     fn audit_background_terminal_completion_waits_for_terminal_state() {
         let shared = Shared {
             session: "s-term".to_owned(),
+            requested_key: crate::agents::DEFAULT_MODEL.to_owned(),
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
             allowance: Arc::new(AllowanceSlot::default()),
+            runtime_identity: Arc::new(Mutex::new(MuseRuntimeIdentity::default())),
             left: Mutex::new(Left::default()),
         };
         shared.notified(
@@ -3906,10 +4135,12 @@ mod tests {
     fn compaction_ordering_variants_and_post_turn_context_usage_refresh() {
         let shared = Shared {
             session: "sess-ord".to_owned(),
+            requested_key: crate::agents::DEFAULT_MODEL.to_owned(),
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
             allowance: Arc::new(AllowanceSlot::default()),
+            runtime_identity: Arc::new(Mutex::new(MuseRuntimeIdentity::default())),
             left: Mutex::new(Left::default()),
         };
 
@@ -4318,10 +4549,12 @@ mod tests {
         // Case C: live notification beats slower hydration and must not be overwritten.
         let shared = Shared {
             session: "sess-race".to_owned(),
+            requested_key: crate::agents::DEFAULT_MODEL.to_owned(),
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
             allowance: Arc::new(AllowanceSlot::default()),
+            runtime_identity: Arc::new(Mutex::new(MuseRuntimeIdentity::default())),
             left: Mutex::new(Left::default()),
         };
         shared.notified(
@@ -4809,5 +5042,87 @@ mod tests {
                 "stale startup usage/read must never resurrect a cleared allowance snapshot"
             );
         }
+    }
+
+    #[test]
+    fn muse_usage_preserves_live_resets_at_ms_account_scope_and_model_pools() {
+        let now = agents::now_epoch_ms();
+        let weekly_reset = now + (4 * 86_400 + 12 * 3_600) * 1_000;
+        let payload = json!({
+            "tier": "pro",
+            "accountId": "acct-muse-primary",
+            "weekly": { "usedPercent": 22.0, "resetsAtMs": weekly_reset },
+            "modelQuotas": [
+                { "model": "Wonder Full", "label": "weekly", "remainingPercent": 61.0, "resetsAtMs": weekly_reset }
+            ]
+        });
+        let snap = parse_muse_usage(&payload, now).expect("parse muse usage");
+        assert_eq!(snap.auth_scope, "agent-signin:acct-muse-primary");
+        assert_eq!(snap.plan_label.as_deref(), Some("pro"));
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.windows[0].resets_at_ms, Some(weekly_reset));
+        assert_eq!(snap.windows[0].pool, None);
+        assert!((snap.windows[0].remaining_percent.unwrap() - 78.0).abs() < 0.01);
+        // Live countdown ticks down without re-fetching when evaluated 2 days later.
+        let later = snap.windows[0].resets_display(now + 2 * 86_400 * 1_000);
+        assert_eq!(later.as_deref(), Some("in 2d 12h"));
+        assert_eq!(snap.windows[1].pool.as_deref(), Some("Wonder Full"));
+        assert!((snap.windows[1].remaining_percent.unwrap() - 61.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn muse_driver_verifies_session_start_and_mid_session_model_changes() {
+        let rev_before = agents::model_identity_revision();
+        let fake = host(Arc::new(|frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("model/list") => send(json!({
+                    "id": frame["id"],
+                    "result": {
+                        "models": [
+                            {"modelId": "muse-wonder-full-1.0", "label": "Wonder Full 1.0", "isDefault": true},
+                            {"modelId": "muse-ember-1.1", "label": "Ember 1.1", "isDefault": false}
+                        ]
+                    }
+                })),
+                Some("session/start") => send(json!({
+                    "id": frame["id"],
+                    "result": {"session": {"sessionId": "muse-ident-1", "modelId": "muse-wonder-full-1.0"}}
+                })),
+                Some("turn/start") => {
+                    send(json!({"id": frame["id"], "result": {"turnId": "t1"}}));
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/modelChanged",
+                        "params": {"sessionId": "muse-ident-1", "modelId": "muse-ember-1.1"}
+                    }));
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {"sessionId": "muse-ident-1", "turnId": "t1", "status": "completed"}
+                    }));
+                }
+                _ => {}
+            }
+        }));
+
+        let driver = MuseDriver::with_launcher(Arc::clone(&fake.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("open muse");
+        let after_start = driver.resolve_model_identity("default", None);
+        assert_eq!(
+            after_start.source,
+            agents::ModelIdentitySource::VerifiedRuntime
+        );
+        assert_eq!(
+            after_start.resolved_id.as_deref(),
+            Some("muse-wonder-full-1.0")
+        );
+        assert_eq!(after_start.display_model_name(), "Wonder Full 1.0");
+        assert!(agents::model_identity_revision() > rev_before);
+
+        // Dynamic mid-session model switch updates verified runtime identity automatically.
+        let _ = collect(&session.send("switch", "max").expect("turn").events);
+        let after_switch = driver.resolve_model_identity("default", None);
+        assert_eq!(after_switch.resolved_id.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(after_switch.display_model_name(), "Ember 1.1");
     }
 }

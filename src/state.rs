@@ -213,6 +213,8 @@ pub struct App {
     pub sidebar_selected: usize,
     /// Roles collapsed by the user in Expanded detail mode.
     pub sidebar_collapsed: std::collections::BTreeSet<crate::activity::RoleId>,
+    /// Whether the collapsible Provider Usage section is folded in Expanded mode.
+    pub sidebar_usage_collapsed: bool,
     /// Last rendered sidebar rectangle `(x, y, width, height)` for independent mouse wheel scrolling.
     pub last_sidebar_area: Cell<Option<(u16, u16, u16, u16)>>,
     /// Last rendered terminal width so F3 automatically opens the overlay on `<96`-column screens.
@@ -241,6 +243,9 @@ pub struct TeamRoleCard {
     pub role_label: String,
     pub reasoning_badge: String,
     pub model_short: String,
+    /// Concise provider/delivery & billing subtitle shown beneath the model name
+    /// (e.g. `"Codex CLI · ChatGPT subscription"`, `"Claude Code · Subscription"`).
+    pub provider_subtitle: String,
     pub elapsed: Option<String>,
     pub status_line: String,
     pub active: bool,
@@ -278,7 +283,7 @@ pub struct BackgroundCard {
 
 /// Structured live Engineering Team view rendered in the right-hand sidebar
 /// (and narrow-terminal Team overlay).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TeamSidebarView {
     /// When false (e.g. minimal unit-test fixtures), falls back to legacy `app.sidebar`.
     pub enabled: bool,
@@ -290,6 +295,9 @@ pub struct TeamSidebarView {
     pub roles: Vec<TeamRoleCard>,
     pub lifecycle: LifecycleCard,
     pub background: Option<BackgroundCard>,
+    /// Compact Provider Usage & resource visibility section rendered below
+    /// Lifecycle and Background verification without displacing team roles.
+    pub provider_usage: crate::provider_usage::ProviderUsageView,
     pub workspace_path: String,
     pub version: String,
     pub plan_items: Vec<(bool, String)>,
@@ -385,6 +393,7 @@ impl App {
             sidebar_max_scroll: Cell::new(0),
             sidebar_selected: 0,
             sidebar_collapsed: std::collections::BTreeSet::new(),
+            sidebar_usage_collapsed: false,
             last_sidebar_area: Cell::new(None),
             last_terminal_width: Cell::new(120),
             status_waiting: false,
@@ -573,9 +582,19 @@ impl App {
         col >= x && col < x.saturating_add(w) && row >= y && row < y.saturating_add(h)
     }
 
+    /// Sidebar selection index of the Provider Usage section when present.
+    pub fn usage_sidebar_index(&self) -> Option<usize> {
+        self.team_sidebar.provider_usage.has_any().then(|| {
+            self.team_sidebar.roles.len() + 1 + usize::from(self.team_sidebar.background.is_some())
+        })
+    }
+
     fn sidebar_role_count(&self) -> usize {
-        // 6 roles + Lifecycle + optional Background = 7 or 8 navigable items.
-        self.team_sidebar.roles.len() + 1 + usize::from(self.team_sidebar.background.is_some())
+        // 6 roles + Lifecycle + optional Background + optional Provider Usage.
+        self.team_sidebar.roles.len()
+            + 1
+            + usize::from(self.team_sidebar.background.is_some())
+            + usize::from(self.team_sidebar.provider_usage.has_any())
     }
 
     fn role_at_sidebar_index(&self, idx: usize) -> Option<crate::activity::RoleId> {
@@ -674,6 +693,8 @@ impl App {
                     self.sidebar_mode = SidebarMode::Expanded;
                     self.sidebar_scroll = 0;
                     self.status = "Sidebar: expanded role details".to_owned();
+                } else if self.usage_sidebar_index() == Some(self.sidebar_selected) {
+                    self.sidebar_usage_collapsed = !self.sidebar_usage_collapsed;
                 } else if let Some(role) = self.role_at_sidebar_index(self.sidebar_selected)
                     && !self.sidebar_collapsed.remove(&role)
                 {

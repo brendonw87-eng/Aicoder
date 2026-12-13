@@ -38,20 +38,22 @@ use crate::{
         PortableAutoBundle, ProfileRole, RoleTarget, ValidationIssue, validate_settings,
     },
     auto_lifecycle::{
-        AUDIT_RESULT_TOOL_NAME, ArchivedSessionRecord, AuditCompletionStatus, AuditResultRecord,
-        AuditResultSubmission, CUSTOM_TYPE, ClassificationInput, ContinuationAction,
-        DecisionAuthority, DecisionHistoryEntry, DecisionTrigger, HARDENING_RESOLUTION_TOOL_NAME,
-        HardeningResolutionSubmission, LifecyclePhase, LiveAccountingSnapshot, LiveRoleStatus,
-        LiveSessionSnapshot, MAX_AUDIT_CLARIFICATION_ATTEMPTS, OrchestrationPlan,
-        PendingTransition, PersistedAutoState, RecoveryOutcome, TransitionStage,
-        TransitionTransaction, audit_result_tool_parameters,
+        AUDIT_RESULT_TOOL_NAME, ArchivedAuditAttempt, ArchivedSessionRecord, AuditCompletionStatus,
+        AuditEvaluationContext, AuditResultRecord, AuditResultSubmission, CUSTOM_TYPE,
+        ClassificationInput, ContinuationAction, DecisionAuthority, DecisionHistoryEntry,
+        DecisionTrigger, HARDENING_RESOLUTION_TOOL_NAME, HardeningResolutionSubmission,
+        LifecyclePhase, LiveAccountingSnapshot, LiveRoleStatus, LiveSessionSnapshot,
+        MAX_AUDIT_CLARIFICATION_ATTEMPTS, NextAuditSchedule, OrchestrationPlan, PendingTransition,
+        PersistedAutoState, ProfileDriftReport, RecoveryOutcome, RoleAssignmentDiff,
+        TransitionStage, TransitionTransaction, audit_result_tool_parameters,
         build_deterministic_hardening_complete_plan, check_budget, check_decision_gate,
         check_total_budget, classify_and_plan_checkpoint, classify_and_plan_initial,
-        evaluate_hardening_acceptance, explain_history_entry, extract_fenced_audit_result,
-        extract_fenced_hardening_resolution, format_active_session_label,
-        hardening_resolution_tool_parameters, is_periodic_audit_due,
-        load_workspace_state_with_fallback, remove_live_session_snapshot,
-        save_live_session_snapshot, save_workspace_state, validate_audit_result_submission,
+        compute_next_audit_schedule, evaluate_hardening_acceptance, explain_history_entry,
+        extract_fenced_audit_result, extract_fenced_hardening_resolution,
+        format_active_session_label, hardening_resolution_tool_parameters,
+        is_periodic_audit_due_with_context, load_workspace_state_with_fallback,
+        remove_live_session_snapshot, save_live_session_snapshot, save_workspace_state,
+        substantive_changed_code_files_since, validate_audit_result_submission,
     },
     background::BackgroundJobManager,
     catalog::Catalog,
@@ -104,6 +106,20 @@ pub struct ResumeOutcome {
     pub transitioned_to_implementation: bool,
 }
 
+/// Result of safely validating and reapplying a configured engineering profile
+/// onto an existing active or paused mission.
+#[derive(Clone, Debug)]
+pub struct ProfileReapplyOutcome {
+    pub profile_name: String,
+    pub previous_executor: String,
+    pub new_executor: String,
+    pub effective_thinking: String,
+    pub restarted_independent_audit: bool,
+    pub archived_session_id: Option<String>,
+    pub follow_up_prompt: Option<String>,
+    pub message: String,
+}
+
 /// Snapshot of Auto Mode status for sidebar rendering, `/auto status`, and panels.
 #[derive(Clone, Debug)]
 pub struct AutoOverview {
@@ -126,6 +142,8 @@ pub struct AutoOverview {
     pub pending_transition: Option<PendingTransition>,
     pub context_rotations: u32,
     pub audits_completed: u32,
+    pub audit_attempts: u32,
+    pub audit_restarts: u32,
     pub open_audit_findings: usize,
     pub blocking_audit_findings: usize,
     pub suspected_audit_findings: usize,
@@ -157,6 +175,10 @@ pub struct AutoOverview {
     pub user_override_profile: Option<String>,
     pub user_override_phase: Option<LifecyclePhase>,
     pub archived_sessions_count: usize,
+    pub by_model: BTreeMap<String, crate::summarizer::ModelUsageCounter>,
+    pub has_unknown_metered_costs: bool,
+    pub profile_drift: ProfileDriftReport,
+    pub next_audit_schedule: NextAuditSchedule,
 }
 
 /// Connectivity test report returned by `/auto test`.
@@ -433,6 +455,10 @@ impl AutoRuntime {
         &self.workspace_root
     }
 
+    pub fn agent_dir(&self) -> &Path {
+        &self.agent_dir
+    }
+
     pub fn activity(&self) -> &ActivityTracker {
         &self.activity
     }
@@ -557,10 +583,14 @@ impl AutoRuntime {
             Scope::Project => "project-config".to_owned(),
             Scope::Global => "global-config".to_owned(),
         };
-        if mode == OperatingMode::Manual {
-            self.cancel();
+        {
             let mut st = lock(&self.state);
-            st.pending_transition = None;
+            if mode == OperatingMode::Manual {
+                self.cancel();
+                st.pending_transition = None;
+            } else {
+                st.last_effective_mode = Some(mode);
+            }
             let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         }
         self.record_session_event("mode_change", json!({ "mode": mode.as_str() }));
@@ -569,12 +599,56 @@ impl AutoRuntime {
 
     /// Sets mode for this session only without altering saved `auto.json`.
     pub fn set_session_mode(&self, mode: OperatingMode) {
+        self.set_session_mode_with_source(mode, "session-override");
+    }
+
+    /// Sets session-only operating mode with an explicit `mode_source` label
+    /// (for example `"resumed-mission"` when restoring an active Auto Mode mission).
+    pub fn set_session_mode_with_source(&self, mode: OperatingMode, source: &str) {
         self.mode_atomic.store(encode_mode(mode), Ordering::Release);
-        *lock(&self.mode_source) = "session-override".to_owned();
+        *lock(&self.mode_source) = source.to_owned();
         if mode == OperatingMode::Manual {
             self.cancel();
             lock(&self.state).pending_transition = None;
+        } else {
+            let mut st = lock(&self.state);
+            if st.last_effective_mode != Some(mode) {
+                st.last_effective_mode = Some(mode);
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            }
         }
+    }
+
+    /// Reloads global and trusted-project `auto.json` from disk so external
+    /// configuration updates (e.g. `goshcoder auto profiles set` or scripts)
+    /// are detected without restarting the process. Preserves any active
+    /// session/CLI operating mode override.
+    pub fn reload_config_from_disk(&self) -> AutoSettings {
+        let project_trusted = lock(&self.store).project_trusted();
+        let store = AutoStore::load(&self.agent_dir, Some(&self.workspace_root), project_trusted);
+        for warning in store.warnings() {
+            self.notices.push(NOTICE_KIND, warning.clone());
+        }
+        let store_mode = store.settings().mode;
+        let project_sets_mode = project_trusted && store.project_keys().contains("mode");
+        *lock(&self.store) = store;
+        let current_source = lock(&self.mode_source).clone();
+        if self.cli_mode_override.is_none()
+            && !matches!(
+                current_source.as_str(),
+                "session-override" | "resumed-mission"
+            )
+        {
+            self.mode_atomic
+                .store(encode_mode(store_mode), Ordering::Release);
+            *lock(&self.mode_source) = if project_sets_mode {
+                "project-config".to_owned()
+            } else {
+                "global-config".to_owned()
+            };
+        }
+        *lock(&self.engine) = None;
+        self.settings()
     }
 
     /// Synchronizes the live session name with the current Auto Mode phase and
@@ -631,26 +705,696 @@ impl AutoRuntime {
         ))
     }
 
+    /// Detects any disagreement between the currently configured `auto.json`
+    /// active profile and the live/persisted runtime role assignments.
+    pub fn detect_profile_drift(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+    ) -> ProfileDriftReport {
+        let (model, thinking, _, _) = session.agent().model_and_streaming_meta();
+        let adv_ov = advisor.overview();
+        let eff_exec_ref = if model.provider.is_empty() {
+            String::new()
+        } else {
+            format!("{}/{}", model.provider, model.id)
+        };
+        let eff_adv = if adv_ov.settings.enabled && adv_ov.settings.target().is_configured() {
+            Some((
+                format!(
+                    "{}/{}",
+                    adv_ov.settings.provider.trim(),
+                    adv_ov.settings.model.trim()
+                ),
+                adv_ov.settings.thinking.trim().to_owned(),
+            ))
+        } else {
+            None
+        };
+        let eff_arb = if adv_ov.settings.enabled && adv_ov.settings.arbitrator.is_active() {
+            Some((
+                format!(
+                    "{}/{}",
+                    adv_ov.settings.arbitrator.provider.trim(),
+                    adv_ov.settings.arbitrator.model.trim()
+                ),
+                adv_ov.settings.arbitrator.thinking.trim().to_owned(),
+            ))
+        } else {
+            None
+        };
+        self.detect_profile_drift_against(
+            &eff_exec_ref,
+            &thinking,
+            eff_adv.as_ref().map(|(r, t)| (r.as_str(), t.as_str())),
+            eff_arb.as_ref().map(|(r, t)| (r.as_str(), t.as_str())),
+        )
+    }
+
+    /// Pure drift comparison against explicit effective runtime strings (usable
+    /// for both live TUI sessions and persisted session inspection from CLI).
+    pub fn detect_profile_drift_against(
+        &self,
+        effective_executor_ref: &str,
+        effective_executor_thinking: &str,
+        effective_advisor: Option<(&str, &str)>,
+        effective_arbitrator: Option<(&str, &str)>,
+    ) -> ProfileDriftReport {
+        let settings = self.settings();
+        let st = lock(&self.state).clone();
+        let active_name = st.active_profile.clone();
+        let in_active_audit =
+            st.phase.is_audit() || st.pre_pause_phase.is_some_and(|p| p.is_audit());
+
+        let format_ref_think = |r: &str, th: &str| -> String {
+            if r.trim().is_empty() {
+                "unselected".to_owned()
+            } else if th.trim().is_empty() {
+                r.trim().to_owned()
+            } else {
+                format!("{} [{}]", r.trim(), th.trim().to_ascii_uppercase())
+            }
+        };
+        let eff_exec_str = format_ref_think(effective_executor_ref, effective_executor_thinking);
+        let eff_adv_str = effective_advisor
+            .map(|(r, t)| format_ref_think(r, t))
+            .unwrap_or_else(|| "off".to_owned());
+        let eff_arb_str = effective_arbitrator
+            .map(|(r, t)| format_ref_think(r, t))
+            .unwrap_or_else(|| "off".to_owned());
+
+        let Some(prof) = (!active_name.is_empty())
+            .then(|| settings.profiles.get(&active_name))
+            .flatten()
+        else {
+            return ProfileDriftReport {
+                active_profile: active_name,
+                configured_executor: "none".to_owned(),
+                effective_executor: eff_exec_str,
+                configured_advisor: "none".to_owned(),
+                effective_advisor: eff_adv_str,
+                configured_arbitrator: "none".to_owned(),
+                effective_arbitrator: eff_arb_str,
+                in_active_audit,
+                diffs: Vec::new(),
+            };
+        };
+
+        let cfg_exec_ref = prof.executor.reference();
+        let cfg_exec_thinking = if prof.executor.thinking.trim().is_empty() {
+            llm::THINKING_MEDIUM.to_owned()
+        } else {
+            self.catalog
+                .resolve_model(&cfg_exec_ref)
+                .map(|r| stream::clamp_thinking_level(&r.model, prof.executor.thinking.trim()))
+                .unwrap_or_else(|_| prof.executor.thinking.trim().to_owned())
+        };
+        let cfg_exec_str = format_ref_think(&cfg_exec_ref, &cfg_exec_thinking);
+
+        let cfg_adv = (prof.advisor_enabled)
+            .then(|| prof.advisor.as_ref().filter(|t| t.is_configured()))
+            .flatten();
+        let cfg_adv_str = cfg_adv
+            .map(|t| format_ref_think(&t.reference(), &t.thinking))
+            .unwrap_or_else(|| "off".to_owned());
+
+        let cfg_arb = (prof.arbitrator_enabled)
+            .then(|| prof.arbitrator.as_ref().filter(|t| t.is_configured()))
+            .flatten();
+        let cfg_arb_str = cfg_arb
+            .map(|t| format_ref_think(&t.reference(), &t.thinking))
+            .unwrap_or_else(|| "off".to_owned());
+
+        let mut diffs = Vec::new();
+        let exec_model_differs = !cfg_exec_ref.is_empty()
+            && !effective_executor_ref.trim().is_empty()
+            && !effective_executor_ref
+                .trim()
+                .eq_ignore_ascii_case(&cfg_exec_ref);
+        let exec_think_differs = !cfg_exec_ref.is_empty()
+            && !effective_executor_ref.trim().is_empty()
+            && !effective_executor_thinking.trim().is_empty()
+            && !effective_executor_thinking
+                .trim()
+                .eq_ignore_ascii_case(&cfg_exec_thinking);
+        if exec_model_differs || exec_think_differs {
+            let eff_prov = effective_executor_ref
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let billing_changes = !eff_prov.is_empty()
+                && !prof.executor.provider.trim().eq_ignore_ascii_case(eff_prov)
+                && crate::auto_config::is_billing_change(
+                    &self.catalog,
+                    &RoleTarget::new(eff_prov, "unknown", "", None),
+                    &prof.executor,
+                );
+            diffs.push(RoleAssignmentDiff {
+                role: "Executor".to_owned(),
+                configured: cfg_exec_str.clone(),
+                effective: eff_exec_str.clone(),
+                billing_changes,
+                affects_audit_independence: in_active_audit && exec_model_differs,
+            });
+        }
+
+        if let Some(cfg_a) = cfg_adv {
+            let cfg_ref = cfg_a.reference();
+            let eff_ref = effective_advisor.map(|(r, _)| r).unwrap_or("");
+            if !eff_ref.eq_ignore_ascii_case(&cfg_ref) {
+                diffs.push(RoleAssignmentDiff {
+                    role: "Advisor".to_owned(),
+                    configured: cfg_adv_str.clone(),
+                    effective: eff_adv_str.clone(),
+                    billing_changes: false,
+                    affects_audit_independence: false,
+                });
+            }
+        } else if effective_advisor.is_some() {
+            diffs.push(RoleAssignmentDiff {
+                role: "Advisor".to_owned(),
+                configured: "off".to_owned(),
+                effective: eff_adv_str.clone(),
+                billing_changes: false,
+                affects_audit_independence: false,
+            });
+        }
+
+        if let Some(cfg_b) = cfg_arb {
+            let cfg_ref = cfg_b.reference();
+            let eff_ref = effective_arbitrator.map(|(r, _)| r).unwrap_or("");
+            if !eff_ref.eq_ignore_ascii_case(&cfg_ref) {
+                diffs.push(RoleAssignmentDiff {
+                    role: "Arbitrator".to_owned(),
+                    configured: cfg_arb_str.clone(),
+                    effective: eff_arb_str.clone(),
+                    billing_changes: false,
+                    affects_audit_independence: false,
+                });
+            }
+        } else if effective_arbitrator.is_some() {
+            diffs.push(RoleAssignmentDiff {
+                role: "Arbitrator".to_owned(),
+                configured: "off".to_owned(),
+                effective: eff_arb_str.clone(),
+                billing_changes: false,
+                affects_audit_independence: false,
+            });
+        }
+
+        ProfileDriftReport {
+            active_profile: active_name,
+            configured_executor: cfg_exec_str,
+            effective_executor: eff_exec_str,
+            configured_advisor: cfg_adv_str,
+            effective_advisor: eff_adv_str,
+            configured_arbitrator: cfg_arb_str,
+            effective_arbitrator: eff_arb_str,
+            in_active_audit,
+            diffs,
+        }
+    }
+
+    /// Strictly validates a target profile's executor, advisor, arbitrator,
+    /// provider availability, model resolution, reasoning capability, and
+    /// authentication BEFORE mutating live session state.
+    ///
+    /// Never silently falls back to a previous provider or metered API billing.
+    pub fn validate_profile_for_switch(
+        &self,
+        profile: &EngineeringProfile,
+    ) -> Result<(llm::Model, String, Vec<String>), String> {
+        let mut warnings = Vec::new();
+        let (model, thinking) = self.resolve_executor_model(&profile.executor)?;
+        if let Some(retired) = self.catalog.retired_login(&model.provider) {
+            return Err(format!(
+                "executor {}/{} cannot be used: {retired}",
+                model.provider, model.id
+            ));
+        }
+        // For external coding agents (Codex CLI, Claude Code, Muse Code, ACP),
+        // verify the agent binary is installed/reachable (or a test bridge driver is registered).
+        if agents::is_agent_api(&model.api) {
+            let env_lookup = |name: &str| self.catalog.environment_value(name);
+            let prog = agents::program(&model.provider);
+            let driver_installed =
+                agents::bridge().is_some_and(|b| b.handles_provider(&model.provider));
+            let bin_found = match model.provider.as_str() {
+                "codex-cli" => crate::agents_codex::find_binary(env_lookup).is_some(),
+                "claude-code" => crate::agents_claude::find_binary(env_lookup).is_some(),
+                "muse-code" => crate::agents_muse::find_binary(env_lookup).is_some(),
+                _ if !prog.is_empty() => agents::find_on_path(prog, &env_lookup).is_some(),
+                _ => true,
+            };
+            if !bin_found && !driver_installed {
+                return Err(format!(
+                    "coding agent provider `{}` binary (`{prog}`) is not installed or not on PATH; refusing to switch or silently fall back to another provider",
+                    model.provider
+                ));
+            }
+            if self.catalog.auth_overview(&model.provider).active.is_none() && !driver_installed {
+                return Err(format!(
+                    "coding agent provider `{}` is not available/authenticated in GoshCoder catalog",
+                    model.provider
+                ));
+            }
+        }
+        if !profile.executor.thinking.trim().is_empty()
+            && !profile
+                .executor
+                .thinking
+                .trim()
+                .eq_ignore_ascii_case(&thinking)
+        {
+            let supported = stream::supported_thinking_levels(&model).join(", ");
+            warnings.push(format!(
+                "Executor {}/{}: requested reasoning `{}` clamped to effective `{}` (supported: {supported})",
+                model.provider, model.id, profile.executor.thinking, thinking
+            ));
+        }
+        if profile.advisor_enabled
+            && let Some(ref adv) = profile.advisor
+            && adv.is_configured()
+        {
+            let adv_ref = adv.reference();
+            let resolved = match adv.auth {
+                Some(mech) => self.catalog.resolve_model_requiring(&adv_ref, mech),
+                None => self.catalog.resolve_model(&adv_ref),
+            };
+            if let Err(err) = resolved {
+                return Err(format!(
+                    "advisor target `{adv_ref}` failed pre-switch validation: {err}"
+                ));
+            }
+        }
+        if profile.arbitrator_enabled
+            && let Some(ref arb) = profile.arbitrator
+            && arb.is_configured()
+        {
+            let arb_ref = arb.reference();
+            let resolved = match arb.auth {
+                Some(mech) => self.catalog.resolve_model_requiring(&arb_ref, mech),
+                None => self.catalog.resolve_model(&arb_ref),
+            };
+            if let Err(err) = resolved {
+                return Err(format!(
+                    "arbitrator target `{arb_ref}` failed pre-switch validation: {err}"
+                ));
+            }
+        }
+        Ok((model, thinking, warnings))
+    }
+
     /// Re-applies the currently persisted `active_profile`'s executor model,
     /// thinking level, advisor override, and session label to the live runtime.
+    ///
+    /// Returns `Err` without mutating the active executor if the configured
+    /// profile fails validation (never silently falls back to a stale metered model).
     pub fn apply_active_profile(
         &self,
         session: &SessionRuntime,
         advisor: &AdvisorRuntime,
         sync_runtime: &dyn Fn(),
-    ) {
+    ) -> Result<(), String> {
         let profile_name = lock(&self.state).active_profile.clone();
         if !profile_name.is_empty()
             && let Some(prof) = self.settings().profiles.get(&profile_name)
         {
-            if let Ok((model, thinking)) = self.resolve_executor_model(&prof.executor) {
-                session.agent().set_model(model);
-                session.agent().set_thinking_level(thinking);
+            let (model, thinking, warnings) = self.validate_profile_for_switch(prof)?;
+            for w in warnings {
+                self.notices.push(NOTICE_KIND, w);
             }
+            session.agent().set_model(model);
+            session.agent().set_thinking_level(thinking);
             let _ = advisor.apply_profile_override(prof);
         }
         self.sync_session_label(session);
         sync_runtime();
+        Ok(())
+    }
+
+    /// Explicitly reloads `auto.json` from disk, validates provider/model/reasoning/auth,
+    /// and safely reassigns engineering roles within an existing active or paused mission.
+    ///
+    /// - Preserves mission state, budgets, completed findings, consultation history,
+    ///   Git state, and Ralph iteration counts.
+    /// - When replacing an interrupted auditor during an active/paused audit (or when
+    ///   `force_restart_audit` is true), preserves audit independence by archiving
+    ///   incomplete evidence & session non-destructively and opening a fresh isolated
+    ///   Stage 1 audit session on the new auditor WITHOUT double-incrementing unique
+    ///   `audits_in_task`.
+    /// - Never silently falls back to the previous provider or metered API billing on error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reapply_active_profile(
+        &self,
+        profile_override: Option<&str>,
+        force_restart_audit: bool,
+        auto_resume: bool,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_runtime: &dyn Fn(),
+    ) -> Result<ProfileReapplyOutcome, String> {
+        let _guard = self.transition_lock.try_lock().map_err(|_| {
+            "Another Auto Mode transition is already in progress; try again once it completes."
+                .to_owned()
+        })?;
+        let settings = self.reload_config_from_disk();
+        let st_before = lock(&self.state).clone();
+        let target_profile_name = profile_override
+            .map(crate::auto_config::sanitize_profile_name)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (!st_before.active_profile.is_empty()).then(|| st_before.active_profile.clone())
+            })
+            .or_else(|| {
+                if st_before.phase.is_audit()
+                    || st_before.pre_pause_phase.is_some_and(|p| p.is_audit())
+                {
+                    settings.resolved_audit_profile().map(str::to_owned)
+                } else {
+                    settings.resolved_return_profile().map(str::to_owned)
+                }
+            })
+            .ok_or_else(|| {
+                "No active or configured profile to reapply; specify a profile name or configure `auto.json`."
+                    .to_owned()
+            })?;
+        let profile = settings
+            .profiles
+            .get(&target_profile_name)
+            .cloned()
+            .ok_or_else(|| {
+                format!("Profile `{target_profile_name}` does not exist in reloaded `auto.json`.")
+            })?;
+
+        // Validate provider, model, reasoning capability, and auth BEFORE any mutation!
+        let (new_model, eff_thinking, validation_warnings) =
+            self.validate_profile_for_switch(&profile)?;
+        for w in &validation_warnings {
+            self.notices.push(NOTICE_KIND, w.clone());
+        }
+
+        // Flush any unwatermarked metered spend from the outgoing executor before switching.
+        self.flush_executor_usage(session);
+        self.sync_advisor_usage(advisor, &session.agent().session_id());
+
+        let (old_model, old_thinking, _, _) = session.agent().model_and_streaming_meta();
+        let previous_executor = if old_model.provider.is_empty() {
+            "unselected".to_owned()
+        } else if old_thinking.is_empty() {
+            format!("{}/{}", old_model.provider, old_model.id)
+        } else {
+            format!(
+                "{}/{} [{}]",
+                old_model.provider,
+                old_model.id,
+                old_thinking.to_ascii_uppercase()
+            )
+        };
+        let new_executor_ref = format!("{}/{}", new_model.provider, new_model.id);
+        let new_executor = format!("{new_executor_ref} [{}]", eff_thinking.to_ascii_uppercase());
+        let executor_changed = !old_model.provider.eq_ignore_ascii_case(&new_model.provider)
+            || !old_model.id.eq_ignore_ascii_case(&new_model.id);
+
+        let effective_phase = match (st_before.phase, st_before.pre_pause_phase) {
+            (LifecyclePhase::Paused | LifecyclePhase::Blocked, Some(prev)) => prev,
+            (p, _) => p,
+        };
+        let in_audit = effective_phase.is_audit();
+        let needs_independent_restart = in_audit && (executor_changed || force_restart_audit);
+
+        if needs_independent_restart {
+            let source_session_id = session.agent().session_id();
+            let source_session_path = session.path().map(|p| p.to_string_lossy().into_owned());
+            let authoritative = self.capture_authoritative_state(
+                session,
+                advisor,
+                ralph,
+                LifecyclePhase::IndependentAuditStage1,
+                &target_profile_name,
+            );
+            let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
+            let diff_excerpt = git_diff_stat(&self.workspace_root);
+            let mut stage1_prompt =
+                build_audit_stage1_prompt(&authoritative, &[], "", "", &diff_excerpt, &redactor);
+            let reuse_audit_id = st_before
+                .active_audit
+                .as_ref()
+                .map(|a| a.audit_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "audit-{}-{}",
+                        st_before.task_id.max(1),
+                        st_before.audits_in_task.max(1)
+                    )
+                });
+            if !settings.audit.two_stage_independent {
+                stage1_prompt.push('\n');
+                stage1_prompt.push_str(&audit_result_contract_instructions(
+                    &reuse_audit_id,
+                    1,
+                    authoritative.git_commit.trim(),
+                ));
+            }
+            let seed_msg = llm::Message::User(llm::UserMessage::text(stage1_prompt, now_millis()));
+            let label = format_active_session_label(
+                LifecyclePhase::IndependentAuditStage1,
+                &target_profile_name,
+                !auto_resume && st_before.paused,
+                (!auto_resume && st_before.paused)
+                    .then_some(LifecyclePhase::IndependentAuditStage1),
+            );
+            let handle = session
+                .rotate_to_fresh_session(
+                    Some(seed_msg),
+                    Some((new_model.clone(), eff_thinking.clone())),
+                    Some(label),
+                )
+                .map_err(|e| {
+                    format!(
+                        "failed opening fresh independent audit session on {new_executor_ref}: {e}"
+                    )
+                })?;
+            let new_sid = handle
+                .as_ref()
+                .map(|h| h.id.clone())
+                .unwrap_or_else(|| session.agent().session_id());
+            let archived_session_id = Some(source_session_id.clone());
+
+            let _ = advisor.apply_profile_override(&profile);
+
+            let st_committed = {
+                let mut st = lock(&self.state);
+                // Archive incomplete audit evidence non-destructively.
+                let prev_rec = st.active_audit.take();
+                let attempt_rec = ArchivedAuditAttempt {
+                    audit_id: reuse_audit_id.clone(),
+                    stage: prev_rec.as_ref().map_or(1, |r| r.stage),
+                    archived_at_ms: now_millis(),
+                    previous_auditor: previous_executor.clone(),
+                    replacement_auditor: new_executor.clone(),
+                    reason: "auditor reassigned via profile reapply; restarted independently"
+                        .to_owned(),
+                    previous_session_id: Some(source_session_id.clone()),
+                    narrative_excerpt: prev_rec
+                        .as_ref()
+                        .map(|r| r.raw_narrative_excerpt.clone())
+                        .unwrap_or_default(),
+                    confirmed_findings_count: prev_rec
+                        .as_ref()
+                        .map_or(0, |r| r.confirmed_findings.len()),
+                    suspected_findings_count: prev_rec
+                        .as_ref()
+                        .map_or(0, |r| r.suspected_findings.len()),
+                };
+                st.push_archived_audit_attempt(attempt_rec);
+                let archived_sess = ArchivedSessionRecord {
+                    session_id: source_session_id.clone(),
+                    session_path: source_session_path.unwrap_or_default(),
+                    archived_at_ms: now_millis(),
+                    reason: format!("auditor-reassigned: {previous_executor} -> {new_executor}"),
+                    phase_at_archive: effective_phase.as_str().to_owned(),
+                    profile_at_archive: st.active_profile.clone(),
+                    handover_id: format!("audit-restart-{}", now_millis()),
+                    successor_session_id: Some(new_sid),
+                };
+                st.push_archived_session(archived_sess);
+                // Preserve unique audit cycle count (`audits_in_task`) — record as restart/attempt!
+                if st.audits_in_task == 0 {
+                    st.audits_in_task = 1;
+                }
+                st.audit_attempts_in_task = st.audit_attempts_in_task.saturating_add(1);
+                st.audit_restarts_in_task = st.audit_restarts_in_task.saturating_add(1);
+                st.audit_stage1_report = None;
+                st.active_audit = Some(AuditResultRecord::new_in_progress(
+                    reuse_audit_id,
+                    1,
+                    authoritative.git_commit.clone(),
+                ));
+                st.audit_start_advisor_consultations = advisor.overview().totals.consultations;
+                st.decisions_in_session = 0;
+                st.summarizations_in_session = 0;
+                st.executor_msg_watermark_session = Some(session.agent().session_id());
+                st.executor_msg_watermark_count = 0;
+                st.active_profile = target_profile_name.clone();
+                if auto_resume || !st.paused {
+                    st.paused = false;
+                    st.pause_reason = None;
+                    st.pre_pause_phase = None;
+                    st.phase = LifecyclePhase::IndependentAuditStage1;
+                } else {
+                    st.pre_pause_phase = Some(LifecyclePhase::IndependentAuditStage1);
+                    st.phase = LifecyclePhase::Paused;
+                    st.pause_reason = Some(format!(
+                        "Reapplied profile `{target_profile_name}` ({new_executor}); incomplete audit archived and fresh Independent Audit Stage 1 staged. Run `/auto resume` to begin."
+                    ));
+                }
+                if self.is_active() {
+                    st.last_effective_mode = Some(self.mode());
+                }
+                let hist_entry = DecisionHistoryEntry {
+                    id: 0,
+                    timestamp_ms: now_millis(),
+                    trigger: "profile_reapply".to_owned(),
+                    category: st
+                        .current_category
+                        .map_or("independent_audit", |c| c.as_str())
+                        .to_owned(),
+                    complexity: st.current_complexity.unwrap_or(4),
+                    risk: st.current_risk.map_or("high", |r| r.as_str()).to_owned(),
+                    selected_profile: target_profile_name.clone(),
+                    confidence: 1.0,
+                    jev_confidence: None,
+                    jev_recommendation: "user-profile-reapply".to_owned(),
+                    confidence_kind: "user-override".to_owned(),
+                    applied_threshold: None,
+                    decision_authority: DecisionAuthority::UserOverride,
+                    jev_recommendation_status: "profile-reapplied".to_owned(),
+                    policy_outcome: "profile-reapplied-audit-restarted".to_owned(),
+                    from_phase: effective_phase.as_str().to_owned(),
+                    to_phase: LifecyclePhase::IndependentAuditStage1.as_str().to_owned(),
+                    from_profile: st_before.active_profile.clone(),
+                    to_profile: target_profile_name.clone(),
+                    context_strategy: ContextStrategy::FreshSession.as_str().to_owned(),
+                    succeeded: true,
+                    rationale: format!(
+                        "Safely reassigned auditor from {previous_executor} to {new_executor}; archived incomplete audit evidence and opened fresh isolated Stage 1 session (unique audit cycle count preserved at {}).",
+                        st.audits_in_task
+                    ),
+                    budget_note: format!("metered=${:.4}", st.budgets.total_metered_cost_usd()),
+                };
+                st.push_history(hist_entry);
+                save_workspace_state(&self.agent_dir, &self.workspace_root, &st)?;
+                st.clone()
+            };
+            self.sync_session_label_for_state(session, &st_committed);
+            sync_runtime();
+            self.sync_live_snapshot(session, advisor, ralph);
+            let follow_up_prompt = (!st_committed.paused).then(|| {
+                format!(
+                    "{} Begin Independent Audit Stage 1 now on the reassigned auditor ({new_executor}). Follow the isolated Stage 1 audit brief above and report your independent engineering assessment grounded in direct inspection of the repository.",
+                    crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                )
+            });
+            let pause_note = if st_committed.paused {
+                " Mission remains paused; run `/auto resume` (or start with `-continue -auto=full` and `/auto resume`) to begin Stage 1."
+            } else {
+                " Starting fresh Independent Audit Stage 1 now."
+            };
+            let msg = format!(
+                "Reapplied profile `{target_profile_name}`: reassigned auditor {previous_executor} -> {new_executor}. Archived incomplete audit session `{}` and evidence; preserved mission state, budgets, findings, consultation history, Git state, Ralph counts, and unique audit cycle count ({}).{pause_note}",
+                crate::sessionlog::short_id(&source_session_id),
+                st_committed.audits_in_task
+            );
+            return Ok(ProfileReapplyOutcome {
+                profile_name: target_profile_name,
+                previous_executor,
+                new_executor,
+                effective_thinking: eff_thinking,
+                restarted_independent_audit: true,
+                archived_session_id,
+                follow_up_prompt,
+                message: msg,
+            });
+        }
+
+        // Non-audit or same-auditor profile reapplication: switch in place cleanly,
+        // preserving session, mission, budgets, findings, consultation history, Git & Ralph!
+        session.agent().set_model(new_model);
+        session.agent().set_thinking_level(eff_thinking.clone());
+        let _ = session.sync();
+        let _ = advisor.apply_profile_override(&profile);
+
+        let st_committed = {
+            let mut st = lock(&self.state);
+            st.active_profile = target_profile_name.clone();
+            if auto_resume && st.paused {
+                st.paused = false;
+                st.pause_reason = None;
+                st.phase = st
+                    .pre_pause_phase
+                    .take()
+                    .unwrap_or(LifecyclePhase::Implementation);
+            }
+            if self.is_active() {
+                st.last_effective_mode = Some(self.mode());
+            }
+            let hist_entry = DecisionHistoryEntry {
+                id: 0,
+                timestamp_ms: now_millis(),
+                trigger: "profile_reapply".to_owned(),
+                category: st
+                    .current_category
+                    .map_or("project_continuation", |c| c.as_str())
+                    .to_owned(),
+                complexity: st.current_complexity.unwrap_or(3),
+                risk: st
+                    .current_risk
+                    .map_or("moderate", |r| r.as_str())
+                    .to_owned(),
+                selected_profile: target_profile_name.clone(),
+                confidence: 1.0,
+                jev_confidence: None,
+                jev_recommendation: "user-profile-reapply".to_owned(),
+                confidence_kind: "user-override".to_owned(),
+                applied_threshold: None,
+                decision_authority: DecisionAuthority::UserOverride,
+                jev_recommendation_status: "profile-reapplied".to_owned(),
+                policy_outcome: "profile-reapplied".to_owned(),
+                from_phase: st_before.phase.as_str().to_owned(),
+                to_phase: st.phase.as_str().to_owned(),
+                from_profile: st_before.active_profile.clone(),
+                to_profile: target_profile_name.clone(),
+                context_strategy: ContextStrategy::Continue.as_str().to_owned(),
+                succeeded: true,
+                rationale: format!(
+                    "Validated and reapplied profile `{target_profile_name}` ({previous_executor} -> {new_executor}) while preserving mission state, budgets, findings, consultations, Git state, and Ralph counts."
+                ),
+                budget_note: format!("metered=${:.4}", st.budgets.total_metered_cost_usd()),
+            };
+            st.push_history(hist_entry);
+            save_workspace_state(&self.agent_dir, &self.workspace_root, &st)?;
+            st.clone()
+        };
+        self.sync_session_label_for_state(session, &st_committed);
+        sync_runtime();
+        self.sync_live_snapshot(session, advisor, ralph);
+        let msg = format!(
+            "Reapplied profile `{target_profile_name}`: {previous_executor} -> {new_executor}. Preserved mission state, budgets, findings, consultation history, Git state, and Ralph iteration counts."
+        );
+        Ok(ProfileReapplyOutcome {
+            profile_name: target_profile_name,
+            previous_executor,
+            new_executor,
+            effective_thinking: eff_thinking,
+            restarted_independent_audit: false,
+            archived_session_id: None,
+            follow_up_prompt: None,
+            message: msg,
+        })
     }
 
     fn sync_session_label_for_state(&self, session: &SessionRuntime, st: &PersistedAutoState) {
@@ -740,6 +1484,9 @@ impl AutoRuntime {
             }
             _ => {}
         }
+        if self.is_active() {
+            st.last_effective_mode = Some(self.mode());
+        }
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         self.record_session_event("resumed", json!({ "phase": st.phase.as_str() }));
     }
@@ -749,8 +1496,10 @@ impl AutoRuntime {
     ///    after all blocking hardening findings were verified and closed,
     ///    deterministically transitioning to the configured return profile and
     ///    resuming the suspended Ralph mission without repeating hardening.
-    /// 2. Resumes incomplete hardening sessions cleanly without repeating the
-    ///    completed independent audit, scheduling continuation or background wait.
+    /// 2. Detects profile drift during active audits (refusing to silently mix
+    ///    auditor models or fall back to metered billing; pass `reapply_profile = true`
+    ///    via `resume_with_options` to archive incomplete evidence and restart cleanly).
+    /// 3. Resumes incomplete hardening or interrupted audit sessions cleanly.
     pub fn resume_with_session(
         &self,
         session: &SessionRuntime,
@@ -758,6 +1507,52 @@ impl AutoRuntime {
         ralph: Option<&RalphRuntime>,
         sync_advisor: &dyn Fn(),
     ) -> Result<ResumeOutcome, String> {
+        self.resume_with_options(false, session, advisor, ralph, sync_advisor)
+    }
+
+    /// Resumes Auto Mode with optional explicit profile reapplication (`--reapply-profile`).
+    pub fn resume_with_options(
+        &self,
+        reapply_profile: bool,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_advisor: &dyn Fn(),
+    ) -> Result<ResumeOutcome, String> {
+        if reapply_profile {
+            let outcome = self.reapply_active_profile(
+                None,
+                false,
+                true,
+                session,
+                advisor,
+                ralph,
+                sync_advisor,
+            )?;
+            let continuation = match outcome.follow_up_prompt {
+                Some(prompt) => ContinuationAction::ContinuePhase {
+                    prompt,
+                    reason: format!(
+                        "profile `{}` reapplied ({})",
+                        outcome.profile_name, outcome.new_executor
+                    ),
+                },
+                None => {
+                    let phase_now = lock(&self.state).phase;
+                    if phase_now == LifecyclePhase::Hardening {
+                        self.plan_phase_continuation(session, advisor, ralph, true)
+                    } else {
+                        ContinuationAction::Idle
+                    }
+                }
+            };
+            return Ok(ResumeOutcome {
+                message: outcome.message,
+                continuation,
+                transitioned_to_implementation: false,
+            });
+        }
+
         let settings = self.settings();
         let st_snap = lock(&self.state).clone();
         if st_snap
@@ -828,12 +1623,80 @@ impl AutoRuntime {
             }
         }
 
+        // Guard audit independence: if the configured audit profile's executor changed
+        // since this audit session started, do NOT silently mix models or keep the old one.
+        let drift = self.detect_profile_drift(session, advisor);
+        if drift.affects_audit_independence() {
+            let reason = format!(
+                "Profile drift detected during active audit (configured: {}, effective session: {}). Run `/auto profile reapply --resume` (or `/auto resume --reapply-profile`) to archive incomplete audit evidence and restart Independent Audit Stage 1 cleanly on the updated auditor.",
+                drift.configured_executor, drift.effective_executor
+            );
+            self.pause(Some(reason.clone()));
+            self.sync_session_label(session);
+            self.sync_live_snapshot(session, advisor, ralph);
+            return Ok(ResumeOutcome {
+                message: reason.clone(),
+                continuation: ContinuationAction::PauseWithReason { reason },
+                transitioned_to_implementation: false,
+            });
+        }
+
+        // Validate & apply active profile BEFORE unpausing so failures never silently fall back!
+        if let Err(err) = self.apply_active_profile(session, advisor, sync_advisor) {
+            let reason = format!(
+                "Cannot resume: configured profile `{}` failed validation ({err}); keeping mission paused without falling back to a previous provider or metered API.",
+                st_snap.active_profile
+            );
+            self.pause(Some(reason.clone()));
+            self.sync_session_label(session);
+            self.sync_live_snapshot(session, advisor, ralph);
+            return Ok(ResumeOutcome {
+                message: reason.clone(),
+                continuation: ContinuationAction::PauseWithReason { reason },
+                transitioned_to_implementation: false,
+            });
+        }
+
         self.resume();
-        self.apply_active_profile(session, advisor, sync_advisor);
+        self.sync_session_label(session);
+        sync_advisor();
         self.invalidate_ralph_cache();
-        let phase_now = lock(&self.state).phase;
+        let st_now = lock(&self.state).clone();
+        let phase_now = st_now.phase;
         let continuation = if phase_now == LifecyclePhase::Hardening {
             self.plan_phase_continuation(session, advisor, ralph, true)
+        } else if phase_now == LifecyclePhase::IndependentAuditStage1 {
+            ContinuationAction::ContinuePhase {
+                prompt: format!(
+                    "{} Continue Independent Audit Stage 1 now. Inspect the repository directly and complete your independent engineering assessment.",
+                    crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                ),
+                reason: "continuing resumed Independent Audit Stage 1".to_owned(),
+            }
+        } else if phase_now == LifecyclePhase::IndependentAuditStage2 {
+            let audit_id = st_now
+                .active_audit
+                .as_ref()
+                .map(|a| a.audit_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "audit-{}-{}",
+                        st_now.task_id.max(1),
+                        st_now.audits_in_task.max(1)
+                    )
+                });
+            let (_, git_commit, _) = read_git_snapshot(&self.workspace_root);
+            let contract = audit_result_contract_instructions(&audit_id, 2, &git_commit);
+            ContinuationAction::ContinuePhase {
+                prompt: format!(
+                    "{} Continue Independent Audit Stage 2 now and submit the authoritative structured audit result via `{}` (or fenced JSON).\n\n{contract}",
+                    crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
+                    AUDIT_RESULT_TOOL_NAME
+                ),
+                reason: "continuing resumed Independent Audit Stage 2 structured submission"
+                    .to_owned(),
+            }
         } else {
             ContinuationAction::Idle
         };
@@ -1350,12 +2213,37 @@ impl AutoRuntime {
                     || agents::is_agent_api(&model.api),
                 advisor_subscription_backed: ov.advisor_is_subscription,
                 arbitrator_subscription_backed: ov.arbitrator_is_subscription,
-                has_unknown_costs: has_unknown_session_cost,
+                has_unknown_costs: has_unknown_session_cost || ov.has_unknown_metered_costs,
                 session_cumulative_tokens: session_tokens,
                 active_context_percent: self.compute_active_context_percent(session),
+                by_model: ov.by_model.values().cloned().collect(),
             },
+            profile_drift: Some(ov.profile_drift.clone()),
+            next_audit_schedule: Some(self.compute_live_audit_schedule(ralph)),
         };
         let _ = save_live_session_snapshot(&self.agent_dir, &self.workspace_root, &snapshot);
+    }
+
+    /// Computes the full audit schedule including exact Git code-change counts
+    /// since the last completed audit/hardening commit (off the 30 FPS render path).
+    pub fn compute_live_audit_schedule(&self, ralph: Option<&RalphRuntime>) -> NextAuditSchedule {
+        let settings = self.settings();
+        let st = lock(&self.state).clone();
+        let ralph_iter = ralph
+            .and_then(|r| r.current().ok().flatten())
+            .map_or(0, |l| l.iteration);
+        let (code_changes, _, unchanged) = substantive_changed_code_files_since(
+            &self.workspace_root,
+            st.last_audit_git_commit.as_deref(),
+        );
+        compute_next_audit_schedule(
+            &settings,
+            &st,
+            ralph_iter,
+            code_changes,
+            unchanged,
+            now_millis(),
+        )
     }
 
     /// Removes this process's live runtime snapshot cleanly on exit.
@@ -1447,6 +2335,21 @@ impl AutoRuntime {
         let jobs = self.background.list();
         let active_background_jobs = jobs.iter().filter(|j| j.status.is_active()).count();
         let completed_background_jobs = jobs.iter().filter(|j| j.status.is_terminal()).count();
+        let ralph_iter_fast = ralph_summary
+            .split("iter ")
+            .nth(1)
+            .and_then(|s| s.split('/').next())
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let next_audit_schedule = compute_next_audit_schedule(
+            &settings,
+            &st,
+            ralph_iter_fast,
+            adv_ov.snapshot.changes as usize,
+            false,
+            now_millis(),
+        );
+        let profile_drift = self.detect_profile_drift(session, advisor);
         let next_checkpoint = if st.pending_transition.is_some() {
             "awaiting approval (/auto approve)".to_owned()
         } else if st.paused {
@@ -1462,7 +2365,7 @@ impl AutoRuntime {
             }
         } else if settings.audit.enabled && settings.audit.every_n_ralph_iterations > 0 {
             let next_iter = st
-                .last_audit_ralph_iteration
+                .effective_audit_ralph_checkpoint()
                 .saturating_add(settings.audit.every_n_ralph_iterations);
             format!("audit at Ralph iter {next_iter}")
         } else {
@@ -1487,6 +2390,8 @@ impl AutoRuntime {
         let paused_verified_hardening_notice = st.detect_paused_verified_hardening_recovery();
         let archived_sessions_count = st.archived_sessions.len();
         let last_decision = st.history.back().cloned();
+        let audit_attempts = st.audit_attempts_in_task.max(st.audits_in_task);
+        let audit_restarts = st.audit_restarts_in_task;
         AutoOverview {
             mode: settings.mode,
             mode_source,
@@ -1506,6 +2411,8 @@ impl AutoRuntime {
             pending_transition: st.pending_transition,
             context_rotations: st.rotations_in_task,
             audits_completed: st.audits_in_task,
+            audit_attempts,
+            audit_restarts,
             open_audit_findings,
             blocking_audit_findings,
             suspected_audit_findings,
@@ -1538,6 +2445,10 @@ impl AutoRuntime {
             user_override_profile: st.user_override_profile,
             user_override_phase: st.user_override_phase,
             archived_sessions_count,
+            by_model: st.budgets.by_model,
+            has_unknown_metered_costs: st.budgets.has_unknown_metered_costs,
+            profile_drift,
+            next_audit_schedule,
             settings,
         }
     }
@@ -1914,11 +2825,17 @@ impl AutoRuntime {
                 plan: None,
             };
         }
-        let trigger = if st_snapshot.original_objective.is_empty()
-            || matches!(
+        let in_protected_phase = st_snapshot.phase.is_audit()
+            || st_snapshot.phase == LifecyclePhase::Hardening
+            || st_snapshot.active_audit.is_some();
+        let has_active_mission = in_protected_phase
+            || (!matches!(
                 st_snapshot.phase,
-                LifecyclePhase::Idle | LifecyclePhase::Completed
-            ) {
+                LifecyclePhase::Idle | LifecyclePhase::Completed | LifecyclePhase::Cancelled
+            ) && (!st_snapshot.original_objective.is_empty()
+                || !st_snapshot.active_profile.is_empty()
+                || st_snapshot.task_id > 0));
+        let trigger = if !has_active_mission {
             DecisionTrigger::InitialTask
         } else {
             DecisionTrigger::FollowUpMessage
@@ -2016,7 +2933,11 @@ impl AutoRuntime {
         // Update decision counters, Ralph mission eligibility, & budgets.
         {
             let mut st = lock(&self.state);
-            if !plan.is_continuation && trigger == DecisionTrigger::InitialTask {
+            let in_protected_now = st.phase.is_audit()
+                || st.phase == LifecyclePhase::Hardening
+                || st.active_audit.is_some();
+            if !plan.is_continuation && trigger == DecisionTrigger::InitialTask && !in_protected_now
+            {
                 st.task_id = st.task_id.saturating_add(1);
                 st.original_objective = prompt.trim().chars().take(4_000).collect();
                 st.task_started_at_ms = now_millis();
@@ -2063,6 +2984,22 @@ impl AutoRuntime {
                 if plan.jev_cost_usd.is_finite() && plan.jev_cost_usd > 0.0 {
                     st.budgets.decision_engine.metered_cost_usd += plan.jev_cost_usd;
                 }
+                let jev_model = if !plan.jev_model.trim().is_empty() {
+                    plan.jev_model.trim()
+                } else {
+                    settings.decision.model.trim()
+                };
+                let jev_unknown = u32::from(plan.jev_cost_usd <= 0.0 && plan.jev_input_tokens > 0);
+                st.budgets.record_model_usage(
+                    settings.decision.provider.as_str(),
+                    jev_model,
+                    "Decision engine",
+                    1,
+                    plan.jev_input_tokens,
+                    0,
+                    plan.jev_cost_usd,
+                    jev_unknown,
+                );
             }
             st.last_decision_at_ms = now_millis();
             st.current_category = Some(plan.category);
@@ -2239,21 +3176,43 @@ impl AutoRuntime {
                 return Ok(None);
             }
             st.turn_counter = st.turn_counter.saturating_add(1);
+            st.last_effective_mode = Some(self.mode());
             st.clone()
         };
 
-        // Check deterministic periodic audit trigger first!
+        // Check deterministic periodic audit trigger using substantive code changes
+        // since the last completed audit/hardening checkpoint (never counting docs-only
+        // edits or stale pre-hardening changes!).
         let ralph_iter = ralph
             .and_then(|r| r.current().ok().flatten())
             .map_or(0, |l| l.iteration);
-        let audit_due = is_periodic_audit_due(
+        let (git_code_changes, cur_git_commit, unchanged_since_audit) =
+            substantive_changed_code_files_since(
+                &self.workspace_root,
+                st_snap.last_audit_git_commit.as_deref(),
+            );
+        let effective_code_changes = if cur_git_commit.is_some() {
+            git_code_changes
+        } else {
+            verified_changed_files
+        };
+        let audit_due = is_periodic_audit_due_with_context(
             &settings,
             &st_snap,
-            ralph_iter,
-            verified_changed_files,
-            milestone_completed,
-            release_readiness,
-            now_millis(),
+            &AuditEvaluationContext {
+                ralph_iteration: ralph_iter,
+                verified_changed_code_files: effective_code_changes,
+                milestone_completed,
+                milestone_key: cur_git_commit.as_deref(),
+                release_readiness,
+                current_git_commit: cur_git_commit.as_deref(),
+                unchanged_since_last_audit: unchanged_since_audit,
+                has_critical_finding: st_snap
+                    .audit_findings
+                    .iter()
+                    .any(|f| !f.resolved && f.severity.eq_ignore_ascii_case("critical")),
+                now_ms: now_millis(),
+            },
         );
         let effective_trigger = if audit_due.is_some() {
             DecisionTrigger::AuditTriggered
@@ -2298,10 +3257,13 @@ impl AutoRuntime {
             session,
             advisor,
             ralph,
-            None,
+            Some(effective_code_changes),
         );
         input.active_context_percent = active_context_percent;
-        input.changed_files_count = verified_changed_files;
+        input.changed_files_count = effective_code_changes;
+        input.current_git_commit = cur_git_commit;
+        input.unchanged_since_last_audit = unchanged_since_audit;
+        input.development_turns_since_last_audit = st_snap.development_turns_since_last_audit;
 
         // Evaluate deterministic hardening acceptance criteria whenever in Hardening.
         let hardening_acceptance = if effective_trigger == DecisionTrigger::HardeningComplete
@@ -2530,6 +3492,22 @@ impl AutoRuntime {
                 if plan.jev_cost_usd.is_finite() && plan.jev_cost_usd > 0.0 {
                     st.budgets.decision_engine.metered_cost_usd += plan.jev_cost_usd;
                 }
+                let jev_model = if !plan.jev_model.trim().is_empty() {
+                    plan.jev_model.trim()
+                } else {
+                    settings.decision.model.trim()
+                };
+                let jev_unknown = u32::from(plan.jev_cost_usd <= 0.0 && plan.jev_input_tokens > 0);
+                st.budgets.record_model_usage(
+                    settings.decision.provider.as_str(),
+                    jev_model,
+                    "Decision engine",
+                    1,
+                    plan.jev_input_tokens,
+                    0,
+                    plan.jev_cost_usd,
+                    jev_unknown,
+                );
             }
             st.last_decision_at_ms = now_millis();
             st_snap = st.clone();
@@ -2619,7 +3597,8 @@ impl AutoRuntime {
 
     /// Synchronizes newly incurred advisor and arbitrator usage (calls, tokens,
     /// and metered USD cost) from [`AdvisorRuntime`] into `PersistedAutoState.budgets`,
-    /// persisting watermarks so restarts never double-count.
+    /// attributing each new record to its actual `(provider, model)` and persisting
+    /// watermarks so restarts and role switches never double-count.
     pub fn sync_advisor_usage(&self, advisor: &AdvisorRuntime, session_id: &str) {
         if !self.is_active() {
             return;
@@ -2637,6 +3616,8 @@ impl AutoRuntime {
             wm.arbitrator_out = 0;
             wm.arbitrator_cost_usd = 0.0;
         }
+        let prev_adv_calls = wm.advisor_calls as usize;
+        let prev_arb_calls = wm.arbitrator_calls as usize;
         let d_adv_calls = ov.totals.consultations.saturating_sub(wm.advisor_calls);
         let d_adv_in = ov.totals.input_tokens.saturating_sub(wm.advisor_in);
         let d_adv_out = ov.totals.output_tokens.saturating_sub(wm.advisor_out);
@@ -2690,6 +3671,21 @@ impl AutoRuntime {
                 || agents::is_agent_provider(&ov.settings.arbitrator.provider)
         });
 
+        let new_adv_records: Vec<crate::advisor_runtime::Record> = if d_adv_calls > 0 {
+            advisor.history().into_iter().skip(prev_adv_calls).collect()
+        } else {
+            Vec::new()
+        };
+        let new_arb_records: Vec<crate::advisor_runtime::ArbitrationRecord> = if d_arb_calls > 0 {
+            advisor
+                .arbitrations()
+                .into_iter()
+                .skip(prev_arb_calls)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut st = lock(&self.state);
         if d_adv_calls > 0 || d_adv_in > 0 || d_adv_out > 0 || d_adv_cost > 0.0 {
             st.budgets.advisor.calls = st.budgets.advisor.calls.saturating_add(d_adv_calls);
@@ -2700,6 +3696,46 @@ impl AutoRuntime {
             st.budgets.advisor.is_subscription_or_agent = adv_sub;
             if !adv_sub && d_adv_cost.is_finite() && d_adv_cost > 0.0 {
                 st.budgets.advisor.metered_cost_usd += d_adv_cost;
+            }
+            let mut attributed = 0usize;
+            for rec in &new_adv_records {
+                if let Some((prov, model_id)) = rec.target.split_once('/') {
+                    let is_sub = agents::is_agent_provider(prov)
+                        || rec.billing.to_ascii_lowercase().contains("subscription")
+                        || rec.billing.to_ascii_lowercase().contains("agent sign-in");
+                    if !is_sub {
+                        let tok = rec
+                            .input_tokens
+                            .saturating_add(rec.output_tokens)
+                            .saturating_add(rec.cache_read_tokens);
+                        let unknown = u32::from(rec.metered_cost_usd <= 0.0 && tok > 0);
+                        st.budgets.record_model_usage(
+                            prov,
+                            model_id,
+                            "Advisor",
+                            1,
+                            rec.input_tokens.saturating_add(rec.cache_read_tokens),
+                            rec.output_tokens,
+                            rec.metered_cost_usd,
+                            unknown,
+                        );
+                    }
+                    attributed += 1;
+                }
+            }
+            if attributed == 0 && !adv_sub && !ov.settings.provider.is_empty() {
+                let unknown =
+                    u32::from(d_adv_cost <= 0.0 && d_adv_in.saturating_add(d_adv_out) > 0);
+                st.budgets.record_model_usage(
+                    &ov.settings.provider,
+                    &ov.settings.model,
+                    "Advisor",
+                    d_adv_calls.max(1),
+                    d_adv_in,
+                    d_adv_out,
+                    d_adv_cost,
+                    unknown,
+                );
             }
         }
         if d_arb_calls > 0 || d_arb_in > 0 || d_arb_out > 0 || d_arb_cost > 0.0 {
@@ -2715,6 +3751,46 @@ impl AutoRuntime {
             if !arb_sub && d_arb_cost.is_finite() && d_arb_cost > 0.0 {
                 st.budgets.arbitrator.metered_cost_usd += d_arb_cost;
             }
+            let mut attributed = 0usize;
+            for arb in &new_arb_records {
+                if let Some((prov, model_id)) = arb.target.split_once('/') {
+                    let is_sub = agents::is_agent_provider(prov)
+                        || arb.billing.to_ascii_lowercase().contains("subscription")
+                        || arb.billing.to_ascii_lowercase().contains("agent sign-in");
+                    if !is_sub {
+                        let tok = arb
+                            .input_tokens
+                            .saturating_add(arb.output_tokens)
+                            .saturating_add(arb.cache_read_tokens);
+                        let unknown = u32::from(arb.metered_cost_usd <= 0.0 && tok > 0);
+                        st.budgets.record_model_usage(
+                            prov,
+                            model_id,
+                            "Arbitrator",
+                            1,
+                            arb.input_tokens.saturating_add(arb.cache_read_tokens),
+                            arb.output_tokens,
+                            arb.metered_cost_usd,
+                            unknown,
+                        );
+                    }
+                    attributed += 1;
+                }
+            }
+            if attributed == 0 && !arb_sub && !ov.settings.arbitrator.provider.is_empty() {
+                let unknown =
+                    u32::from(d_arb_cost <= 0.0 && d_arb_in.saturating_add(d_arb_out) > 0);
+                st.budgets.record_model_usage(
+                    &ov.settings.arbitrator.provider,
+                    &ov.settings.arbitrator.model,
+                    "Arbitrator",
+                    d_arb_calls.max(1),
+                    d_arb_in,
+                    d_arb_out,
+                    d_arb_cost,
+                    unknown,
+                );
+            }
         }
         st.advisor_sync_watermark_session = Some(wm_snap.session_id);
         st.advisor_sync_watermark_consultations = wm_snap.advisor_calls;
@@ -2725,6 +3801,93 @@ impl AutoRuntime {
         st.arbitrator_sync_watermark_in_tokens = wm_snap.arbitrator_in;
         st.arbitrator_sync_watermark_out_tokens = wm_snap.arbitrator_out;
         st.arbitrator_sync_watermark_cost_usd = wm_snap.arbitrator_cost_usd;
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    fn is_provider_subscription(&self, provider: &str, api: &str) -> bool {
+        agents::is_agent_api(api)
+            || agents::is_agent_provider(provider)
+            || self
+                .catalog
+                .auth_overview(provider)
+                .active
+                .is_some_and(|m| {
+                    let ov = self.catalog.auth_overview(provider);
+                    advisor::billing(provider, m, &ov.environment).kind
+                        == advisor::BillingKind::Subscription
+                })
+    }
+
+    /// Flushes any unwatermarked assistant messages from `session` into
+    /// `PersistedAutoState.budgets` without altering failure/progress counters.
+    /// Called before in-place compaction or fresh-session rotation so no metered
+    /// expenditure is dropped or double-counted across context transitions.
+    pub fn flush_executor_usage(&self, session: &SessionRuntime) {
+        if !self.is_active() {
+            return;
+        }
+        let session_id = session.agent().session_id();
+        let start_idx = {
+            let st = lock(&self.state);
+            if st.executor_msg_watermark_session.as_deref() == Some(session_id.as_str()) {
+                st.executor_msg_watermark_count
+            } else {
+                0
+            }
+        };
+        let (deltas, new_count) = session.agent().assistant_model_usage_since(start_idx);
+        if deltas.is_empty() {
+            let mut st = lock(&self.state);
+            if st.executor_msg_watermark_session.as_deref() != Some(session_id.as_str())
+                || st.executor_msg_watermark_count != new_count
+            {
+                st.executor_msg_watermark_session = Some(session_id);
+                st.executor_msg_watermark_count = new_count;
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            }
+            return;
+        }
+        let settings = self.settings();
+        let mut st = lock(&self.state);
+        let active_role = settings.profiles.get(&st.active_profile).map(|p| p.role);
+        let role_label = if st.phase.is_audit() || active_role == Some(ProfileRole::Audit) {
+            "Audit"
+        } else if active_role == Some(ProfileRole::Specialist) {
+            "Specialist"
+        } else {
+            "Executor"
+        };
+        for d in deltas {
+            let is_sub = self.is_provider_subscription(&d.provider, &d.api);
+            let counter = if st.phase.is_audit() || active_role == Some(ProfileRole::Audit) {
+                &mut st.budgets.audits
+            } else if active_role == Some(ProfileRole::Specialist) {
+                &mut st.budgets.specialist
+            } else {
+                &mut st.budgets.executor
+            };
+            counter.calls = counter.calls.saturating_add(d.calls);
+            counter.input_tokens = counter.input_tokens.saturating_add(d.input_tokens);
+            counter.output_tokens = counter.output_tokens.saturating_add(d.output_tokens);
+            counter.is_subscription_or_agent = is_sub;
+            if !is_sub && d.cost_usd.is_finite() && d.cost_usd > 0.0 {
+                counter.metered_cost_usd += d.cost_usd;
+            }
+            if !is_sub {
+                st.budgets.record_model_usage(
+                    &d.provider,
+                    &d.model,
+                    role_label,
+                    d.calls,
+                    d.input_tokens,
+                    d.output_tokens,
+                    d.cost_usd,
+                    d.unknown_cost_calls,
+                );
+            }
+        }
+        st.executor_msg_watermark_session = Some(session_id);
+        st.executor_msg_watermark_count = new_count;
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
     }
 
@@ -2748,21 +3911,36 @@ impl AutoRuntime {
         };
         let (in_tokens, out_tokens, cost_usd, failed, last_text, new_count, model) =
             session.agent().assistant_usage_since(start_idx);
-        let is_agent_or_sub = agents::is_agent_api(&model.api)
-            || self
-                .catalog
-                .auth_overview(&model.provider)
-                .active
-                .is_some_and(|m| {
-                    let ov = self.catalog.auth_overview(&model.provider);
-                    advisor::billing(&model.provider, m, &ov.environment).kind
-                        == advisor::BillingKind::Subscription
-                });
+        let (model_deltas, _) = session.agent().assistant_model_usage_since(start_idx);
+        let is_agent_or_sub = self.is_provider_subscription(&model.provider, &model.api);
         if self.is_active() {
+            let settings = self.settings();
             {
                 let mut st = lock(&self.state);
                 st.executor_msg_watermark_session = Some(session_id);
                 st.executor_msg_watermark_count = new_count;
+                let active_role = settings.profiles.get(&st.active_profile).map(|p| p.role);
+                let role_label = if st.phase.is_audit() || active_role == Some(ProfileRole::Audit) {
+                    "Audit"
+                } else if active_role == Some(ProfileRole::Specialist) {
+                    "Specialist"
+                } else {
+                    "Executor"
+                };
+                for d in &model_deltas {
+                    if !self.is_provider_subscription(&d.provider, &d.api) {
+                        st.budgets.record_model_usage(
+                            &d.provider,
+                            &d.model,
+                            role_label,
+                            d.calls,
+                            d.input_tokens,
+                            d.output_tokens,
+                            d.cost_usd,
+                            d.unknown_cost_calls,
+                        );
+                    }
+                }
             }
             self.observe_turn_outcome(
                 failed,
@@ -2792,10 +3970,15 @@ impl AutoRuntime {
         }
         let settings = self.settings();
         let mut st = lock(&self.state);
+        st.last_effective_mode = Some(self.mode());
         if failed {
             st.consecutive_failures = st.consecutive_failures.saturating_add(1);
         } else if made_file_or_test_progress {
             st.consecutive_failures = 0;
+            if st.phase == LifecyclePhase::Implementation {
+                st.development_turns_since_last_audit =
+                    st.development_turns_since_last_audit.saturating_add(1);
+            }
         }
         if made_file_or_test_progress {
             st.unproductive_turns = 0;
@@ -4035,6 +5218,7 @@ impl AutoRuntime {
                             }
                         }
                     } else if let Some(ref ho) = handover_opt {
+                        self.flush_executor_usage(session);
                         let summaries = session.agent().state().compactions;
                         match compaction::compact_with_precomputed_summary(
                             session.agent(),
@@ -4043,6 +5227,13 @@ impl AutoRuntime {
                         ) {
                             Ok(_) => {
                                 compacted_in_place = true;
+                                {
+                                    let sid = session.agent().session_id();
+                                    let count = session.agent().message_count();
+                                    let mut st = lock(&self.state);
+                                    st.executor_msg_watermark_session = Some(sid);
+                                    st.executor_msg_watermark_count = count;
+                                }
                                 notices.push(
                                     "Compacted context using independent summarizer.".to_owned(),
                                 );
@@ -4105,11 +5296,23 @@ impl AutoRuntime {
                     st.ralph_mission_authorized,
                 )
             };
-            let should_ensure_ralph = dest_ralph_enabled
-                && !to_phase.is_audit()
-                && (plan.activate_ralph
-                    || (to_phase == LifecyclePhase::Implementation
-                        && (has_suspended_ralph || mission_authorized)));
+            let has_paused_ralph = ralph
+                .and_then(|r| r.store().list(false).ok())
+                .is_some_and(|loops| loops.iter().any(|l| l.status == LoopStatus::Paused));
+            let returning_from_audit_or_hardening = to_phase == LifecyclePhase::Implementation
+                && (from_phase.is_audit() || from_phase == LifecyclePhase::Hardening);
+            let allow_resume_only_existing_ralph = returning_from_audit_or_hardening
+                && (has_suspended_ralph || has_paused_ralph)
+                && (dest_ralph_enabled
+                    || target_profile
+                        .as_ref()
+                        .is_some_and(|p| p.role == crate::auto_config::ProfileRole::Sustained));
+            let should_ensure_ralph = !to_phase.is_audit()
+                && ((dest_ralph_enabled
+                    && (plan.activate_ralph
+                        || (to_phase == LifecyclePhase::Implementation
+                            && (has_suspended_ralph || mission_authorized || has_paused_ralph))))
+                    || allow_resume_only_existing_ralph);
             if should_ensure_ralph
                 && let Some(ralph_rt) = ralph
                 && let Some(ref prof) = target_profile
@@ -4135,8 +5338,31 @@ impl AutoRuntime {
             } else {
                 None
             };
+            let ralph_iter_post_transition = ralph
+                .and_then(|r| r.current().ok().flatten())
+                .map(|l| l.iteration)
+                .or_else(|| active_ralph.as_ref().map(|r| r.iteration))
+                .or_else(|| {
+                    ralph
+                        .and_then(|r| r.store().list(false).ok())
+                        .and_then(|loops| {
+                            loops
+                                .into_iter()
+                                .filter(|l| {
+                                    matches!(l.status, LoopStatus::Active | LoopStatus::Paused)
+                                })
+                                .map(|l| l.iteration)
+                                .max()
+                        })
+                });
+            let ralph_confirmed_active = ralph
+                .and_then(|r| r.current().ok().flatten())
+                .is_some_and(|l| l.status == LoopStatus::Active);
             let st_committed = {
                 let mut st = lock(&self.state);
+                if self.is_active() {
+                    st.last_effective_mode = Some(self.mode());
+                }
                 if (to_phase.is_audit()
                     || plan.escalate_specialist
                     || to_phase == LifecyclePhase::Hardening)
@@ -4156,12 +5382,61 @@ impl AutoRuntime {
                     if let Some(rec) = st.active_audit.take() {
                         st.last_audit_result = Some(rec);
                     }
+                    // Reset periodic audit timers, Ralph iteration checkpoints,
+                    // development turn counter, and baseline Git commit so hardening
+                    // or clean audit completion NEVER triggers an immediate follow-up audit!
+                    let checkpoint_iter = ralph_iter_post_transition
+                        .unwrap_or_else(|| st.effective_audit_ralph_checkpoint());
+                    st.reset_audit_schedule_checkpoints(
+                        now_millis(),
+                        checkpoint_iter,
+                        Some(authoritative.git_commit.clone()),
+                        from_phase == LifecyclePhase::Hardening,
+                    );
                 }
-                if to_phase == LifecyclePhase::IndependentAuditStage1 {
-                    st.audits_in_task = st.audits_in_task.saturating_add(1);
+                if to_phase == LifecyclePhase::IndependentAuditStage1
+                    && (from_phase != LifecyclePhase::IndependentAuditStage1
+                        || plan.context_strategy != ContextStrategy::Continue
+                        || st.active_audit.is_none())
+                {
+                    let is_restart = from_phase.is_audit()
+                        || (from_phase == LifecyclePhase::Paused
+                            && st
+                                .active_audit
+                                .as_ref()
+                                .is_some_and(|a| !a.status.is_valid_submitted_outcome()));
+                    if is_restart {
+                        if st.audits_in_task == 0 {
+                            st.audits_in_task = 1;
+                        }
+                        st.audit_attempts_in_task = st.audit_attempts_in_task.saturating_add(1);
+                        st.audit_restarts_in_task = st.audit_restarts_in_task.saturating_add(1);
+                    } else {
+                        st.audits_in_task = st.audits_in_task.saturating_add(1);
+                        st.audit_attempts_in_task = st
+                            .audit_attempts_in_task
+                            .max(st.audits_in_task.saturating_sub(1))
+                            .saturating_add(1);
+                    }
                     st.last_audit_at_ms = now_millis();
-                    if let Some(ref r) = active_ralph {
-                        st.last_audit_ralph_iteration = r.iteration;
+                    if let Some(iter_now) = ralph_iter_post_transition {
+                        st.last_audit_ralph_iteration = iter_now;
+                    }
+                    st.last_audit_trigger_reason = Some(if plan.rationale.trim().is_empty() {
+                        format!("trigger: {}", plan.trigger.as_str())
+                    } else {
+                        plan.rationale.clone()
+                    });
+                    let commit_tag = authoritative.git_commit.trim();
+                    if !commit_tag.is_empty() && commit_tag != "unknown" {
+                        let rat_low = plan.rationale.to_ascii_lowercase();
+                        if rat_low.contains("milestone") {
+                            st.triggered_milestone_keys.insert(commit_tag.to_owned());
+                        }
+                        if rat_low.contains("release readiness") {
+                            st.triggered_release_readiness_commits
+                                .insert(commit_tag.to_owned());
+                        }
                     }
                     if let Some(prior) = preserved_prior_for_audit_stage2 {
                         st.audit_prior_handover = Some(prior);
@@ -4186,7 +5461,8 @@ impl AutoRuntime {
                 if let Some(ref loop_name) = suspended_ralph_loop {
                     st.suspended_ralph_loop = Some(loop_name.clone());
                 } else if resumed_ralph_loop.is_some()
-                    || (dest_ralph_enabled && to_phase == LifecyclePhase::Implementation)
+                    || created_ralph_loop.is_some()
+                    || (ralph_confirmed_active && to_phase == LifecyclePhase::Implementation)
                 {
                     st.suspended_ralph_loop = None;
                 }
@@ -4428,6 +5704,8 @@ impl AutoRuntime {
     }
 
     fn record_summarizer_usage(&self, out: &crate::summarizer::SummarizationOutcome) {
+        let sum_cfg = self.settings().summarizer;
+        let is_sub = self.is_provider_subscription(&sum_cfg.provider, "");
         let mut st = lock(&self.state);
         st.summarizations_in_task = st.summarizations_in_task.saturating_add(1);
         st.summarizations_in_session = st.summarizations_in_session.saturating_add(1);
@@ -4442,8 +5720,25 @@ impl AutoRuntime {
             .summarizer
             .output_tokens
             .saturating_add(out.output_tokens);
-        if out.metered_cost_usd.is_finite() && out.metered_cost_usd > 0.0 {
+        st.budgets.summarizer.is_subscription_or_agent = is_sub;
+        if !is_sub && out.metered_cost_usd.is_finite() && out.metered_cost_usd > 0.0 {
             st.budgets.summarizer.metered_cost_usd += out.metered_cost_usd;
+        }
+        if !is_sub && sum_cfg.is_configured() {
+            let unknown = u32::from(
+                out.metered_cost_usd <= 0.0
+                    && out.input_tokens.saturating_add(out.output_tokens) > 0,
+            );
+            st.budgets.record_model_usage(
+                &sum_cfg.provider,
+                &sum_cfg.model,
+                "Summarizer",
+                1,
+                out.input_tokens,
+                out.output_tokens,
+                out.metered_cost_usd,
+                unknown,
+            );
         }
     }
 
@@ -4461,6 +5756,9 @@ impl AutoRuntime {
         rotated_session: &mut bool,
         transferred_ralph_loop: &mut Option<String>,
     ) -> Result<ArchivedSessionRecord, String> {
+        // Flush any unwatermarked metered expenditure from the outgoing session
+        // before rotating so accumulated task spend is never lost or double-counted.
+        self.flush_executor_usage(session);
         let source_id = tx.source_session_id.clone();
         let source_path = tx.source_session_path.clone().unwrap_or_default();
         let handover_id = handover.map_or_else(|| tx.tx_id.clone(), |h| h.handover_id.clone());
@@ -4586,7 +5884,19 @@ impl AutoRuntime {
             let st = lock(&self.state);
             (st.task_id.max(1), st.suspended_ralph_loop.clone())
         };
-        let loop_name = suspended_name.unwrap_or_else(|| format!("auto-task-{task_id}"));
+        let fallback_paused_name = if suspended_name.is_none() {
+            ralph_rt.store().list(false).ok().and_then(|loops| {
+                loops
+                    .into_iter()
+                    .find(|l| l.status == LoopStatus::Paused)
+                    .map(|l| l.name)
+            })
+        } else {
+            None
+        };
+        let loop_name = suspended_name
+            .or(fallback_paused_name)
+            .unwrap_or_else(|| format!("auto-task-{task_id}"));
         // If a paused/suspended loop for this mission exists, resume it preserving
         // its exact iteration count (do NOT call RalphCommand::Resume which adds +1!).
         if let Ok(existing) = ralph_rt.store().named(&loop_name) {
@@ -4604,6 +5914,9 @@ impl AutoRuntime {
                 ));
                 return Ok((None, Some(loop_name)));
             }
+            return Ok((None, None));
+        }
+        if !profile.ralph_enabled {
             return Ok((None, None));
         }
         let task_doc = format!(
@@ -4828,7 +6141,11 @@ impl AutoRuntime {
         ClassificationInput {
             trigger: trigger.as_str().to_owned(),
             user_message: user_message.to_owned(),
-            has_active_task: !st.original_objective.is_empty()
+            has_active_task: (!st.original_objective.is_empty()
+                || st.phase.is_audit()
+                || st.phase == LifecyclePhase::Hardening
+                || st.active_audit.is_some()
+                || (st.task_id > 0 && !st.active_profile.is_empty()))
                 && !matches!(
                     st.phase,
                     LifecyclePhase::Idle | LifecyclePhase::Completed | LifecyclePhase::Cancelled
@@ -4873,6 +6190,13 @@ impl AutoRuntime {
             hardening_advisor_reviewed,
             active_background_jobs_count: active_bg_jobs,
             audit_summary,
+            current_git_commit: None,
+            unchanged_since_last_audit: false,
+            has_critical_finding: st
+                .audit_findings
+                .iter()
+                .any(|f| !f.resolved && f.severity.eq_ignore_ascii_case("critical")),
+            development_turns_since_last_audit: st.development_turns_since_last_audit,
             explicit_user_constraints: st.explicit_constraints.clone(),
             state_version: format!(
                 "t{}:p{}:r{}:f{}:u{}:a{}:b{}:bg{}:ha{}",
@@ -6893,6 +8217,185 @@ mod tests {
                 .as_ref()
                 .is_some_and(|h| h.narrative.is_none()),
             "degraded handover must contain authoritative state only"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn profile_drift_reapply_preserves_state_archives_incomplete_audit_and_blocks_silent_fallback()
+    {
+        let (root, catalog, session, advisor_rt, auto_rt) = build_fixture("profile-drift-reapply");
+
+        // Start a Ralph loop at iteration 14 and pause it for an active Stage 1 audit originally
+        // running on openai/gpt-4o with $8.42 accumulated metered spend and 2 completed audits.
+        let ralph_rt = RalphRuntime::attach(
+            &session,
+            ralph::Store::new(root.join("work"), session.agent().session_id()),
+            "base".to_owned(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .unwrap();
+        ralph_rt
+            .execute(ralph::RalphCommand::Start {
+                name: "goshdos-mission".to_owned(),
+                task_content: "# GoshDOS\n- [ ] Continue kernel work\n".to_owned(),
+                options: ralph::LoopOptions {
+                    max_iterations: 100,
+                    items_per_iteration: 1,
+                    reflect_every: 5,
+                },
+            })
+            .expect("start ralph");
+        let mut loop_state = ralph_rt
+            .store()
+            .load("goshdos-mission", false)
+            .expect("load ralph")
+            .expect("ralph exists");
+        for _ in 0..13 {
+            let _ = ralph_rt.store().advance(&mut loop_state);
+        }
+        let _ = ralph_rt.store().suspend_for_phase("goshdos-mission");
+
+        let initial_model = catalog
+            .resolve_model("openai/gpt-4o")
+            .expect("gpt-4o in test catalog")
+            .model;
+        session.agent().set_model(initial_model);
+        session.agent().set_thinking_level("high");
+        {
+            let mut st = lock(&auto_rt.state);
+            st.phase = LifecyclePhase::IndependentAuditStage1;
+            st.active_profile = "audit".to_owned();
+            st.audits_in_task = 2;
+            st.audit_attempts_in_task = 2;
+            st.audit_restarts_in_task = 0;
+            st.budgets.executor.metered_cost_usd = 8.42;
+            st.budgets
+                .record_model_usage("openai", "gpt-4o", "Executor", 4, 40_000, 10_000, 8.42, 0);
+            st.push_audit_finding(
+                "high".to_owned(),
+                "Prior open finding".to_owned(),
+                "src/usb.rs:42".to_owned(),
+            );
+            st.active_audit = Some(AuditResultRecord::new_in_progress(
+                "audit-1-2".to_owned(),
+                1,
+                "abc1234".to_owned(),
+            ));
+            st.paused = true;
+            st.pre_pause_phase = Some(LifecyclePhase::IndependentAuditStage1);
+            st.phase = LifecyclePhase::Paused;
+        }
+
+        // Update auto.json on disk to reassign the `audit` profile executor to a nonexistent model
+        // first -> drift MUST be detected AND reapply MUST reject without mutating or falling back!
+        auto_rt
+            .edit_store(|s| {
+                s.set(
+                    Scope::Global,
+                    "profiles.audit.executor.provider",
+                    json!("openai"),
+                )?;
+                s.set(
+                    Scope::Global,
+                    "profiles.audit.executor.model",
+                    json!("nonexistent-model-xyz"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let drift_bad = auto_rt.detect_profile_drift(&session, &advisor_rt);
+        assert!(
+            drift_bad.has_drift(),
+            "must detect persisted vs configured drift"
+        );
+        let err = auto_rt
+            .reapply_active_profile(
+                None,
+                false,
+                true,
+                &session,
+                &advisor_rt,
+                Some(&ralph_rt),
+                &|| {},
+            )
+            .expect_err("invalid model must fail validation cleanly without silent fallback");
+        assert!(
+            err.to_ascii_lowercase().contains("not found")
+                || err.to_ascii_lowercase().contains("unknown")
+                || err.to_ascii_lowercase().contains("unavailable"),
+            "unexpected validation error: {err}"
+        );
+        // Verify zero state loss and zero silent provider change after failed validation!
+        assert_eq!(session.agent().model_and_streaming_meta().0.id, "gpt-4o");
+        assert!((auto_rt.state_snapshot().budgets.executor.metered_cost_usd - 8.42).abs() < 1e-6);
+
+        // Now update `profiles.audit.executor` to a valid different model (`openai/gpt-4o-mini`)
+        // and reapply safely!
+        auto_rt
+            .edit_store(|s| {
+                s.set(
+                    Scope::Global,
+                    "profiles.audit.executor.provider",
+                    json!("openai"),
+                )?;
+                s.set(
+                    Scope::Global,
+                    "profiles.audit.executor.model",
+                    json!("gpt-4o-mini"),
+                )?;
+                s.set(
+                    Scope::Global,
+                    "profiles.audit.executor.thinking",
+                    json!("medium"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let outcome = auto_rt
+            .reapply_active_profile(
+                None,
+                false,
+                true,
+                &session,
+                &advisor_rt,
+                Some(&ralph_rt),
+                &|| {},
+            )
+            .expect("safe profile reapply should succeed");
+        assert!(
+            outcome.restarted_independent_audit,
+            "replacing interrupted auditor must archive incomplete evidence and restart Stage 1 independently"
+        );
+        assert_eq!(
+            session.agent().model_and_streaming_meta().0.id,
+            "gpt-4o-mini"
+        );
+
+        let after = auto_rt.state_snapshot();
+        assert_eq!(after.phase, LifecyclePhase::IndependentAuditStage1);
+        assert!(!after.paused);
+        // Unique audit count preserved (2), while restarts & attempts tracked separately!
+        assert_eq!(after.audits_in_task, 2);
+        assert_eq!(after.audit_restarts_in_task, 1);
+        assert_eq!(after.audit_attempts_in_task, 3);
+        // Metered budgets, prior findings, archived session, and Ralph iteration 14 preserved!
+        assert!((after.budgets.executor.metered_cost_usd - 8.42).abs() < 1e-6);
+        assert_eq!(after.audit_findings.len(), 1);
+        assert!(!after.archived_sessions.is_empty());
+        let ralph_loop = ralph_rt
+            .store()
+            .load("goshdos-mission", false)
+            .expect("load ralph")
+            .expect("ralph preserved");
+        assert_eq!(ralph_loop.iteration, 14);
+        assert!(
+            !auto_rt
+                .detect_profile_drift(&session, &advisor_rt)
+                .has_drift(),
+            "drift must clear immediately once profile is reapplied"
         );
 
         let _ = fs::remove_dir_all(root);

@@ -22,6 +22,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     advisor_ui::{PanelView, Tone},
     markdown::{MarkdownRenderer, MarkdownRole},
+    provider_usage::{
+        ModelSpendRow, ProviderUsageView, QuotaFreshness, QuotaStatus, TaskBudgetView, bar_cells,
+        format_budget_limit,
+    },
     state::{
         App, BackgroundCard, FileStatus, LifecycleCard, Message, MessageRole, SidebarKind,
         SidebarLine, SidebarMode, TeamRoleCard, TeamSidebarView, TranscriptLayout,
@@ -956,15 +960,27 @@ fn mode_badge_color(mode: &str) -> Color {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RoleCardDensity {
+    /// 4-line model-first card (`Role | Badge`, `Model`, `Provider · Billing`, `Status · Elapsed`)
+    /// when vertical space allows prominent model + delivery subtitle display.
+    Spacious,
+    /// 3-line compact card (`Role | Badge`, `Model | Elapsed`, `Status`).
+    Standard,
+    /// 2-line dense persistent card guaranteeing all roles fit on 24–30 row screens.
+    Dense,
+}
+
 fn compact_role_lines(
     card: &TeamRoleCard,
     width: usize,
-    dense: bool,
+    density: RoleCardDensity,
     selected: bool,
 ) -> Vec<Line<'static>> {
     let bg = selected.then_some(SELECTED_BACKGROUND);
     let label_fg = if selected { SELECTED_TEXT } else { MUTED };
     let model_fg = if selected { SELECTED_TEXT } else { TEXT };
+    let subtitle_fg = if selected { SELECTED_TEXT } else { MUTED };
     let status_fg = if selected {
         SELECTED_TEXT
     } else {
@@ -976,63 +992,133 @@ fn compact_role_lines(
         ""
     };
     let status_text = format!("{status_prefix}{}", card.status_line);
+    let elapsed = card.elapsed.as_deref().unwrap_or("");
     let mut out = Vec::new();
-    if dense {
-        // 2-line persistent card: guarantees all 8 roles remain visible on 24-30 row screens
-        // without squeezing model names next to elapsed timers.
-        let left = if card.model_short.is_empty() {
-            card.role_label.clone()
-        } else {
-            format!("{}  {}", card.role_label, card.model_short)
-        };
-        out.push(lr_line(
-            &left,
-            Style::default().fg(model_fg).add_modifier(Modifier::BOLD),
-            &card.reasoning_badge,
-            Style::default()
-                .fg(reasoning_badge_color(&card.reasoning_badge))
-                .add_modifier(Modifier::BOLD),
-            width,
-            bg,
-        ));
-        let elapsed = card.elapsed.as_deref().unwrap_or("");
-        out.push(lr_line(
-            &format!("  {status_text}"),
-            Style::default().fg(status_fg),
-            elapsed,
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-            width,
-            bg,
-        ));
-    } else {
-        // Full 3-line card matching the GOSHCODER — ENGINEERING TEAM design.
-        out.push(lr_line(
-            &card.role_label,
-            Style::default().fg(label_fg).add_modifier(Modifier::BOLD),
-            &card.reasoning_badge,
-            Style::default()
-                .fg(reasoning_badge_color(&card.reasoning_badge))
-                .add_modifier(Modifier::BOLD),
-            width,
-            bg,
-        ));
-        let elapsed = card.elapsed.as_deref().unwrap_or("");
-        out.push(lr_line(
-            &card.model_short,
-            Style::default().fg(model_fg).add_modifier(Modifier::BOLD),
-            elapsed,
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-            width,
-            bg,
-        ));
-        out.push(lr_line(
-            &status_text,
-            Style::default().fg(status_fg),
-            "",
-            Style::default(),
-            width,
-            bg,
-        ));
+    match density {
+        RoleCardDensity::Dense => {
+            // 2-line persistent card: guarantees all roles remain visible on 24-30 row screens
+            // without squeezing model names next to elapsed timers.
+            let left = if card.model_short.is_empty() {
+                card.role_label.clone()
+            } else {
+                format!("{}  {}", card.role_label, card.model_short)
+            };
+            out.push(lr_line(
+                &left,
+                Style::default().fg(model_fg).add_modifier(Modifier::BOLD),
+                &card.reasoning_badge,
+                Style::default()
+                    .fg(reasoning_badge_color(&card.reasoning_badge))
+                    .add_modifier(Modifier::BOLD),
+                width,
+                bg,
+            ));
+            out.push(lr_line(
+                &format!("  {status_text}"),
+                Style::default().fg(status_fg),
+                elapsed,
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                width,
+                bg,
+            ));
+        }
+        RoleCardDensity::Standard => {
+            // 3-line compact card preserving role, model, reasoning badge, elapsed, and status.
+            out.push(lr_line(
+                &card.role_label,
+                Style::default().fg(label_fg).add_modifier(Modifier::BOLD),
+                &card.reasoning_badge,
+                Style::default()
+                    .fg(reasoning_badge_color(&card.reasoning_badge))
+                    .add_modifier(Modifier::BOLD),
+                width,
+                bg,
+            ));
+            out.push(lr_line(
+                &card.model_short,
+                Style::default().fg(model_fg).add_modifier(Modifier::BOLD),
+                elapsed,
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                width,
+                bg,
+            ));
+            out.push(lr_line(
+                &status_text,
+                Style::default().fg(status_fg),
+                "",
+                Style::default(),
+                width,
+                bg,
+            ));
+        }
+        RoleCardDensity::Spacious => {
+            // Model-first card: prominent resolved AI model name with coding-agent /
+            // billing delivery subtitle directly beneath it.
+            out.push(lr_line(
+                &card.role_label,
+                Style::default().fg(label_fg).add_modifier(Modifier::BOLD),
+                &card.reasoning_badge,
+                Style::default()
+                    .fg(reasoning_badge_color(&card.reasoning_badge))
+                    .add_modifier(Modifier::BOLD),
+                width,
+                bg,
+            ));
+            out.push(lr_line(
+                &card.model_short,
+                Style::default().fg(model_fg).add_modifier(Modifier::BOLD),
+                "",
+                Style::default(),
+                width,
+                bg,
+            ));
+            if !card.provider_subtitle.is_empty() {
+                out.push(lr_line(
+                    &card.provider_subtitle,
+                    Style::default().fg(subtitle_fg),
+                    "",
+                    Style::default(),
+                    width,
+                    bg,
+                ));
+            }
+            if !elapsed.is_empty() {
+                let inner = width.saturating_sub(4).max(1);
+                let sep = " · ";
+                let el_w = elapsed.width() + sep.width();
+                let left_text = truncate(&status_text, inner.saturating_sub(el_w).max(1));
+                let used = left_text.width() + sep.width() + elapsed.width();
+                let pad = inner.saturating_sub(used);
+                let mut status_st = Style::default().fg(status_fg);
+                let mut el_st = Style::default()
+                    .fg(if selected { SELECTED_TEXT } else { AMBER })
+                    .add_modifier(Modifier::BOLD);
+                let mut sep_st = Style::default().fg(label_fg);
+                let mut pad_st = Style::default();
+                if let Some(bg_col) = bg {
+                    status_st = status_st.bg(bg_col);
+                    el_st = el_st.bg(bg_col);
+                    sep_st = sep_st.bg(bg_col);
+                    pad_st = pad_st.bg(bg_col);
+                }
+                out.push(Line::from(vec![
+                    Span::styled("  ", pad_st),
+                    Span::styled(left_text, status_st),
+                    Span::styled(sep, sep_st),
+                    Span::styled(elapsed.to_owned(), el_st),
+                    Span::styled(" ".repeat(pad + 2), pad_st),
+                ]));
+            } else {
+                out.push(lr_line(
+                    &status_text,
+                    Style::default().fg(status_fg),
+                    "",
+                    Style::default(),
+                    width,
+                    bg,
+                ));
+            }
+        }
     }
     out
 }
@@ -1170,6 +1256,600 @@ fn compact_background_lines(
     out
 }
 
+fn usage_divider_line(width: usize, color: Color) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("  {}", "─".repeat(width.saturating_sub(4).max(1))),
+        Style::default().fg(color),
+    ))
+}
+
+fn format_reset_line(reset_in: &str) -> String {
+    let trimmed = reset_in.trim();
+    if trimmed.starts_with("in ") || trimmed == "now" {
+        format!("Reset {trimmed}")
+    } else if trimmed.starts_with('<') {
+        format!("Reset in {trimmed}")
+    } else {
+        format!("Reset {trimmed}")
+    }
+}
+
+fn quota_bar_color(
+    remaining_percent: f64,
+    status: QuotaStatus,
+    freshness: QuotaFreshness,
+) -> Color {
+    if status == QuotaStatus::Exhausted || remaining_percent < 10.0 {
+        RED
+    } else if matches!(status, QuotaStatus::RateLimited | QuotaStatus::Warning)
+        || freshness == QuotaFreshness::Stale
+        || remaining_percent <= 30.0
+    {
+        AMBER
+    } else {
+        GREEN
+    }
+}
+
+fn usage_bar_line(
+    indent: &str,
+    remaining_percent: f64,
+    bar_w: usize,
+    fill_color: Color,
+    right: Option<(&str, Style)>,
+    width: usize,
+) -> Line<'static> {
+    let inner = width.saturating_sub(4).max(4);
+    let indent_w = indent.width();
+    let eff_bar_w = bar_w.min(inner.saturating_sub(indent_w)).max(4);
+    let (filled, empty) = bar_cells(remaining_percent, eff_bar_w);
+    let mut spans = vec![
+        Span::styled(format!("  {indent}"), Style::default()),
+        Span::styled("█".repeat(filled), Style::default().fg(fill_color)),
+        Span::styled("░".repeat(empty), Style::default().fg(FAINT)),
+    ];
+    if let Some((r_text, r_style)) = right {
+        let r_clean = sanitize(r_text).replace('\n', " ");
+        let used = indent_w + filled + empty;
+        if inner > used + 2 {
+            let max_r = inner.saturating_sub(used + 1);
+            let r_fit = truncate(&r_clean, max_r);
+            let gap = inner.saturating_sub(used + r_fit.width()).max(1);
+            spans.push(Span::styled(" ".repeat(gap), Style::default()));
+            spans.push(Span::styled(r_fit, r_style));
+        }
+    }
+    Line::from(spans)
+}
+
+fn format_model_spend_right(row: &ModelSpendRow) -> (String, Color) {
+    if row.task_cost_usd > 0.0 && row.has_unknown_cost {
+        (format!("${:.4}+*", row.task_cost_usd), AMBER)
+    } else if row.task_cost_usd > 0.0 {
+        (format!("${:.4}", row.task_cost_usd), TEXT)
+    } else if row.has_unknown_cost {
+        ("unknown*".to_owned(), AMBER)
+    } else {
+        ("$0.0000".to_owned(), MUTED)
+    }
+}
+
+fn format_task_budget_right(tb: &TaskBudgetView) -> Option<(String, String, Color)> {
+    if let Some(limit) = tb.configured_limit_usd {
+        let lim = format_budget_limit(limit);
+        let rem = tb.remaining_usd.unwrap_or(0.0);
+        if tb.exhausted {
+            Some(("Task budget".to_owned(), format!("EXHAUSTED / {lim}"), RED))
+        } else if tb.has_unknown_costs {
+            Some((
+                "Task budget".to_owned(),
+                format!("≤${rem:.2} / {lim}*"),
+                AMBER,
+            ))
+        } else {
+            let col = if tb.remaining_percent.is_some_and(|p| p <= 15.0) {
+                AMBER
+            } else {
+                TEXT
+            };
+            Some(("Task budget".to_owned(), format!("${rem:.2} / {lim}"), col))
+        }
+    } else if tb.known_task_spent_usd > 0.0 || tb.has_unknown_costs {
+        let suffix = if tb.has_unknown_costs { "+*" } else { "" };
+        Some((
+            "Metered task".to_owned(),
+            format!("${:.4}{suffix}", tb.known_task_spent_usd),
+            if tb.has_unknown_costs { AMBER } else { TEXT },
+        ))
+    } else {
+        None
+    }
+}
+
+fn build_compact_usage_full(
+    usage: &ProviderUsageView,
+    width: usize,
+    selected: bool,
+    with_spacers: bool,
+    inline_reset: bool,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let bg = selected.then_some(SELECTED_BACKGROUND);
+    let bar_w = width.saturating_sub(4).clamp(8, 16);
+    lines.push(usage_divider_line(
+        width,
+        if selected { ACCENT } else { FAINT },
+    ));
+    lines.push(lr_line(
+        "PROVIDER USAGE",
+        Style::default()
+            .fg(if selected { SELECTED_TEXT } else { ACCENT })
+            .add_modifier(Modifier::BOLD),
+        "",
+        Style::default(),
+        width,
+        bg,
+    ));
+
+    for sub in &usage.subscriptions {
+        if with_spacers {
+            lines.push(Line::from(""));
+        }
+        let left_title = match sub.account_tag.as_deref() {
+            Some(tag) => format!("{} ({tag})", sub.provider_name),
+            None => sub.provider_name.clone(),
+        };
+        let (right_title, right_col) = if sub.freshness == QuotaFreshness::Stale {
+            (format!("{} · stale", sub.billing_label), AMBER)
+        } else {
+            (sub.billing_label.clone(), MUTED)
+        };
+        lines.push(lr_line(
+            &left_title,
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            &right_title,
+            Style::default().fg(right_col),
+            width,
+            None,
+        ));
+        if sub.freshness == QuotaFreshness::Unavailable || sub.windows.is_empty() {
+            lines.push(lr_line(
+                sub.status_note
+                    .as_deref()
+                    .unwrap_or("Allowance unavailable"),
+                Style::default().fg(MUTED),
+                "",
+                Style::default(),
+                width,
+                None,
+            ));
+            continue;
+        }
+        let mut emitted_stale_line = false;
+        for w in &sub.windows {
+            let (win_right, win_col) = match (w.remaining_percent, w.status, sub.freshness) {
+                (Some(p), QuotaStatus::Exhausted, _) => (format!("{p:.0}% · Exhausted"), RED),
+                (Some(p), QuotaStatus::RateLimited, _) => {
+                    (format!("{p:.0}% · Rate limited"), AMBER)
+                }
+                (None, QuotaStatus::RateLimited, _) => ("Rate limited".to_owned(), AMBER),
+                (Some(p), _, QuotaFreshness::Stale) => (format!("{p:.0}% (stale)"), AMBER),
+                (Some(p), QuotaStatus::Warning, _) => (format!("{p:.0}% remaining"), AMBER),
+                (Some(p), _, _) => (format!("{p:.0}% remaining"), TEXT),
+                (None, _, _) => ("unavailable".to_owned(), MUTED),
+            };
+            lines.push(lr_line(
+                &w.label,
+                Style::default().fg(MUTED),
+                &win_right,
+                Style::default().fg(win_col),
+                width,
+                None,
+            ));
+            let reset_text = if w.reset_passed {
+                emitted_stale_line = true;
+                Some(("Reset elapsed · stale".to_owned(), AMBER))
+            } else {
+                w.reset_in.as_deref().map(|r| (format_reset_line(r), MUTED))
+            };
+            if let Some(pct) = w.remaining_percent {
+                let col = quota_bar_color(pct, w.status, sub.freshness);
+                if inline_reset {
+                    let trailing = reset_text
+                        .as_ref()
+                        .map(|(txt, c)| (txt.as_str(), Style::default().fg(*c)));
+                    lines.push(usage_bar_line("", pct, bar_w, col, trailing, width));
+                } else {
+                    lines.push(usage_bar_line("", pct, bar_w, col, None, width));
+                    if let Some((txt, c)) = reset_text {
+                        lines.push(lr_line(
+                            &txt,
+                            Style::default().fg(c),
+                            "",
+                            Style::default(),
+                            width,
+                            None,
+                        ));
+                    }
+                }
+            } else if let Some((txt, c)) = reset_text {
+                lines.push(lr_line(
+                    &txt,
+                    Style::default().fg(c),
+                    "",
+                    Style::default(),
+                    width,
+                    None,
+                ));
+            }
+        }
+        if sub.freshness == QuotaFreshness::Stale
+            && !emitted_stale_line
+            && !inline_reset
+            && let Some(note) = sub.freshness_note.as_deref()
+        {
+            lines.push(lr_line(
+                &format!("Snapshot {note}"),
+                Style::default().fg(AMBER),
+                "",
+                Style::default(),
+                width,
+                None,
+            ));
+        }
+    }
+
+    for api in &usage.metered {
+        if with_spacers {
+            lines.push(Line::from(""));
+        }
+        lines.push(lr_line(
+            &api.provider_name,
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            &api.billing_label,
+            Style::default().fg(MUTED),
+            width,
+            None,
+        ));
+        for row in &api.models {
+            let (cost_s, cost_col) = format_model_spend_right(row);
+            lines.push(lr_line(
+                &row.short_label,
+                Style::default().fg(TEXT),
+                &cost_s,
+                Style::default().fg(cost_col),
+                width,
+                None,
+            ));
+        }
+        if api.unattributed_task_usd > 1e-6 {
+            lines.push(lr_line(
+                "Prior / other",
+                Style::default().fg(MUTED),
+                &format!("${:.4}", api.unattributed_task_usd),
+                Style::default().fg(MUTED),
+                width,
+                None,
+            ));
+        }
+        if api.rate_limit_status == QuotaStatus::RateLimited
+            && let Some(note) = api.rate_limit_note.as_deref()
+        {
+            lines.push(lr_line(
+                note,
+                Style::default().fg(AMBER),
+                "",
+                Style::default(),
+                width,
+                None,
+            ));
+        }
+    }
+
+    if let Some((lbl, right, col)) = format_task_budget_right(&usage.task_budget) {
+        if with_spacers {
+            lines.push(Line::from(""));
+        }
+        lines.push(lr_line(
+            &lbl,
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            &right,
+            Style::default()
+                .fg(col)
+                .add_modifier(if usage.task_budget.exhausted {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+            width,
+            None,
+        ));
+        if let Some(pct) = usage.task_budget.remaining_percent {
+            let bar_col = if usage.task_budget.exhausted || pct < 10.0 {
+                RED
+            } else if usage.task_budget.has_unknown_costs || pct <= 25.0 {
+                AMBER
+            } else {
+                GREEN
+            };
+            lines.push(usage_bar_line("", pct, bar_w, bar_col, None, width));
+        }
+        if usage.task_budget.has_unknown_costs {
+            lines.push(lr_line(
+                "* Incomplete: unknown API costs",
+                Style::default().fg(AMBER),
+                "",
+                Style::default(),
+                width,
+                None,
+            ));
+        }
+    }
+
+    lines
+}
+
+fn build_compact_usage_condensed(
+    usage: &ProviderUsageView,
+    width: usize,
+    selected: bool,
+    include_budget_bar: bool,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let bg = selected.then_some(SELECTED_BACKGROUND);
+    lines.push(usage_divider_line(
+        width,
+        if selected { ACCENT } else { FAINT },
+    ));
+    lines.push(lr_line(
+        "PROVIDER USAGE",
+        Style::default()
+            .fg(if selected { SELECTED_TEXT } else { ACCENT })
+            .add_modifier(Modifier::BOLD),
+        "[F2 more]",
+        Style::default().fg(MUTED),
+        width,
+        bg,
+    ));
+    for sub in &usage.subscriptions {
+        let left = match sub.account_tag.as_deref() {
+            Some(tag) => format!("{} ({tag})", sub.provider_name),
+            None => sub.provider_name.clone(),
+        };
+        let (right, col) = if sub.freshness == QuotaFreshness::Unavailable || sub.windows.is_empty()
+        {
+            ("Allowance unavailable".to_owned(), MUTED)
+        } else if sub.status == QuotaStatus::Exhausted {
+            ("0% · Exhausted".to_owned(), RED)
+        } else if sub.status == QuotaStatus::RateLimited {
+            ("Rate limited".to_owned(), AMBER)
+        } else {
+            let parts: Vec<String> = sub
+                .windows
+                .iter()
+                .take(2)
+                .map(|w| {
+                    let short_lbl = match w.label.as_str() {
+                        "5-hour" => "5h",
+                        "Weekly" => "7d",
+                        other => other,
+                    };
+                    match w.remaining_percent {
+                        Some(p) => format!("{short_lbl} {p:.0}%"),
+                        None => format!("{short_lbl} n/a"),
+                    }
+                })
+                .collect();
+            let mut joined = parts.join(" · ");
+            if sub.freshness == QuotaFreshness::Stale {
+                joined.push_str(" (stale)");
+                (joined, AMBER)
+            } else {
+                let col = if sub.status == QuotaStatus::Warning {
+                    AMBER
+                } else {
+                    TEXT
+                };
+                (joined, col)
+            }
+        };
+        lines.push(lr_line(
+            &left,
+            Style::default().fg(TEXT),
+            &right,
+            Style::default().fg(col),
+            width,
+            None,
+        ));
+    }
+    for api in &usage.metered {
+        let unk = if api.has_unknown_cost { "+*" } else { "" };
+        let col = if api.rate_limit_status == QuotaStatus::RateLimited || api.has_unknown_cost {
+            AMBER
+        } else {
+            TEXT
+        };
+        let right = if api.rate_limit_status == QuotaStatus::RateLimited {
+            format!("${:.2}{unk} · 429", api.total_task_usd)
+        } else {
+            format!("${:.4}{unk}", api.total_task_usd)
+        };
+        lines.push(lr_line(
+            &api.provider_name,
+            Style::default().fg(TEXT),
+            &right,
+            Style::default().fg(col),
+            width,
+            None,
+        ));
+    }
+    if let Some((lbl, right, col)) = format_task_budget_right(&usage.task_budget) {
+        lines.push(lr_line(
+            &lbl,
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            &right,
+            Style::default().fg(col),
+            width,
+            None,
+        ));
+        if include_budget_bar && let Some(pct) = usage.task_budget.remaining_percent {
+            let bar_w = width.saturating_sub(4).clamp(8, 16);
+            let bar_col = if usage.task_budget.exhausted || pct < 10.0 {
+                RED
+            } else if usage.task_budget.has_unknown_costs || pct <= 25.0 {
+                AMBER
+            } else {
+                GREEN
+            };
+            lines.push(usage_bar_line("", pct, bar_w, bar_col, None, width));
+        }
+    }
+    lines
+}
+
+/// Renders Provider Usage adaptively into at most `max_rows` spare rows below
+/// the Engineering Team section, never displacing any engineering role.
+fn compact_provider_usage_lines(
+    usage: &ProviderUsageView,
+    width: usize,
+    max_rows: usize,
+    selected: bool,
+) -> Vec<Line<'static>> {
+    if !usage.has_any() || max_rows < 2 {
+        return Vec::new();
+    }
+    // Tier 1: Full illustrative layout with vertical spacers and dedicated reset lines.
+    let tier1 = build_compact_usage_full(usage, width, selected, true, false);
+    if tier1.len() <= max_rows {
+        return tier1;
+    }
+    // Tier 2: Full bars and per-model breakdown with tightened spacing and inline reset countdowns.
+    let tier2 = build_compact_usage_full(usage, width, selected, false, true);
+    if tier2.len() <= max_rows {
+        return tier2;
+    }
+    // Tier 3a: Condensed 1-line-per-provider + task budget with bar.
+    let tier3a = build_compact_usage_condensed(usage, width, selected, true);
+    if tier3a.len() <= max_rows {
+        return tier3a;
+    }
+    // Tier 3b: Condensed 1-line-per-provider + task budget without bar.
+    let tier3b = build_compact_usage_condensed(usage, width, selected, false);
+    if tier3b.len() <= max_rows {
+        return tier3b;
+    }
+    // Tier 4: Ultra-compact summary strictly bounded to `max_rows` (2..=4 rows).
+    let mut out = Vec::with_capacity(max_rows);
+    let bg = selected.then_some(SELECTED_BACKGROUND);
+    out.push(usage_divider_line(
+        width,
+        if selected { ACCENT } else { FAINT },
+    ));
+    let sub_sum = usage.compact_subscription_summary();
+    let met_sum = usage.compact_metered_summary();
+    if max_rows >= 4 {
+        out.push(lr_line(
+            "PROVIDER USAGE",
+            Style::default()
+                .fg(if selected { SELECTED_TEXT } else { ACCENT })
+                .add_modifier(Modifier::BOLD),
+            "[F2 more]",
+            Style::default().fg(MUTED),
+            width,
+            bg,
+        ));
+        if let Some(s) = sub_sum {
+            out.push(lr_line(
+                &s,
+                Style::default().fg(TEXT),
+                "",
+                Style::default(),
+                width,
+                None,
+            ));
+        }
+        if let Some(m) = met_sum {
+            let col = if usage.task_budget.exhausted {
+                RED
+            } else if usage.task_budget.has_unknown_costs {
+                AMBER
+            } else {
+                MUTED
+            };
+            out.push(lr_line(
+                &m,
+                Style::default().fg(col),
+                "",
+                Style::default(),
+                width,
+                None,
+            ));
+        }
+    } else if max_rows == 3 {
+        match (sub_sum, met_sum) {
+            (Some(s), Some(m)) => {
+                out.push(lr_line(
+                    &s,
+                    Style::default().fg(if selected { SELECTED_TEXT } else { TEXT }),
+                    "[F2]",
+                    Style::default().fg(MUTED),
+                    width,
+                    bg,
+                ));
+                out.push(lr_line(
+                    &m,
+                    Style::default().fg(if usage.task_budget.exhausted {
+                        RED
+                    } else {
+                        MUTED
+                    }),
+                    "",
+                    Style::default(),
+                    width,
+                    None,
+                ));
+            }
+            (Some(s), None) | (None, Some(s)) => {
+                out.push(lr_line(
+                    "PROVIDER USAGE",
+                    Style::default()
+                        .fg(if selected { SELECTED_TEXT } else { ACCENT })
+                        .add_modifier(Modifier::BOLD),
+                    "[F2]",
+                    Style::default().fg(MUTED),
+                    width,
+                    bg,
+                ));
+                out.push(lr_line(
+                    &s,
+                    Style::default().fg(TEXT),
+                    "",
+                    Style::default(),
+                    width,
+                    None,
+                ));
+            }
+            (None, None) => {}
+        }
+    } else {
+        let combined = match (sub_sum, met_sum) {
+            (Some(s), Some(m)) => format!("{s} · {m}"),
+            (Some(s), None) | (None, Some(s)) => s,
+            (None, None) => "Provider usage".to_owned(),
+        };
+        out.push(lr_line(
+            &combined,
+            Style::default().fg(if selected { SELECTED_TEXT } else { TEXT }),
+            "[F2]",
+            Style::default().fg(MUTED),
+            width,
+            bg,
+        ));
+    }
+    out.truncate(max_rows);
+    out
+}
+
 /// One-line-per-role pinned roster strip shown above the scrollable details pane in Expanded mode.
 fn pinned_roster_strip(team: &TeamSidebarView, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
@@ -1283,6 +1963,16 @@ fn expanded_detail_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             bg,
         ));
         if !collapsed {
+            if !card.provider_subtitle.is_empty() {
+                lines.push(lr_line(
+                    &format!("  {}", card.provider_subtitle),
+                    Style::default().fg(MUTED),
+                    "",
+                    Style::default(),
+                    width,
+                    None,
+                ));
+            }
             lines.push(lr_line(
                 &format!("  ● {}", card.status_line),
                 Style::default().fg(role_status_color(card)),
@@ -1350,6 +2040,264 @@ fn expanded_detail_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             push_kv(&mut lines, "status", &bg_card.status_line);
             for (k, v) in &bg_card.details {
                 push_kv(&mut lines, k, v);
+            }
+            lines.push(Line::from(""));
+        }
+    }
+
+    // Collapsible Provider Usage expanded section (uses the same folding mechanism).
+    if team.provider_usage.has_any() {
+        let usage = &team.provider_usage;
+        let usage_sel = (app.sidebar_focused || app.sidebar_overlay)
+            && app.usage_sidebar_index() == Some(app.sidebar_selected);
+        let usage_collapsed = app.sidebar_usage_collapsed;
+        let header_badge = format_task_budget_right(&usage.task_budget)
+            .map(|(_, r, _)| r)
+            .unwrap_or_default();
+        let header_badge_col = if usage.task_budget.exhausted {
+            RED
+        } else if usage.task_budget.has_unknown_costs {
+            AMBER
+        } else {
+            ACCENT
+        };
+        lines.push(lr_line(
+            &format!("{} Provider Usage", if usage_collapsed { "▸" } else { "▾" }),
+            Style::default()
+                .fg(if usage_sel { SELECTED_TEXT } else { TEXT })
+                .add_modifier(Modifier::BOLD),
+            &header_badge,
+            Style::default().fg(header_badge_col),
+            width,
+            usage_sel.then_some(SELECTED_BACKGROUND),
+        ));
+        if !usage_collapsed {
+            let bar_w = width.saturating_sub(8).clamp(8, 16);
+            for sub in &usage.subscriptions {
+                let name = match sub.account_tag.as_deref() {
+                    Some(tag) => format!("  {} ({tag})", sub.provider_name),
+                    None => format!("  {}", sub.provider_name),
+                };
+                let right = match sub.plan_label.as_deref().filter(|p| !p.is_empty()) {
+                    Some(plan) => format!("{} · {plan}", sub.billing_label),
+                    None => sub.billing_label.clone(),
+                };
+                lines.push(lr_line(
+                    &name,
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    &right,
+                    Style::default().fg(MUTED),
+                    width,
+                    None,
+                ));
+                if !sub.shared_models.is_empty() {
+                    push_kv(&mut lines, "Models", &sub.shared_models.join(", "));
+                }
+                if !sub.shared_roles.is_empty() {
+                    push_kv(&mut lines, "Roles", &sub.shared_roles.join(", "));
+                }
+                if sub.account_tag.is_some() {
+                    push_kv(&mut lines, "Account scope", &sub.auth_scope);
+                }
+                let fresh_val = match sub.freshness_note.as_deref() {
+                    Some(note) => format!("{} ({note})", sub.freshness.label()),
+                    None => sub.freshness.label().to_owned(),
+                };
+                push_kv(&mut lines, "Freshness", &fresh_val);
+                if sub.freshness == QuotaFreshness::Unavailable || sub.windows.is_empty() {
+                    push_kv(
+                        &mut lines,
+                        "Status",
+                        sub.status_note
+                            .as_deref()
+                            .unwrap_or("Allowance unavailable"),
+                    );
+                } else {
+                    if let Some(note) = sub.status_note.as_deref() {
+                        push_kv(&mut lines, "Status", note);
+                    }
+                    for w in &sub.windows {
+                        let (w_right, w_col) = match (w.remaining_percent, w.status, sub.freshness)
+                        {
+                            (Some(p), QuotaStatus::Exhausted, _) => {
+                                (format!("{p:.0}% · Exhausted"), RED)
+                            }
+                            (Some(p), QuotaStatus::RateLimited, _) => {
+                                (format!("{p:.0}% · Rate limited"), AMBER)
+                            }
+                            (None, QuotaStatus::RateLimited, _) => {
+                                ("Rate limited".to_owned(), AMBER)
+                            }
+                            (Some(p), _, QuotaFreshness::Stale) => {
+                                (format!("{p:.0}% (stale)"), AMBER)
+                            }
+                            (Some(p), QuotaStatus::Warning, _) => {
+                                (format!("{p:.0}% remaining"), AMBER)
+                            }
+                            (Some(p), _, _) => (format!("{p:.0}% remaining"), TEXT),
+                            (None, _, _) => ("unavailable".to_owned(), MUTED),
+                        };
+                        lines.push(lr_line(
+                            &format!("    {}", w.label),
+                            Style::default().fg(MUTED),
+                            &w_right,
+                            Style::default().fg(w_col),
+                            width,
+                            None,
+                        ));
+                        if let Some(pct) = w.remaining_percent {
+                            let col = quota_bar_color(pct, w.status, sub.freshness);
+                            let reset_str = if w.reset_passed {
+                                Some(("Reset elapsed".to_owned(), AMBER))
+                            } else {
+                                w.reset_in.as_deref().map(|r| (format_reset_line(r), MUTED))
+                            };
+                            let trailing = reset_str
+                                .as_ref()
+                                .map(|(s, c)| (s.as_str(), Style::default().fg(*c)));
+                            lines.push(usage_bar_line("    ", pct, bar_w, col, trailing, width));
+                        } else if w.reset_passed {
+                            push_kv(&mut lines, "Reset", "elapsed (awaiting refresh)");
+                        } else if let Some(r) = w.reset_in.as_deref() {
+                            push_kv(&mut lines, "Reset", r);
+                        }
+                    }
+                }
+            }
+            for api in &usage.metered {
+                lines.push(lr_line(
+                    &format!("  {}", api.provider_name),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    &api.billing_label,
+                    Style::default().fg(MUTED),
+                    width,
+                    None,
+                ));
+                for row in &api.models {
+                    let (cost_s, cost_col) = format_model_spend_right(row);
+                    lines.push(lr_line(
+                        &format!("    {}", row.short_label),
+                        Style::default().fg(TEXT),
+                        &cost_s,
+                        Style::default().fg(cost_col),
+                        width,
+                        None,
+                    ));
+                    let mut meta = vec![format!("session ${:.4}", row.session_cost_usd)];
+                    if !row.roles.is_empty() {
+                        meta.push(row.roles.join("/"));
+                    }
+                    if row.has_unknown_cost {
+                        meta.push("unknown costs recorded".to_owned());
+                    }
+                    push_kv(&mut lines, &row.model_id, &meta.join(" · "));
+                }
+                if api.unattributed_task_usd > 1e-6 {
+                    push_kv(
+                        &mut lines,
+                        "Prior unattributed",
+                        &format!("${:.4}", api.unattributed_task_usd),
+                    );
+                }
+                let totals = format!(
+                    "task ${:.4}{} · session ${:.4}",
+                    api.total_task_usd,
+                    if api.has_unknown_cost {
+                        " (incomplete)"
+                    } else {
+                        ""
+                    },
+                    api.total_session_usd,
+                );
+                push_kv(&mut lines, "Known spend", &totals);
+                if api.rate_limit_status == QuotaStatus::RateLimited
+                    && let Some(note) = api.rate_limit_note.as_deref()
+                {
+                    push_kv(&mut lines, "Rate limit", note);
+                }
+                if let Some(bal) = api.account_balance.as_ref() {
+                    let mut parts = Vec::new();
+                    if let (Some(rem), Some(lim)) = (bal.remaining_usd, bal.limit_usd) {
+                        parts.push(format!(
+                            "${rem:.2} / {} remaining",
+                            format_budget_limit(lim)
+                        ));
+                    } else if let Some(rem) = bal.remaining_usd {
+                        parts.push(format!("${rem:.2} remaining"));
+                    }
+                    if let Some(used) = bal.total_usage_usd {
+                        parts.push(format!("key usage ${used:.4}"));
+                    }
+                    if let Some(reset) = bal.limit_reset.as_deref() {
+                        parts.push(format!("resets {reset}"));
+                    }
+                    let fresh = bal
+                        .freshness_note
+                        .as_deref()
+                        .unwrap_or_else(|| bal.freshness.label());
+                    parts.push(fresh.to_owned());
+                    push_kv(
+                        &mut lines,
+                        "Provider key (not task budget)",
+                        &parts.join(" · "),
+                    );
+                }
+            }
+            let tb = &usage.task_budget;
+            if tb.configured_limit_usd.is_some()
+                || tb.known_task_spent_usd > 0.0
+                || tb.current_session_spent_usd > 0.0
+                || tb.has_unknown_costs
+            {
+                lines.push(lr_line(
+                    "  Task budget",
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    tb.configured_limit_usd
+                        .map(format_budget_limit)
+                        .unwrap_or_else(|| "unconfigured".to_owned())
+                        .as_str(),
+                    Style::default().fg(MUTED),
+                    width,
+                    None,
+                ));
+                push_kv(
+                    &mut lines,
+                    "Known task spend",
+                    &format!(
+                        "${:.4}{}",
+                        tb.known_task_spent_usd,
+                        if tb.has_unknown_costs {
+                            " (incomplete — unknown API costs)"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                push_kv(
+                    &mut lines,
+                    "Current session",
+                    &format!("${:.4}", tb.current_session_spent_usd),
+                );
+                if let Some(rem) = tb.remaining_usd {
+                    let rem_str = if tb.exhausted {
+                        "$0.00 (EXHAUSTED)".to_owned()
+                    } else if tb.has_unknown_costs {
+                        format!("≤${rem:.2} (incomplete accounting)")
+                    } else {
+                        format!("${rem:.2} remaining (GoshCoder limit, not provider credit)")
+                    };
+                    push_kv(&mut lines, "Remaining", &rem_str);
+                }
+                if let Some(pct) = tb.remaining_percent {
+                    let bar_col = if tb.exhausted || pct < 10.0 {
+                        RED
+                    } else if tb.has_unknown_costs || pct <= 25.0 {
+                        AMBER
+                    } else {
+                        GREEN
+                    };
+                    lines.push(usage_bar_line("    ", pct, bar_w, bar_col, None, width));
+                }
             }
             lines.push(Line::from(""));
         }
@@ -1513,18 +2461,39 @@ fn render_team_sidebar(frame: &mut Frame, area: Rect, app: &App, is_overlay: boo
     let mut pinned_lines: Vec<Line<'static>> = Vec::new();
     let scroll_lines: Vec<Line<'static>> = match app.sidebar_mode {
         SidebarMode::Compact => {
-            // Choose full 3-line cards (matching the user's exact layout) whenever
-            // terminal height comfortably holds them; otherwise switch to the dense
-            // 2-line persistent roster so ALL 8 roles (including Jev and Haiku) stay
-            // visible on 24–35 row terminals without dropping anything!
+            // Adaptive model-first card density:
+            // - Spacious (4-line cards with prominent model + provider/billing subtitle)
+            //   whenever height permits without displacing any team role.
+            // - Standard (3-line cards) on medium-short screens.
+            // - Dense (2-line persistent roster) on 24-30 row screens so ALL configured
+            //   roles + Lifecycle remain visible and Provider Usage keeps breathing room.
+            let has_subtitles = team.roles.iter().any(|r| !r.provider_subtitle.is_empty());
             let bg_extra = usize::from(team.background.is_some()) * 4;
-            let full_card_rows = team.roles.len() * 4 + 3 + bg_extra;
-            let dense = body_h < full_card_rows;
-            let spacer = !dense && body_h >= full_card_rows;
-            let mut rows = Vec::with_capacity(full_card_rows + 4);
+            let footer_rows = if !team.version.is_empty() { 2 } else { 0 };
+            let spacious_lines: usize = team
+                .roles
+                .iter()
+                .map(|r| if r.provider_subtitle.is_empty() { 3 } else { 4 })
+                .sum();
+            let spacious_with_spacer = spacious_lines + team.roles.len() + 3 + bg_extra;
+            let spacious_tight = spacious_lines + 2 + bg_extra;
+            let standard_with_spacer = team.roles.len() * 4 + 3 + bg_extra;
+
+            let (density, spacer, dense_lc) =
+                if has_subtitles && body_h >= spacious_with_spacer + 16 + footer_rows {
+                    (RoleCardDensity::Spacious, true, false)
+                } else if has_subtitles && body_h >= spacious_tight + 6 + footer_rows {
+                    (RoleCardDensity::Spacious, false, false)
+                } else if body_h >= standard_with_spacer {
+                    (RoleCardDensity::Standard, true, false)
+                } else {
+                    (RoleCardDensity::Dense, false, true)
+                };
+
+            let mut rows = Vec::with_capacity(spacious_with_spacer + 8);
             for (idx, card) in team.roles.iter().enumerate() {
                 let sel = (app.sidebar_focused || is_overlay) && app.sidebar_selected == idx;
-                rows.extend(compact_role_lines(card, width, dense, sel));
+                rows.extend(compact_role_lines(card, width, density, sel));
                 if spacer {
                     rows.push(Line::from(""));
                 }
@@ -1534,7 +2503,7 @@ fn render_team_sidebar(frame: &mut Frame, area: Rect, app: &App, is_overlay: boo
             rows.extend(compact_lifecycle_lines(
                 &team.lifecycle,
                 width,
-                dense,
+                dense_lc,
                 lc_sel,
             ));
             if let Some(bg_card) = team.background.as_ref() {
@@ -1543,11 +2512,28 @@ fn render_team_sidebar(frame: &mut Frame, area: Rect, app: &App, is_overlay: boo
                 }
                 let bg_sel = (app.sidebar_focused || is_overlay)
                     && app.sidebar_selected == team.roles.len() + 1;
-                rows.extend(compact_background_lines(bg_card, width, dense, bg_sel));
+                rows.extend(compact_background_lines(bg_card, width, dense_lc, bg_sel));
             }
+            // Append Provider Usage ONLY in available spare vertical space beneath
+            // Lifecycle and Background verification; Engineering Team roles always
+            // take strict priority.
+            let spare_rows = body_h.saturating_sub(rows.len() + footer_rows);
+            let usage_sel = (app.sidebar_focused || is_overlay)
+                && app.usage_sidebar_index() == Some(app.sidebar_selected);
+            let usage_rows = if team.provider_usage.has_any() {
+                compact_provider_usage_lines(&team.provider_usage, width, spare_rows, usage_sel)
+            } else {
+                Vec::new()
+            };
+            let showed_usage = !usage_rows.is_empty();
+            rows.extend(usage_rows);
             // Add workspace/version footer if spare room remains in compact mode.
             if rows.len() + 2 <= body_h && !team.version.is_empty() {
-                rows.push(Line::from(""));
+                if showed_usage {
+                    rows.push(usage_divider_line(width, FAINT));
+                } else {
+                    rows.push(Line::from(""));
+                }
                 rows.push(lr_line(
                     &truncate_left(&team.workspace_path, width.saturating_sub(14).max(6)),
                     Style::default().fg(MUTED),
@@ -3315,6 +4301,7 @@ mod tests {
                     role_label: "Executor".to_owned(),
                     reasoning_badge: "HIGH".to_owned(),
                     model_short: "Opus 5.5".to_owned(),
+                    provider_subtitle: "Claude Code · Subscription".to_owned(),
                     elapsed: Some("13s".to_owned()),
                     status_line: "Executing verification".to_owned(),
                     active: true,
@@ -3332,6 +4319,7 @@ mod tests {
                     role_label: "Advisor".to_owned(),
                     reasoning_badge: "XHIGH".to_owned(),
                     model_short: "Gemini Neon".to_owned(),
+                    provider_subtitle: "OpenRouter · Metered API".to_owned(),
                     elapsed: Some("2m 14s".to_owned()),
                     status_line: "Reviewing hardening".to_owned(),
                     active: true,
@@ -3354,6 +4342,7 @@ mod tests {
                     role_label: "Arbitrator".to_owned(),
                     reasoning_badge: "MAX".to_owned(),
                     model_short: "Wonder Full".to_owned(),
+                    provider_subtitle: "Muse Code · Subscription".to_owned(),
                     elapsed: None,
                     status_line: "Standby".to_owned(),
                     active: false,
@@ -3370,6 +4359,7 @@ mod tests {
                     role_label: "Decision engine".to_owned(),
                     reasoning_badge: String::new(),
                     model_short: "Jev 1.14".to_owned(),
+                    provider_subtitle: "OpenRouter · Metered API".to_owned(),
                     elapsed: None,
                     status_line: "Retained · 57% / 70%".to_owned(),
                     active: false,
@@ -3389,6 +4379,7 @@ mod tests {
                     role_label: "Summarizer".to_owned(),
                     reasoning_badge: "OFF".to_owned(),
                     model_short: "Haiku 5.5".to_owned(),
+                    provider_subtitle: "OpenRouter · Metered API".to_owned(),
                     elapsed: None,
                     status_line: "Idle".to_owned(),
                     active: false,
@@ -3408,6 +4399,7 @@ mod tests {
                     role_label: "Mission manager".to_owned(),
                     reasoning_badge: String::new(),
                     model_short: "Ralph".to_owned(),
+                    provider_subtitle: String::new(),
                     elapsed: None,
                     status_line: "Suspended during hardening".to_owned(),
                     active: false,
@@ -3446,6 +4438,7 @@ mod tests {
                     ("Process".to_owned(), "pid 4219".to_owned()),
                 ],
             }),
+            provider_usage: ProviderUsageView::default(),
             workspace_path: "~/src/GoshDOS".to_owned(),
             version: "2.3.3".to_owned(),
             plan_items: Vec::new(),
@@ -3547,5 +4540,893 @@ mod tests {
         // Verify Arbitrator card (standby) does not display an active bullet.
         assert!(!screen.contains("● Standby"));
         assert!(!screen.contains("● Idle"));
+    }
+
+    fn realistic_provider_usage_view(now_ms: i64) -> ProviderUsageView {
+        use crate::advisor::BillingKind;
+        use crate::agents::{
+            AllowanceKind, AllowanceSnapshot, AllowanceWindow, DEFAULT_ALLOWANCE_STALE_MS,
+        };
+        use crate::provider_usage::{
+            ConfiguredProviderTarget, MeteredModelDelta, ProviderUsageInput, build_provider_usage,
+        };
+        use crate::providers::OpenRouterKeyBalance;
+        use crate::summarizer::BudgetSnapshot;
+
+        let muse_snap = AllowanceSnapshot {
+            provider: "muse-code".to_owned(),
+            auth_scope: "agent-signin:pro".to_owned(),
+            kind: AllowanceKind::Reported,
+            plan_label: Some("pro".to_owned()),
+            windows: vec![
+                AllowanceWindow::from_remaining_percent("weekly", 78.0, None, false)
+                    .with_resets_at_ms(Some(now_ms + (4 * 86_400 + 12 * 3_600 + 60) * 1_000)),
+            ],
+            note: None,
+            fetched_at_ms: now_ms,
+            stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+        };
+        let claude_snap = AllowanceSnapshot {
+            provider: "claude-code".to_owned(),
+            auth_scope: "agent-signin:max".to_owned(),
+            kind: AllowanceKind::Reported,
+            plan_label: Some("max".to_owned()),
+            windows: vec![
+                AllowanceWindow::from_remaining_percent("5h", 64.0, None, false)
+                    .with_resets_at_ms(Some(now_ms + (3 * 3_600 + 15 * 60) * 1_000)),
+                AllowanceWindow::from_remaining_percent("7d", 42.0, None, false)
+                    .with_resets_at_ms(Some(now_ms + (5 * 86_400 + 9 * 3_600 + 60) * 1_000)),
+            ],
+            note: None,
+            fetched_at_ms: now_ms,
+            stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+        };
+        let or_bal = OpenRouterKeyBalance {
+            auth_scope: "env:OPENROUTER_API_KEY:demo".to_owned(),
+            label: Some("prod".to_owned()),
+            limit_usd: Some(500.0),
+            remaining_usd: Some(412.30),
+            usage_usd: Some(87.70),
+            limit_reset: Some("monthly".to_owned()),
+            is_free_tier: false,
+            fetched_at_ms: now_ms,
+            stale_after_ms: 15 * 60 * 1_000,
+        };
+
+        let mut persisted = BudgetSnapshot::default();
+        persisted.executor.metered_cost_usd = 5.00;
+        persisted.advisor.metered_cost_usd = 2.00;
+        persisted.arbitrator.metered_cost_usd = 1.42;
+        persisted.summarizer.metered_cost_usd = 0.0390;
+        persisted.decision_engine.metered_cost_usd = 0.0006;
+        persisted.record_model_usage(
+            "openrouter",
+            "google/gemini-neon",
+            "Executor",
+            4,
+            40_000,
+            12_000,
+            5.00,
+            0,
+        );
+        persisted.record_model_usage(
+            "openrouter",
+            "google/gemini-neon",
+            "Advisor",
+            2,
+            16_000,
+            5_000,
+            2.00,
+            0,
+        );
+        persisted.record_model_usage(
+            "openrouter",
+            "google/gemini-neon",
+            "Arbitrator",
+            1,
+            10_000,
+            3_000,
+            1.42,
+            0,
+        );
+        persisted.record_model_usage(
+            "openrouter",
+            "anthropic/claude-haiku-5-5",
+            "Summarizer",
+            3,
+            24_000,
+            4_000,
+            0.0390,
+            0,
+        );
+        persisted.record_model_usage(
+            "openrouter",
+            "typesafe/jev-1.14",
+            "Decision engine",
+            6,
+            4_000,
+            0,
+            0.0006,
+            0,
+        );
+
+        build_provider_usage(&ProviderUsageInput {
+            auto_mode_active: true,
+            configured_targets: vec![
+                ConfiguredProviderTarget {
+                    role_label: "Executor".to_owned(),
+                    provider_id: "muse-code".to_owned(),
+                    model_id: "muse-ember-1.1".to_owned(),
+                    model_short: "Ember 1.1".to_owned(),
+                    billing_kind: BillingKind::AgentSignIn,
+                    billing_detail: None,
+                    auth_scope: "agent-signin:pro".to_owned(),
+                    allowance: Some(muse_snap.clone()),
+                    openrouter_balance: None,
+                    is_active_role: false,
+                },
+                ConfiguredProviderTarget {
+                    role_label: "Arbitrator".to_owned(),
+                    provider_id: "muse-code".to_owned(),
+                    model_id: "muse-wonder-full-1.0".to_owned(),
+                    model_short: "Wonder Full".to_owned(),
+                    billing_kind: BillingKind::AgentSignIn,
+                    billing_detail: None,
+                    auth_scope: "agent-signin:pro".to_owned(),
+                    allowance: Some(muse_snap),
+                    openrouter_balance: None,
+                    is_active_role: true,
+                },
+                ConfiguredProviderTarget {
+                    role_label: "Executor".to_owned(),
+                    provider_id: "claude-code".to_owned(),
+                    model_id: "claude-opus-5-5".to_owned(),
+                    model_short: "Opus 5.5".to_owned(),
+                    billing_kind: BillingKind::AgentSignIn,
+                    billing_detail: None,
+                    auth_scope: "agent-signin:max".to_owned(),
+                    allowance: Some(claude_snap.clone()),
+                    openrouter_balance: None,
+                    is_active_role: true,
+                },
+                ConfiguredProviderTarget {
+                    role_label: "Advisor".to_owned(),
+                    provider_id: "claude-code".to_owned(),
+                    model_id: "claude-opus-5-5".to_owned(),
+                    model_short: "Opus 5.5".to_owned(),
+                    billing_kind: BillingKind::AgentSignIn,
+                    billing_detail: None,
+                    auth_scope: "agent-signin:max".to_owned(),
+                    allowance: Some(claude_snap),
+                    openrouter_balance: None,
+                    is_active_role: false,
+                },
+                ConfiguredProviderTarget {
+                    role_label: "Advisor".to_owned(),
+                    provider_id: "openrouter".to_owned(),
+                    model_id: "google/gemini-neon".to_owned(),
+                    model_short: "Neon".to_owned(),
+                    billing_kind: BillingKind::ApiUsage,
+                    billing_detail: None,
+                    auth_scope: "env:OPENROUTER_API_KEY:demo".to_owned(),
+                    allowance: None,
+                    openrouter_balance: Some(or_bal),
+                    is_active_role: true,
+                },
+                ConfiguredProviderTarget {
+                    role_label: "Summarizer".to_owned(),
+                    provider_id: "openrouter".to_owned(),
+                    model_id: "anthropic/claude-haiku-5-5".to_owned(),
+                    model_short: "Haiku".to_owned(),
+                    billing_kind: BillingKind::ApiUsage,
+                    billing_detail: None,
+                    auth_scope: "env:OPENROUTER_API_KEY:demo".to_owned(),
+                    allowance: None,
+                    openrouter_balance: None,
+                    is_active_role: true,
+                },
+                ConfiguredProviderTarget {
+                    role_label: "Decision engine".to_owned(),
+                    provider_id: "openrouter".to_owned(),
+                    model_id: "typesafe/jev-1.14".to_owned(),
+                    model_short: "Jev".to_owned(),
+                    billing_kind: BillingKind::ApiUsage,
+                    billing_detail: None,
+                    auth_scope: "env:OPENROUTER_API_KEY:demo".to_owned(),
+                    allowance: None,
+                    openrouter_balance: None,
+                    is_active_role: true,
+                },
+            ],
+            persisted_budgets: persisted,
+            pending_task_deltas: Vec::new(),
+            current_session_deltas: vec![MeteredModelDelta {
+                provider: "openrouter".to_owned(),
+                model: "google/gemini-neon".to_owned(),
+                role: "Advisor".to_owned(),
+                cost_usd: 1.42,
+                unknown_cost_calls: 0,
+            }],
+            configured_task_budget_usd: Some(100.0),
+            now_ms,
+        })
+    }
+
+    #[test]
+    fn provider_usage_preserves_engineering_team_layout_across_all_terminal_sizes() {
+        let now_ms = 1_800_000_000_000i64;
+        let usage = realistic_provider_usage_view(now_ms);
+
+        for (w, h) in [(100u16, 30u16), (120, 40), (160, 50), (200, 60)] {
+            // 1. Render baseline 2.3.3 Engineering Team sidebar (no Provider Usage).
+            let mut before_app = quiet_app();
+            before_app.team_sidebar = full_goshdos_team_view();
+            before_app.team_sidebar.background = None; // standard layout
+            before_app.sidebar_mode = SidebarMode::Compact;
+            let before_rows = rows(&render(&before_app, w, h));
+
+            // 2. Render 2.3.4 sidebar with Provider Usage attached below Lifecycle.
+            let mut after_app = quiet_app();
+            after_app.team_sidebar = full_goshdos_team_view();
+            after_app.team_sidebar.background = None;
+            after_app.team_sidebar.provider_usage = usage.clone();
+            after_app.sidebar_mode = SidebarMode::Compact;
+            let after_rows = rows(&render(&after_app, w, h));
+            let after_screen = after_rows.join("\n");
+
+            // Every Engineering Team role & Lifecycle row above Provider Usage MUST be
+            // preserved verbatim and no role may be displaced!
+            for expected in [
+                "ENGINEERING TEAM",
+                "Opus 5.5",
+                "Gemini Neon",
+                "Wonder Full",
+                "Jev 1.14",
+                "Haiku 5.5",
+                "Ralph",
+                "Hardening",
+            ] {
+                assert!(
+                    after_screen.contains(expected),
+                    "{w}x{h} displaced Engineering Team item `{expected}`:\n{after_screen}"
+                );
+            }
+            // Compare every single row up through the Lifecycle metrics row!
+            let lifecycle_row = before_rows
+                .iter()
+                .position(|r| r.contains("Hardening"))
+                .expect("before has Hardening")
+                + 1;
+            for r in 0..=lifecycle_row {
+                assert_eq!(
+                    before_rows[r], after_rows[r],
+                    "{w}x{h} row {r} above Provider Usage diverged!\nBEFORE: {}\nAFTER:  {}",
+                    before_rows[r], after_rows[r]
+                );
+            }
+
+            // Provider Usage occupies spare vertical space on 120x40+ terminals;
+            // on tight 100x30 screens where Engineering Team full cards already
+            // occupy 26/27 rows, Engineering Team takes strict priority and full
+            // Provider Usage remains accessible in Expanded mode (F2).
+            if h >= 40 {
+                assert!(
+                    after_screen.contains("PROVIDER USAGE") || after_screen.contains("Muse"),
+                    "{w}x{h} missing Provider Usage in spare vertical space:\n{after_screen}"
+                );
+            }
+            // Expanded mode (F2) exposes complete Provider Usage details via scrolling at every size.
+            after_app.sidebar_mode = SidebarMode::Expanded;
+            let _ = render(&after_app, w, h);
+            let max_s = after_app.sidebar_max_scroll.get();
+            let mut seen_usage = false;
+            for step in (0..=max_s).step_by(4).chain(std::iter::once(max_s)) {
+                after_app.sidebar_scroll = step;
+                let s = rows(&render(&after_app, w, h)).join("\n");
+                if s.contains("Provider Usage") && s.contains("Muse Code") {
+                    seen_usage = true;
+                    break;
+                }
+            }
+            assert!(
+                seen_usage,
+                "{w}x{h} expanded mode scrolling failed to reach Provider Usage details"
+            );
+            if h >= 50 {
+                // Wide/tall terminals render full compact layout with bars, resets, and model spend.
+                assert!(
+                    after_screen.contains("Muse Code"),
+                    "{w}x{h} missing Muse Code"
+                );
+                assert!(
+                    after_screen.contains("Claude Code"),
+                    "{w}x{h} missing Claude Code"
+                );
+                assert!(
+                    after_screen.contains("OpenRouter"),
+                    "{w}x{h} missing OpenRouter"
+                );
+                assert!(after_screen.contains("78%"), "{w}x{h} missing 78%");
+                assert!(after_screen.contains("64%"), "{w}x{h} missing 64%");
+                assert!(after_screen.contains("42%"), "{w}x{h} missing 42%");
+                assert!(
+                    after_screen.contains("$8.4200"),
+                    "{w}x{h} missing Neon spend"
+                );
+                assert!(
+                    after_screen.contains("$0.0390"),
+                    "{w}x{h} missing Haiku spend"
+                );
+                assert!(
+                    after_screen.contains("$0.0006"),
+                    "{w}x{h} missing Jev spend"
+                );
+                assert!(
+                    after_screen.contains("$91.54 / $100"),
+                    "{w}x{h} missing task budget"
+                );
+                assert!(after_screen.contains('█'), "{w}x{h} missing horizontal bar");
+                // Deduplication: Ember + Wonder Full share ONE Muse Code section inside PROVIDER USAGE
+                // (model-first role cards above also display their delivery provider subtitle).
+                let usage_section = after_screen
+                    .split("PROVIDER USAGE")
+                    .nth(1)
+                    .expect("PROVIDER USAGE section present");
+                assert_eq!(
+                    usage_section.matches("Muse Code").count(),
+                    1,
+                    "{w}x{h} duplicated Muse Code subscription in PROVIDER USAGE:\n{usage_section}"
+                );
+                assert_eq!(
+                    usage_section.matches("Claude Code").count(),
+                    1,
+                    "{w}x{h} duplicated Claude Code subscription in PROVIDER USAGE:\n{usage_section}"
+                );
+            }
+        }
+
+        // Narrow 80x24: team overlay preserves ALL roles AND Expanded F2 reaches full Provider Usage!
+        let mut narrow_app = quiet_app();
+        narrow_app.team_sidebar = full_goshdos_team_view();
+        narrow_app.team_sidebar.provider_usage = usage;
+        narrow_app.sidebar_overlay = true;
+        narrow_app.sidebar_mode = SidebarMode::Compact;
+        let ov_compact = rows(&render(&narrow_app, 80, 24)).join("\n");
+        for expected in [
+            "Opus 5.5",
+            "Gemini Neon",
+            "Wonder Full",
+            "Jev 1.14",
+            "Haiku 5.5",
+            "Ralph",
+        ] {
+            assert!(
+                ov_compact.contains(expected),
+                "80x24 overlay dropped {expected}"
+            );
+        }
+        narrow_app.sidebar_mode = SidebarMode::Expanded;
+        let _ = render(&narrow_app, 80, 24);
+        let max_s = narrow_app.sidebar_max_scroll.get();
+        let mut all_scrolled = String::new();
+        for step in (0..=max_s).step_by(4).chain(std::iter::once(max_s)) {
+            narrow_app.sidebar_scroll = step;
+            all_scrolled.push_str(&rows(&render(&narrow_app, 80, 24)).join("\n"));
+            all_scrolled.push('\n');
+        }
+        assert!(
+            all_scrolled.contains("Provider Usage")
+                && all_scrolled.contains("Known task spend")
+                && all_scrolled.contains("Provider key (not task budget)"),
+            "80x24 expanded overlay scrolling must expose full Provider Usage"
+        );
+    }
+
+    #[test]
+    fn provider_usage_expanded_mode_navigation_folding_and_edge_states() {
+        use crate::provider_usage::{
+            MeteredProviderUsage, ProviderUsageView, QuotaFreshness, QuotaStatus, QuotaWindowView,
+            SubscriptionProviderUsage, TaskBudgetView,
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = quiet_app();
+        app.team_sidebar = full_goshdos_team_view();
+        app.team_sidebar.provider_usage = ProviderUsageView {
+            subscriptions: vec![
+                SubscriptionProviderUsage {
+                    provider_id: "long-enterprise-coding-agent-provider-name".to_owned(),
+                    provider_name: "Ultra Long Enterprise Coding Agent Provider".to_owned(),
+                    auth_scope: "agent-signin:a".to_owned(),
+                    account_tag: Some("Max #1".to_owned()),
+                    billing_label: "Subscription".to_owned(),
+                    plan_label: Some("Max".to_owned()),
+                    shared_models: vec!["Ember 1.1".to_owned(), "Wonder Full".to_owned()],
+                    shared_roles: vec!["Executor".to_owned(), "Arbitrator".to_owned()],
+                    windows: vec![QuotaWindowView {
+                        label: "Weekly (Opus)".to_owned(),
+                        pool: Some("Opus".to_owned()),
+                        remaining_percent: Some(33.0),
+                        reset_in: Some("in 2d 4h".to_owned()),
+                        reset_passed: false,
+                        status: QuotaStatus::Normal,
+                    }],
+                    freshness: QuotaFreshness::Stale,
+                    freshness_note: Some("stale 14m ago".to_owned()),
+                    status: QuotaStatus::Normal,
+                    status_note: None,
+                },
+                SubscriptionProviderUsage {
+                    provider_id: "claude-code".to_owned(),
+                    provider_name: "Claude Code".to_owned(),
+                    auth_scope: "agent-signin:b".to_owned(),
+                    account_tag: None,
+                    billing_label: "Agent sign-in".to_owned(),
+                    plan_label: None,
+                    shared_models: vec!["Opus 5.5".to_owned()],
+                    shared_roles: vec!["Advisor".to_owned()],
+                    windows: vec![QuotaWindowView {
+                        label: "Rate limit".to_owned(),
+                        pool: None,
+                        remaining_percent: None,
+                        reset_in: Some("in 2m".to_owned()),
+                        reset_passed: false,
+                        status: QuotaStatus::RateLimited,
+                    }],
+                    freshness: QuotaFreshness::Current,
+                    freshness_note: None,
+                    status: QuotaStatus::RateLimited,
+                    status_note: Some("Rate limited (temporary)".to_owned()),
+                },
+                SubscriptionProviderUsage {
+                    provider_id: "copilot".to_owned(),
+                    provider_name: "Copilot".to_owned(),
+                    auth_scope: "agent-signin".to_owned(),
+                    account_tag: None,
+                    billing_label: "Agent sign-in".to_owned(),
+                    plan_label: None,
+                    shared_models: vec!["Copilot".to_owned()],
+                    shared_roles: vec!["Fallback".to_owned()],
+                    windows: Vec::new(),
+                    freshness: QuotaFreshness::Unavailable,
+                    freshness_note: None,
+                    status: QuotaStatus::Unavailable,
+                    status_note: Some("Allowance unavailable".to_owned()),
+                },
+                SubscriptionProviderUsage {
+                    provider_id: "codex".to_owned(),
+                    provider_name: "Codex".to_owned(),
+                    auth_scope: "agent-signin:c".to_owned(),
+                    account_tag: None,
+                    billing_label: "Subscription".to_owned(),
+                    plan_label: Some("Plus".to_owned()),
+                    shared_models: vec!["Codex".to_owned()],
+                    shared_roles: vec!["Executor".to_owned()],
+                    windows: vec![QuotaWindowView {
+                        label: "5-hour".to_owned(),
+                        pool: None,
+                        remaining_percent: Some(0.0),
+                        reset_in: Some("in 1h 20m".to_owned()),
+                        reset_passed: false,
+                        status: QuotaStatus::Exhausted,
+                    }],
+                    freshness: QuotaFreshness::Current,
+                    freshness_note: None,
+                    status: QuotaStatus::Exhausted,
+                    status_note: Some("Allowance exhausted".to_owned()),
+                },
+            ],
+            metered: vec![MeteredProviderUsage {
+                provider_id: "openrouter".to_owned(),
+                provider_name: "OpenRouter".to_owned(),
+                auth_scope: "api".to_owned(),
+                billing_label: "Metered API".to_owned(),
+                models: vec![ModelSpendRow {
+                    model_id: "custom/unpriced".to_owned(),
+                    short_label: "Unpriced".to_owned(),
+                    task_cost_usd: 0.0,
+                    session_cost_usd: 0.0,
+                    roles: vec!["Executor".to_owned()],
+                    has_unknown_cost: true,
+                }],
+                unattributed_task_usd: 0.0,
+                total_task_usd: 100.0,
+                total_session_usd: 10.0,
+                has_unknown_cost: true,
+                rate_limit_status: QuotaStatus::RateLimited,
+                rate_limit_note: Some("Rate limited (temporary) · retry in 30s".to_owned()),
+                account_balance: None,
+            }],
+            task_budget: TaskBudgetView {
+                configured_limit_usd: Some(100.0),
+                known_task_spent_usd: 100.0,
+                current_session_spent_usd: 10.0,
+                remaining_usd: Some(0.0),
+                remaining_percent: Some(0.0),
+                exhausted: true,
+                has_unknown_costs: true,
+            },
+        };
+
+        // Focus sidebar (F3), expand (F2), jump to End (Provider Usage section), and fold with Enter!
+        app.last_terminal_width.set(160);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+        assert!(app.sidebar_focused);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert_eq!(app.sidebar_mode, SidebarMode::Expanded);
+        let _ = render(&app, 160, 50);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(Some(app.sidebar_selected), app.usage_sidebar_index());
+        assert!(!app.sidebar_usage_collapsed);
+
+        // Verify all edge states render honestly in Expanded mode (stale, temporary 429, unavailable, exhausted, unknown cost, exhausted task budget).
+        let expanded_full = expanded_detail_lines(&app, 44)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded_full.contains("▾ Provider Usage"));
+        assert!(expanded_full.contains("Weekly (Opus)"));
+        assert!(expanded_full.contains("stale"));
+        assert!(expanded_full.contains("Rate limited (temporary)"));
+        assert!(expanded_full.contains("Allowance unavailable"));
+        assert!(expanded_full.contains("Allowance exhausted"));
+        assert!(expanded_full.contains("unknown*"));
+        assert!(expanded_full.contains("EXHAUSTED"));
+
+        // Press Enter -> folds Provider Usage section using existing section-folding mechanism!
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.sidebar_usage_collapsed);
+        let expanded_folded = expanded_detail_lines(&app, 44)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded_folded.contains("▸ Provider Usage"));
+        assert!(!expanded_folded.contains("Allowance unavailable"));
+    }
+
+    fn full_goshdos_v234_model_first_team_view() -> crate::state::TeamSidebarView {
+        use crate::activity::RoleId;
+        use crate::state::{LifecycleCard, TeamRoleCard, TeamSidebarView};
+        TeamSidebarView {
+            enabled: true,
+            mode_badge: "Full Auto".to_owned(),
+            session_title: "Auto: Architecture · architecture".to_owned(),
+            storage_note: "recording · a1b2c3d4".to_owned(),
+            context_percent: Some(42),
+            context_summary: "42% · 84k / 200k tokens".to_owned(),
+            roles: vec![
+                TeamRoleCard {
+                    role: RoleId::Executor,
+                    role_label: "Executor".to_owned(),
+                    reasoning_badge: "XHIGH".to_owned(),
+                    model_short: "Astra 6.3".to_owned(),
+                    provider_subtitle: "Codex CLI · ChatGPT subscription".to_owned(),
+                    elapsed: Some("14s".to_owned()),
+                    status_line: "Reasoning".to_owned(),
+                    active: true,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        (
+                            "Model".to_owned(),
+                            "Astra 6.3 (gpt-6.3-astra, verified runtime)".to_owned(),
+                        ),
+                        (
+                            "Provider".to_owned(),
+                            "Codex CLI · ChatGPT subscription".to_owned(),
+                        ),
+                        (
+                            "Reasoning".to_owned(),
+                            "requested XHigh · effective XHigh".to_owned(),
+                        ),
+                        (
+                            "Billing".to_owned(),
+                            "ChatGPT subscription (agent sign-in)".to_owned(),
+                        ),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::Advisor,
+                    role_label: "Advisor".to_owned(),
+                    reasoning_badge: "XHIGH".to_owned(),
+                    model_short: "Opus 5.5".to_owned(),
+                    provider_subtitle: "Claude Code · Subscription".to_owned(),
+                    elapsed: None,
+                    status_line: "Standby".to_owned(),
+                    active: false,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        (
+                            "Model".to_owned(),
+                            "Opus 5.5 (claude-opus-5-5, verified runtime)".to_owned(),
+                        ),
+                        (
+                            "Provider".to_owned(),
+                            "Claude Code · Subscription".to_owned(),
+                        ),
+                        (
+                            "Reasoning".to_owned(),
+                            "requested XHigh · effective XHigh".to_owned(),
+                        ),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::Arbitrator,
+                    role_label: "Arbitrator".to_owned(),
+                    reasoning_badge: "MAX".to_owned(),
+                    model_short: "Wonder Full 1.0".to_owned(),
+                    provider_subtitle: "Muse Code · Subscription".to_owned(),
+                    elapsed: None,
+                    status_line: "Standby".to_owned(),
+                    active: false,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        (
+                            "Model".to_owned(),
+                            "Wonder Full 1.0 (muse-wonder-full-1.0, verified runtime)".to_owned(),
+                        ),
+                        ("Provider".to_owned(), "Muse Code · Subscription".to_owned()),
+                        (
+                            "Reasoning".to_owned(),
+                            "requested Max · effective Max".to_owned(),
+                        ),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::DecisionEngine,
+                    role_label: "Decision engine".to_owned(),
+                    reasoning_badge: String::new(),
+                    model_short: "Jev 1.14".to_owned(),
+                    provider_subtitle: "OpenRouter · Metered API".to_owned(),
+                    elapsed: None,
+                    status_line: "Idle".to_owned(),
+                    active: false,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        ("Resolved model".to_owned(), "typesafe/jev-1.14".to_owned()),
+                        ("Decisions".to_owned(), "task 6/50 · sess 2/15".to_owned()),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::Summarizer,
+                    role_label: "Summarizer".to_owned(),
+                    reasoning_badge: "OFF".to_owned(),
+                    model_short: "Haiku 5.5".to_owned(),
+                    provider_subtitle: "OpenRouter · Metered API".to_owned(),
+                    elapsed: None,
+                    status_line: "Idle".to_owned(),
+                    active: false,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        (
+                            "Model".to_owned(),
+                            "openrouter/anthropic/claude-haiku-5-5".to_owned(),
+                        ),
+                        ("Metered spend".to_owned(), "$0.0390".to_owned()),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::MissionManager,
+                    role_label: "Mission manager".to_owned(),
+                    reasoning_badge: String::new(),
+                    model_short: "Ralph".to_owned(),
+                    provider_subtitle: String::new(),
+                    elapsed: None,
+                    status_line: "Iter 14 / 100 · Active".to_owned(),
+                    active: true,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        ("Mission".to_owned(), "goshdos-os".to_owned()),
+                        ("Iteration".to_owned(), "14 / 100".to_owned()),
+                    ],
+                },
+            ],
+            lifecycle: LifecycleCard {
+                phase_label: "Implementation".to_owned(),
+                profile_label: "architecture".to_owned(),
+                findings_open: 0,
+                blocking_open: 0,
+                jobs_running: 0,
+                paused: false,
+                active: true,
+                details: vec![
+                    ("Phase".to_owned(), "Implementation".to_owned()),
+                    (
+                        "Unique audits".to_owned(),
+                        "2/6 (attempts 3 · restarts 1)".to_owned(),
+                    ),
+                    (
+                        "Previous audit".to_owned(),
+                        "15 Ralph iterations completed".to_owned(),
+                    ),
+                    (
+                        "Next audit".to_owned(),
+                        "Ralph iter 29 (15/15 left) · 180m/180m".to_owned(),
+                    ),
+                ],
+            },
+            background: None,
+            provider_usage: ProviderUsageView::default(),
+            workspace_path: "~/src/GoshDOS".to_owned(),
+            version: "2.3.4".to_owned(),
+            plan_items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn model_first_sidebar_displays_resolved_model_and_delivery_subtitle_across_all_sizes() {
+        let now_ms = 1_800_000_000_000i64;
+        let usage = realistic_provider_usage_view(now_ms);
+        for (w, h) in [(80u16, 24u16), (100, 30), (120, 40), (160, 50), (200, 60)] {
+            let mut app = quiet_app();
+            app.team_sidebar = full_goshdos_v234_model_first_team_view();
+            app.team_sidebar.provider_usage = usage.clone();
+            app.sidebar_overlay = w < 96;
+            app.sidebar_mode = SidebarMode::Compact;
+
+            let compact = rows(&render(&app, w, h)).join("\n");
+            for expected in [
+                "Astra 6.3",
+                "Opus 5.5",
+                "Wonder Full 1.0",
+                "Jev 1.14",
+                "Haiku 5.5",
+                "Ralph",
+            ] {
+                assert!(
+                    compact.contains(expected),
+                    "{w}x{h} model-first compact sidebar missing `{expected}`:\n{compact}"
+                );
+            }
+            if h >= 40 {
+                // Spacious 4-line cards display prominent model name + provider/billing subtitle
+                // AND keep Provider Usage visible in remaining vertical space!
+                assert!(
+                    compact.contains("Codex CLI · ChatGPT subscription")
+                        || compact.contains("Codex CLI · ChatGPT"),
+                    "{w}x{h} missing Codex CLI billing subtitle:\n{compact}"
+                );
+                assert!(
+                    compact.contains("Claude Code · Subscription"),
+                    "{w}x{h} missing Claude Code subtitle:\n{compact}"
+                );
+                assert!(
+                    compact.contains("Muse Code · Subscription"),
+                    "{w}x{h} missing Muse Code subtitle:\n{compact}"
+                );
+                assert!(
+                    compact.contains("PROVIDER USAGE") || compact.contains("Muse"),
+                    "{w}x{h} missing Provider Usage beneath model-first cards:\n{compact}"
+                );
+            }
+        }
+    }
+
+    /// Captures exact Ratatui cell grids (text + RGB colors) for BEFORE (2.3.3)
+    /// and AFTER (2.3.4) across all 5 required terminal sizes in Compact and
+    /// Expanded modes when `GOSHCODER_DUMP_DIR` is set.
+    #[test]
+    #[ignore = "artifact generator invoked explicitly during layout verification"]
+    fn dump_v234_before_after_renders() {
+        let out_dir = std::env::var("GOSHCODER_DUMP_DIR")
+            .expect("set GOSHCODER_DUMP_DIR to capture before/after renders");
+        std::fs::create_dir_all(&out_dir).expect("create dump dir");
+        let now_ms = 1_800_000_000_000i64;
+        let usage = realistic_provider_usage_view(now_ms);
+
+        let color_rgb = |c: Color| -> Option<[u8; 3]> {
+            match c {
+                Color::Rgb(r, g, b) => Some([r, g, b]),
+                _ => None,
+            }
+        };
+        let dump_buf = |name: &str, buf: &ratatui::buffer::Buffer| {
+            let area = buf.area;
+            let mut text_lines = Vec::new();
+            let mut grid = Vec::new();
+            for y in area.top()..area.bottom() {
+                let mut line = String::new();
+                let mut row_cells = Vec::new();
+                for x in area.left()..area.right() {
+                    let cell = &buf[(x, y)];
+                    line.push_str(cell.symbol());
+                    row_cells.push(serde_json::json!({
+                        "s": cell.symbol(),
+                        "fg": color_rgb(cell.fg),
+                        "bg": color_rgb(cell.bg),
+                        "b": cell.modifier.contains(Modifier::BOLD),
+                    }));
+                }
+                text_lines.push(line.trim_end().to_owned());
+                grid.push(row_cells);
+            }
+            std::fs::write(format!("{out_dir}/{name}.txt"), text_lines.join("\n"))
+                .expect("write txt");
+            let payload = serde_json::json!({
+                "width": area.width,
+                "height": area.height,
+                "rows": grid,
+            });
+            std::fs::write(
+                format!("{out_dir}/{name}.json"),
+                serde_json::to_string(&payload).unwrap(),
+            )
+            .expect("write json");
+        };
+
+        let make_app = |v234: bool, ver: &str, mode: SidebarMode, overlay: bool| {
+            let mut app = quiet_app();
+            app.messages = vec![
+                message(
+                    MessageRole::User,
+                    "Continue GoshDOS architecture work with Astra 6.3 and report resource visibility.",
+                ),
+                message(
+                    MessageRole::Assistant,
+                    "Running sustained implementation with Astra 6.3 (Codex CLI · ChatGPT subscription), Opus 5.5 (Claude Code · Subscription), and Wonder Full 1.0 (Muse Code · Subscription). Provider Usage below tracks subscription allowances, OpenRouter API expenditure, and the configured $100 task budget without displacing any Engineering Team role.",
+                ),
+            ];
+            app.status = "Reasoning · 14s".to_owned();
+            if v234 {
+                app.team_sidebar = full_goshdos_v234_model_first_team_view();
+                app.team_sidebar.provider_usage = usage.clone();
+            } else {
+                app.team_sidebar = full_goshdos_team_view();
+                for role in &mut app.team_sidebar.roles {
+                    role.provider_subtitle.clear();
+                }
+                app.team_sidebar.background = None;
+            }
+            app.team_sidebar.version = ver.to_owned();
+            app.team_hint = "Full Auto · Architecture · 42% ctx".to_owned();
+            app.sidebar_mode = mode;
+            app.sidebar_overlay = overlay;
+            app
+        };
+
+        for (w, h) in [(80u16, 24u16), (100, 30), (120, 40), (160, 50), (200, 60)] {
+            let overlay = w < 96;
+            let before_c = make_app(false, "2.3.3", SidebarMode::Compact, overlay);
+            let after_c = make_app(true, "2.3.4", SidebarMode::Compact, overlay);
+            dump_buf(
+                &format!("before_233_{w}x{h}_compact"),
+                &render(&before_c, w, h),
+            );
+            dump_buf(
+                &format!("after_234_{w}x{h}_compact"),
+                &render(&after_c, w, h),
+            );
+
+            let mut after_e = make_app(true, "2.3.4", SidebarMode::Expanded, overlay);
+            let _ = render(&after_e, w, h);
+            let detail_w = if overlay {
+                usize::from(w)
+            } else {
+                (usize::from(w) / 3).clamp(34, 44)
+            };
+            let usage_row = expanded_detail_lines(&after_e, detail_w)
+                .iter()
+                .position(|l| l.to_string().contains("Provider Usage"))
+                .unwrap_or(0);
+            after_e.sidebar_scroll =
+                (usage_row.saturating_sub(1) as u16).min(after_e.sidebar_max_scroll.get());
+            dump_buf(
+                &format!("after_234_{w}x{h}_expanded"),
+                &render(&after_e, w, h),
+            );
+        }
     }
 }

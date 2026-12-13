@@ -70,8 +70,10 @@ use crate::{
     agents::{
         self, Activity, AllowanceKind, AllowanceSlot, AllowanceSnapshot, AllowanceWindow, Answer,
         Ask, AskKind, Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS,
-        Driver, Event, Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question,
-        Reply, Role, Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
+        Driver, Event, Failure, FailureKind, Finish, LiveContext, ModelIdentitySource, Outcome,
+        Permissions, Question, Reply, ResolvedAgentIdentity, Role, Running, Session, SessionTokens,
+        Spec, ToolEnd, ToolStart, bump_model_identity_revision, normalize_requested_model_key,
+        now_epoch_ms, resolve_agent_model_identity,
     },
     agents_relay::{self, Asked, Relay, Respond},
     agents_rpc::{lock, text},
@@ -262,13 +264,55 @@ struct Fold {
     usage: llm::Usage,
 }
 
+/// Verified runtime model and effort observed from Claude Code's stream-json frames.
+#[derive(Default)]
+struct ClaudeRuntimeIdentity {
+    by_requested: BTreeMap<String, String>,
+    effort_by_requested: BTreeMap<String, String>,
+}
+
+impl ClaudeRuntimeIdentity {
+    fn record_model(&mut self, requested_key: &str, model: &str) -> bool {
+        let clean = model.trim();
+        if clean.is_empty() || agents::is_generic_default_id(clean) {
+            return false;
+        }
+        if self.by_requested.get(requested_key).map(String::as_str) == Some(clean) {
+            return false;
+        }
+        self.by_requested
+            .insert(requested_key.to_owned(), clean.to_owned());
+        true
+    }
+
+    fn record_effort(&mut self, requested_key: &str, effort: &str) -> bool {
+        let clean = effort.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        if self
+            .effort_by_requested
+            .get(requested_key)
+            .map(String::as_str)
+            == Some(clean)
+        {
+            return false;
+        }
+        self.effort_by_requested
+            .insert(requested_key.to_owned(), clean.to_owned());
+        true
+    }
+}
+
 struct Shared {
     /// Claude Code's id for the session.
     session: Mutex<String>,
+    requested_key: String,
     cwd: PathBuf,
     fold: Mutex<Fold>,
     context: Mutex<ContextUsage>,
     allowance: Arc<AllowanceSlot>,
+    runtime_identity: Arc<Mutex<ClaudeRuntimeIdentity>>,
     /// Whether Claude Code has the session: it has said so, or ended a turn
     /// in it.
     known: AtomicBool,
@@ -315,6 +359,18 @@ impl Shared {
             .join("\n")
     }
 
+    fn record_runtime_model(&self, model: &str) {
+        if lock(&self.runtime_identity).record_model(&self.requested_key, model) {
+            bump_model_identity_revision();
+        }
+    }
+
+    fn record_runtime_effort(&self, effort: &str) {
+        if lock(&self.runtime_identity).record_effort(&self.requested_key, effort) {
+            bump_model_identity_revision();
+        }
+    }
+
     fn line(&self, line: &Value) {
         // What a subagent says and does is inside the call that started it.
         let nested = line
@@ -326,6 +382,16 @@ impl Shared {
                     let session = text(Some(line), "session_id");
                     if !session.is_empty() {
                         *lock(&self.session) = session;
+                    }
+                    let model = text(Some(line), "model");
+                    if !model.is_empty() {
+                        self.record_runtime_model(&model);
+                    }
+                    let effort = [text(Some(line), "effort"), text(Some(line), "effortLevel")]
+                        .into_iter()
+                        .find(|e| !e.is_empty());
+                    if let Some(effort) = effort {
+                        self.record_runtime_effort(&effort);
                     }
                     self.known.store(true, Ordering::Release);
                 }
@@ -352,8 +418,16 @@ impl Shared {
                 _ => {}
             },
             "rate_limit_event" => {
-                if let Some(snapshot) = parse_claude_rate_limit_event(line, now_epoch_ms()) {
-                    self.allowance.set(snapshot);
+                if let Some((snapshot, replace_all)) =
+                    parse_claude_rate_limit_event(line, now_epoch_ms())
+                {
+                    if replace_all {
+                        self.allowance.set(snapshot);
+                    } else {
+                        self.allowance.update(|slot| {
+                            merge_claude_allowance(slot, snapshot);
+                        });
+                    }
                 }
             }
             "stream_event" if !nested => self.streamed(line.get("event")),
@@ -370,7 +444,12 @@ impl Shared {
             let mut fold = lock(&self.fold);
             match text(event, "type").as_str() {
                 "message_start" => {
-                    fold.message = text(event.and_then(|event| event.get("message")), "id");
+                    let msg = event.and_then(|event| event.get("message"));
+                    let model = text(msg, "model");
+                    if !model.is_empty() {
+                        self.record_runtime_model(&model);
+                    }
+                    fold.message = text(msg, "id");
                     fold.text.clear();
                     fold.text_done = 0;
                     fold.thinking.clear();
@@ -410,6 +489,10 @@ impl Shared {
     /// A whole block of the response: text and reasoning the deltas did not
     /// carry, and tool calls.
     fn said(&self, message: Option<&Value>) {
+        let model = text(message, "model");
+        if !model.is_empty() {
+            self.record_runtime_model(&model);
+        }
         let id = text(message, "id");
         let mut events = Vec::new();
         {
@@ -551,6 +634,9 @@ impl Shared {
         let session = text(Some(line), "session_id");
         if !session.is_empty() {
             *lock(&self.session) = session;
+        }
+        if let Some(primary) = primary_model_from_usage(line) {
+            self.record_runtime_model(&primary);
         }
         let (interrupted, mut usage) = {
             let fold = lock(&self.fold);
@@ -1006,22 +1092,35 @@ impl Asked for Shared {
 // Driver, session and control
 
 /// Parses Claude Code's official `rate_limit_event` stream-json frame into an
-/// [`AllowanceSnapshot`]. Supports both flat `rate_limit_info` fields and
-/// `unifiedWindows` / `windows` arrays without fabricating missing values.
-fn parse_claude_rate_limit_event(line: &Value, now_ms: i64) -> Option<AllowanceSnapshot> {
+/// [`AllowanceSnapshot`] and a flag indicating whether the frame contains the
+/// complete window array (`true`) or a single incremental window update (`false`).
+/// Supports both flat `rate_limit_info` fields and `unifiedWindows` / `windows`
+/// arrays without fabricating missing values.
+fn parse_claude_rate_limit_event(line: &Value, now_ms: i64) -> Option<(AllowanceSnapshot, bool)> {
     let info = line.get("rate_limit_info").unwrap_or(line);
     if !info.is_object() {
         return None;
     }
-    let map_type = |raw: &str| -> String {
+    let map_type = |raw: &str| -> (String, Option<String>) {
         match raw {
-            "five_hour" | "5h" => "5h".to_owned(),
-            "seven_day" | "7d" => "7d".to_owned(),
-            "seven_day_opus" => "7d opus".to_owned(),
-            "seven_day_sonnet" => "7d sonnet".to_owned(),
-            "overage" => "overage".to_owned(),
-            "" => "limit".to_owned(),
-            other => other.replace('_', " "),
+            "five_hour" | "5h" => ("5h".to_owned(), None),
+            "seven_day" | "7d" => ("7d".to_owned(), None),
+            "seven_day_opus" => ("7d".to_owned(), Some("Opus".to_owned())),
+            "seven_day_sonnet" => ("7d".to_owned(), Some("Sonnet".to_owned())),
+            "seven_day_haiku" => ("7d".to_owned(), Some("Haiku".to_owned())),
+            "overage" => ("overage".to_owned(), None),
+            "" => ("limit".to_owned(), None),
+            other => {
+                if let Some(model) = other.strip_prefix("seven_day_") {
+                    let pretty = capitalize_pool_label(model);
+                    ("7d".to_owned(), Some(pretty))
+                } else if let Some(model) = other.strip_prefix("five_hour_") {
+                    let pretty = capitalize_pool_label(model);
+                    ("5h".to_owned(), Some(pretty))
+                } else {
+                    (other.replace('_', " "), None)
+                }
+            }
         }
     };
     let normalize_pct = |raw: f64| -> f64 {
@@ -1033,7 +1132,14 @@ fn parse_claude_rate_limit_event(line: &Value, now_ms: i64) -> Option<AllowanceS
     };
     let mut windows = Vec::new();
     let parse_entry = |entry: &Value| -> Option<AllowanceWindow> {
-        let label = map_type(&text(Some(entry), "rateLimitType"));
+        let (label, inferred_pool) = map_type(&text(Some(entry), "rateLimitType"));
+        let explicit_pool = ["pool", "model", "modelId"]
+            .into_iter()
+            .find_map(|k| entry.get(k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let pool = explicit_pool.or(inferred_pool);
         let status = text(Some(entry), "status");
         let rate_limited = matches!(status.as_str(), "rejected" | "rate_limited" | "exhausted");
         let reset_val = entry.get("resetsAt").or_else(|| entry.get("resets_at"));
@@ -1051,12 +1157,14 @@ fn parse_claude_rate_limit_event(line: &Value, now_ms: i64) -> Option<AllowanceS
                     resets_at,
                     rate_limited,
                 )
-                .with_resets_at_ms(resets_at_ms),
+                .with_resets_at_ms(resets_at_ms)
+                .with_pool(pool),
             );
         }
         if rate_limited || resets_at.is_some() || !status.is_empty() {
             return Some(AllowanceWindow {
                 label,
+                pool,
                 used_percent: None,
                 remaining_percent: None,
                 resets_at,
@@ -1067,11 +1175,13 @@ fn parse_claude_rate_limit_event(line: &Value, now_ms: i64) -> Option<AllowanceS
         None
     };
 
+    let mut replace_all = false;
     if let Some(list) = info
         .get("unifiedWindows")
         .or_else(|| info.get("windows"))
         .and_then(Value::as_array)
     {
+        replace_all = true;
         for entry in list {
             if let Some(w) = parse_entry(entry) {
                 windows.push(w);
@@ -1093,20 +1203,88 @@ fn parse_claude_rate_limit_event(line: &Value, now_ms: i64) -> Option<AllowanceS
         _ => None,
     };
     let has_percent = windows.iter().any(|w| w.remaining_percent.is_some());
-    Some(AllowanceSnapshot {
-        provider: PROVIDER_ID.to_owned(),
-        auth_scope: "agent-signin".to_owned(),
-        kind: if has_percent {
-            AllowanceKind::Reported
-        } else {
-            AllowanceKind::RateLimits
+    let plan = {
+        let p = text(Some(info), "planType");
+        (!p.is_empty()).then_some(p)
+    };
+    let account_id = text(Some(info), "accountId");
+    let auth_scope = if !account_id.is_empty() {
+        format!("agent-signin:{account_id}")
+    } else {
+        "agent-signin".to_owned()
+    };
+    Some((
+        AllowanceSnapshot {
+            provider: PROVIDER_ID.to_owned(),
+            auth_scope,
+            kind: if has_percent {
+                AllowanceKind::Reported
+            } else {
+                AllowanceKind::RateLimits
+            },
+            plan_label: plan,
+            windows,
+            note,
+            fetched_at_ms: now_ms,
+            stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
         },
-        plan_label: None,
-        windows,
-        note,
-        fetched_at_ms: now_ms,
-        stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
-    })
+        replace_all,
+    ))
+}
+
+fn capitalize_pool_label(raw: &str) -> String {
+    raw.split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Merges an incremental single-window Claude `rate_limit_event` into the
+/// existing snapshot when they share the same verified `auth_scope`, preserving
+/// sibling windows (e.g. `5h` alongside `7d` and `7d` Opus) without clobbering.
+fn merge_claude_allowance(slot: &mut Option<AllowanceSnapshot>, incoming: AllowanceSnapshot) {
+    let Some(existing) = slot.as_mut() else {
+        *slot = Some(incoming);
+        return;
+    };
+    if existing.auth_scope != incoming.auth_scope {
+        *slot = Some(incoming);
+        return;
+    }
+    for win in incoming.windows {
+        if let Some(cur) = existing
+            .windows
+            .iter_mut()
+            .find(|w| w.label == win.label && w.pool == win.pool)
+        {
+            *cur = win;
+        } else {
+            existing.windows.push(win);
+        }
+    }
+    if incoming.kind == AllowanceKind::Reported
+        || existing
+            .windows
+            .iter()
+            .any(|w| w.remaining_percent.is_some())
+    {
+        existing.kind = AllowanceKind::Reported;
+    }
+    if incoming.plan_label.is_some() {
+        existing.plan_label = incoming.plan_label;
+    }
+    if incoming.note.is_some() || !existing.any_rate_limited() {
+        existing.note = incoming.note;
+    }
+    existing.fetched_at_ms = incoming.fetched_at_ms;
+    existing.stale_after_ms = incoming.stale_after_ms;
 }
 
 /// Extracts cumulative token counts from Claude Code's `result.modelUsage`
@@ -1135,6 +1313,20 @@ fn claude_session_tokens(result: &Value) -> Option<SessionTokens> {
     (!tokens.is_empty()).then_some(tokens)
 }
 
+/// Identifies the primary model key from Claude Code's `result.modelUsage`
+/// (choosing the model that produced the most output / primary context window,
+/// rather than a smaller helper model).
+fn primary_model_from_usage(result: &Value) -> Option<String> {
+    let count = |model: &Value, name: &str| model.get(name).and_then(Value::as_u64).unwrap_or(0);
+    result
+        .get("modelUsage")
+        .and_then(Value::as_object)?
+        .iter()
+        .filter(|(id, _)| !id.trim().is_empty())
+        .max_by_key(|(_, model)| (count(model, "outputTokens"), count(model, "contextWindow")))
+        .map(|(id, _)| id.clone())
+}
+
 /// Claude Code, run as `claude -p` with JSON on its standard streams.
 pub struct ClaudeDriver {
     launcher: Launcher,
@@ -1146,6 +1338,8 @@ pub struct ClaudeDriver {
     stop_grace: Duration,
     /// Cached rate-limit / utilization snapshot from official `rate_limit_event` frames.
     allowance: Arc<AllowanceSlot>,
+    /// Verified runtime model and effort captured from official stream-json frames.
+    runtime_identity: Arc<Mutex<ClaudeRuntimeIdentity>>,
 }
 
 impl ClaudeDriver {
@@ -1166,6 +1360,7 @@ impl ClaudeDriver {
             helper: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("goshcoder")),
             stop_grace: Duration::from_secs(3),
             allowance: Arc::new(AllowanceSlot::default()),
+            runtime_identity: Arc::new(Mutex::new(ClaudeRuntimeIdentity::default())),
         }
     }
 }
@@ -1200,9 +1395,36 @@ impl Driver for ClaudeDriver {
         self.allowance.clear();
     }
 
+    fn resolve_model_identity(
+        &self,
+        requested_model: &str,
+        cwd: Option<&Path>,
+    ) -> ResolvedAgentIdentity {
+        let req_key = normalize_requested_model_key(requested_model);
+        let cfg = resolve_agent_model_identity(PROVIDER_ID, requested_model, cwd);
+        let rt = lock(&self.runtime_identity);
+        if let Some(verified_id) = rt.by_requested.get(&req_key) {
+            return ResolvedAgentIdentity {
+                requested_id: cfg.requested_id,
+                resolved_id: Some(verified_id.clone()),
+                official_display_name: None,
+                source: ModelIdentitySource::VerifiedRuntime,
+                billing_detail: None,
+                effective_effort: rt
+                    .effort_by_requested
+                    .get(&req_key)
+                    .cloned()
+                    .or(cfg.effective_effort),
+                effort_clamped_from: None,
+            };
+        }
+        cfg
+    }
+
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
         let resumed = spec.resume.is_some();
+        let requested_key = normalize_requested_model_key(&spec.model);
         // A session's id is GoshCoder's to choose, so it is known before
         // the program has said anything.
         let session = spec
@@ -1211,10 +1433,12 @@ impl Driver for ClaudeDriver {
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let shared = Arc::new(Shared {
             session: Mutex::new(session),
+            requested_key,
             cwd: cwd.clone(),
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(ContextUsage::default()),
             allowance: Arc::clone(&self.allowance),
+            runtime_identity: Arc::clone(&self.runtime_identity),
             known: AtomicBool::new(resumed),
             noise: Mutex::new(VecDeque::new()),
             run: AtomicU64::new(0),
@@ -2918,5 +3142,158 @@ mod tests {
         assert!((snap.windows[0].remaining_percent.unwrap() - 48.0).abs() < 0.01);
         driver.clear_allowance();
         assert!(driver.allowance().is_none());
+    }
+
+    #[test]
+    fn claude_incremental_rate_limit_events_merge_windows_and_model_pools() {
+        let now_secs = (agents::now_epoch_ms() / 1_000) + 3_600 * 5;
+        let weekly_secs = (agents::now_epoch_ms() / 1_000) + 86_400 * 5 + 3_600 * 9;
+        let ev_5h = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": "five_hour",
+                "utilization": 0.36,
+                "resetsAt": now_secs,
+                "planType": "max"
+            }
+        });
+        let ev_7d = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": "seven_day",
+                "utilization": 0.58,
+                "resetsAt": weekly_secs,
+                "planType": "max"
+            }
+        });
+        let ev_opus = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "rateLimitType": "seven_day_opus",
+                "utilization": 0.85,
+                "resetsAt": weekly_secs,
+                "planType": "max"
+            }
+        });
+        let now_ms = agents::now_epoch_ms();
+        let (s1, rep1) = parse_claude_rate_limit_event(&ev_5h, now_ms).expect("5h");
+        let (s2, rep2) = parse_claude_rate_limit_event(&ev_7d, now_ms).expect("7d");
+        let (s3, rep3) = parse_claude_rate_limit_event(&ev_opus, now_ms).expect("7d opus");
+        assert!(!rep1 && !rep2 && !rep3);
+
+        let mut merged_slot = Some(s1);
+        merge_claude_allowance(&mut merged_slot, s2);
+        merge_claude_allowance(&mut merged_slot, s3);
+        let merged = merged_slot.expect("merged");
+        assert_eq!(merged.windows.len(), 3);
+        assert_eq!(merged.windows[0].label, "5h");
+        assert_eq!(merged.windows[0].pool, None);
+        assert!((merged.windows[0].remaining_percent.unwrap() - 64.0).abs() < 0.01);
+        assert_eq!(merged.windows[1].label, "7d");
+        assert_eq!(merged.windows[1].pool, None);
+        assert!((merged.windows[1].remaining_percent.unwrap() - 42.0).abs() < 0.01);
+        assert_eq!(merged.windows[1].resets_at_ms, Some(weekly_secs * 1_000));
+        assert_eq!(merged.windows[2].label, "7d");
+        assert_eq!(merged.windows[2].pool.as_deref(), Some("Opus"));
+        assert!((merged.windows[2].remaining_percent.unwrap() - 15.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn claude_driver_verifies_alias_identity_from_runtime_metadata_and_tracks_switches() {
+        let rev_before = agents::model_identity_revision();
+        let fake = fake(
+            Arc::new(|heard, say| {
+                let prompt = heard
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let (resolved, effort) = if prompt.contains("sonnet") {
+                    ("claude-sonnet-4-6-20260701", "high")
+                } else {
+                    ("claude-opus-5-5-20260915", "xhigh")
+                };
+                say(json!({
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": "sess-ident",
+                    "model": resolved,
+                    "effortLevel": effort,
+                    "tools": [],
+                    "mcp_servers": []
+                }));
+                say(json!({
+                    "type": "assistant",
+                    "session_id": "sess-ident",
+                    "parent_tool_use_id": null,
+                    "message": {
+                        "id": "m1",
+                        "role": "assistant",
+                        "model": resolved,
+                        "content": [{"type": "text", "text": "Verified."}]
+                    }
+                }));
+                say(json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "session_id": "sess-ident",
+                    "total_cost_usd": 0.0,
+                    "modelUsage": {
+                        resolved: {"inputTokens": 100, "outputTokens": 20, "contextWindow": 200_000}
+                    }
+                }));
+            }),
+            None,
+        );
+        let driver = driver(&fake, None);
+
+        // Before running, alias `opus` is never guessed as 5.5 unless configured.
+        let mut opus_spec = spec(Role::Consult);
+        opus_spec.model = "opus".to_owned();
+        let mut opus_session = driver.open(&opus_spec).expect("open opus");
+        let _ = collect(
+            &opus_session
+                .send("advise opus", "xhigh")
+                .expect("turn")
+                .events,
+        );
+
+        let opus_id = driver.resolve_model_identity("opus", None);
+        assert_eq!(opus_id.source, agents::ModelIdentitySource::VerifiedRuntime);
+        assert_eq!(
+            opus_id.resolved_id.as_deref(),
+            Some("claude-opus-5-5-20260915")
+        );
+        assert_eq!(opus_id.display_model_name(), "Opus 5.5");
+        assert_eq!(opus_id.effective_effort.as_deref(), Some("xhigh"));
+        assert!(agents::model_identity_revision() > rev_before);
+
+        // Switching to `sonnet` tracks its resolved runtime identity independently.
+        let mut sonnet_spec = spec(Role::Consult);
+        sonnet_spec.model = "sonnet".to_owned();
+        let mut sonnet_session = driver.open(&sonnet_spec).expect("open sonnet");
+        let _ = collect(
+            &sonnet_session
+                .send("check sonnet", "high")
+                .expect("turn")
+                .events,
+        );
+
+        let sonnet_id = driver.resolve_model_identity("sonnet", None);
+        assert_eq!(
+            sonnet_id.source,
+            agents::ModelIdentitySource::VerifiedRuntime
+        );
+        assert_eq!(sonnet_id.display_model_name(), "Sonnet 4.6");
+        assert_eq!(
+            driver
+                .resolve_model_identity("opus", None)
+                .display_model_name(),
+            "Opus 5.5"
+        );
     }
 }

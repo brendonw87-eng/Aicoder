@@ -30,7 +30,7 @@ use std::{
     io::{self, Read},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -391,6 +391,18 @@ pub fn auth_scope_for_resolved(resolved: &catalog::ResolvedModel) -> String {
 }
 
 const MAX_RATE_LIMIT_ENTRIES: usize = 64;
+const MAX_OPENROUTER_BALANCE_ENTRIES: usize = 16;
+const OPENROUTER_BALANCE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const OPENROUTER_BALANCE_ERROR_BACKOFF: Duration = Duration::from_secs(10 * 60);
+pub const OPENROUTER_BALANCE_STALE_MS: i64 = 10 * 60 * 1_000;
+
+static USAGE_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Cheap lock-free monotonic counter incremented whenever cached HTTP rate
+/// limits or provider key balance metadata change.
+pub fn usage_revision() -> u64 {
+    USAGE_REVISION.load(Ordering::Acquire)
+}
 
 fn rate_limit_store() -> &'static Mutex<BTreeMap<String, agents::AllowanceSnapshot>> {
     static STORE: OnceLock<Mutex<BTreeMap<String, agents::AllowanceSnapshot>>> = OnceLock::new();
@@ -399,6 +411,248 @@ fn rate_limit_store() -> &'static Mutex<BTreeMap<String, agents::AllowanceSnapsh
 
 fn rate_limit_cache_key(provider: &str, auth_scope: &str) -> String {
     format!("{provider}|{auth_scope}")
+}
+
+/// Official OpenRouter key credit/limit snapshot returned by `GET /api/v1/key`.
+///
+/// Strictly distinct from GoshCoder's configured task budget: `limit_usd` and
+/// `remaining_usd` reflect an optional per-key cap on OpenRouter (`None` when
+/// the API key has no per-key limit), while `usage_usd` reflects lifetime key
+/// usage reported by OpenRouter.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenRouterKeyBalance {
+    pub auth_scope: String,
+    pub label: Option<String>,
+    pub limit_usd: Option<f64>,
+    pub remaining_usd: Option<f64>,
+    pub usage_usd: Option<f64>,
+    pub limit_reset: Option<String>,
+    pub is_free_tier: bool,
+    pub fetched_at_ms: i64,
+    pub stale_after_ms: i64,
+}
+
+impl OpenRouterKeyBalance {
+    pub fn age_ms(&self, now_ms: i64) -> Option<u64> {
+        if self.fetched_at_ms <= 0 || now_ms <= 0 {
+            return None;
+        }
+        Some(now_ms.saturating_sub(self.fetched_at_ms).max(0) as u64)
+    }
+
+    pub fn is_stale(&self, now_ms: i64) -> bool {
+        if self.fetched_at_ms <= 0 {
+            return false;
+        }
+        let threshold = if self.stale_after_ms > 0 {
+            self.stale_after_ms
+        } else {
+            OPENROUTER_BALANCE_STALE_MS
+        };
+        now_ms.saturating_sub(self.fetched_at_ms) > threshold
+    }
+}
+
+fn openrouter_balance_store() -> &'static Mutex<BTreeMap<String, OpenRouterKeyBalance>> {
+    static STORE: OnceLock<Mutex<BTreeMap<String, OpenRouterKeyBalance>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Parses OpenRouter's official `GET /api/v1/key` JSON payload without
+/// inventing fields or treating a null per-key limit as zero credit.
+pub fn parse_openrouter_key_info(
+    payload: &Value,
+    auth_scope: &str,
+    now_ms: i64,
+) -> Option<OpenRouterKeyBalance> {
+    let data = payload.get("data").unwrap_or(payload);
+    let obj = data.as_object()?;
+    let opt_f64 = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    let limit_usd = opt_f64("limit");
+    let remaining_usd = opt_f64("limit_remaining");
+    let usage_usd = opt_f64("usage");
+    if limit_usd.is_none() && remaining_usd.is_none() && usage_usd.is_none() {
+        return None;
+    }
+    let label = obj
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let limit_reset = obj
+        .get("limit_reset")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let is_free_tier = obj
+        .get("is_free_tier")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(OpenRouterKeyBalance {
+        auth_scope: auth_scope.to_owned(),
+        label,
+        limit_usd,
+        remaining_usd,
+        usage_usd,
+        limit_reset,
+        is_free_tier,
+        fetched_at_ms: now_ms,
+        stale_after_ms: OPENROUTER_BALANCE_STALE_MS,
+    })
+}
+
+/// Returns the cached official OpenRouter key limit/usage snapshot for
+/// `auth_scope`, if available. Never blocks and never blends accounts.
+pub fn openrouter_balance(auth_scope: &str) -> Option<OpenRouterKeyBalance> {
+    if auth_scope.is_empty() {
+        return None;
+    }
+    let store = openrouter_balance_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store.get(auth_scope).cloned()
+}
+
+/// Stores an official OpenRouter key balance snapshot in the bounded cache.
+pub fn record_openrouter_balance(balance: OpenRouterKeyBalance) {
+    if balance.auth_scope.is_empty() {
+        return;
+    }
+    let mut store = openrouter_balance_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !store.contains_key(&balance.auth_scope)
+        && store.len() >= MAX_OPENROUTER_BALANCE_ENTRIES
+        && let Some(oldest) = store
+            .iter()
+            .min_by_key(|(_, v)| v.fetched_at_ms)
+            .map(|(k, _)| k.clone())
+    {
+        store.remove(&oldest);
+    }
+    store.insert(balance.auth_scope.clone(), balance);
+    drop(store);
+    USAGE_REVISION.fetch_add(1, Ordering::Release);
+}
+
+/// Clears cached OpenRouter key balance snapshots (called on login/logout/auth switch).
+pub fn clear_openrouter_balances() {
+    let mut store = openrouter_balance_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store.clear();
+    drop(store);
+    USAGE_REVISION.fetch_add(1, Ordering::Release);
+}
+
+/// Fetches OpenRouter's official read-only `GET <base_url>/key` metadata using
+/// the exact resolved credential for `openrouter`. Never blocks the UI thread:
+/// callers must run this only on a background worker.
+pub fn fetch_openrouter_key_info_from_url(
+    base_url: &str,
+    api_key: &str,
+    auth_scope: &str,
+    timeout: Duration,
+) -> Option<OpenRouterKeyBalance> {
+    if base_url.trim().is_empty() || api_key.trim().is_empty() || auth_scope.trim().is_empty() {
+        return None;
+    }
+    let url = format!("{}/key", base_url.trim_end_matches('/'));
+    let client = Client::builder().timeout(timeout).build().ok()?;
+    let response = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .send()
+        .ok()?;
+    let status = response.status().as_u16();
+    record_http_rate_limits("openrouter", auth_scope, response.headers(), status);
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut limited = response.take(64 * 1024);
+    let mut body = Vec::new();
+    limited.read_to_end(&mut body).ok()?;
+    let payload: Value = serde_json::from_slice(&body).ok()?;
+    let balance = parse_openrouter_key_info(&payload, auth_scope, agents::now_epoch_ms())?;
+    record_openrouter_balance(balance.clone());
+    Some(balance)
+}
+
+/// Schedules a strictly bounded, non-blocking off-thread refresh of OpenRouter's
+/// official `GET /api/v1/key` metadata when OpenRouter is authenticated.
+/// Enforces a 5-minute TTL, 10-minute error backoff, and single in-flight guard.
+pub fn maybe_refresh_openrouter_balance(catalog: &catalog::Catalog) {
+    static INFLIGHT: AtomicBool = AtomicBool::new(false);
+    static NEXT_ALLOWED: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+
+    let Ok(Some(resolved_auth)) = catalog.resolve_auth("openrouter") else {
+        return;
+    };
+    let api_key = resolved_auth
+        .api_key()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if api_key.is_empty() {
+        return;
+    }
+    let auth_scope = auth_scope_for(
+        resolved_auth.mechanism().as_str(),
+        resolved_auth.source(),
+        Some(&api_key),
+    );
+    let base_url = catalog
+        .provider("openrouter")
+        .and_then(|p| p.models().into_iter().next())
+        .map(|m| m.base_url)
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_owned());
+
+    let schedule = NEXT_ALLOWED.get_or_init(|| Mutex::new(BTreeMap::new()));
+    {
+        let map = schedule
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(until) = map.get(&auth_scope)
+            && Instant::now() < *until
+        {
+            return;
+        }
+    }
+    if INFLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    thread::spawn(move || {
+        let fetched = fetch_openrouter_key_info_from_url(
+            &base_url,
+            &api_key,
+            &auth_scope,
+            Duration::from_secs(5),
+        );
+        let delay = if fetched.is_some() {
+            OPENROUTER_BALANCE_REFRESH_INTERVAL
+        } else {
+            OPENROUTER_BALANCE_ERROR_BACKOFF
+        };
+        let mut map = schedule
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() >= MAX_OPENROUTER_BALANCE_ENTRIES {
+            map.clear();
+        }
+        map.insert(auth_scope, Instant::now() + delay);
+        drop(map);
+        INFLIGHT.store(false, Ordering::Release);
+    });
 }
 
 /// Returns the last officially reported HTTP rate-limit snapshot for
@@ -413,6 +667,24 @@ pub fn rate_limits(provider: &str, auth_scope: &str) -> Option<agents::Allowance
         .cloned()
 }
 
+/// Returns the freshest cached HTTP rate-limit snapshot for `provider` across
+/// any auth scope (used when extracting short-lived `Retry-After` delays from
+/// an error response that only carries the provider identifier).
+pub fn latest_rate_limits(provider: &str) -> Option<agents::AllowanceSnapshot> {
+    if provider.is_empty() {
+        return None;
+    }
+    let prefix = format!("{provider}|");
+    let store = rate_limit_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .max_by_key(|(_, snap)| snap.fetched_at_ms)
+        .map(|(_, snap)| snap.clone())
+}
+
 /// Clears all cached HTTP rate-limit snapshots for `provider` (called on
 /// `/login`, `/logout`, or credential switches).
 pub fn clear_rate_limits(provider: &str) {
@@ -421,6 +693,12 @@ pub fn clear_rate_limits(provider: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     store.retain(|key, _| !key.starts_with(&prefix));
+    drop(store);
+    if provider == "openrouter" {
+        clear_openrouter_balances();
+    } else {
+        USAGE_REVISION.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Records official HTTP rate-limit response headers for `(provider, auth_scope)`.
@@ -447,6 +725,8 @@ pub fn record_http_rate_limits(provider: &str, auth_scope: &str, headers: &Heade
         store.remove(&oldest);
     }
     store.insert(key, snapshot);
+    drop(store);
+    USAGE_REVISION.fetch_add(1, Ordering::Release);
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -583,10 +863,16 @@ pub fn parse_http_rate_limits(
 
     let mut windows = Vec::new();
 
-    // 1. Anthropic unified subscription/rate-limit headers (5h / 7d).
-    for (prefix, label) in [
-        ("anthropic-ratelimit-unified-5h", "5h"),
-        ("anthropic-ratelimit-unified-7d", "7d"),
+    // 1. Anthropic unified subscription/rate-limit headers (5h / 7d / model-specific pools).
+    for (prefix, label, pool) in [
+        ("anthropic-ratelimit-unified-5h", "5h", None),
+        ("anthropic-ratelimit-unified-7d", "7d", None),
+        ("anthropic-ratelimit-unified-7d-opus", "7d", Some("Opus")),
+        (
+            "anthropic-ratelimit-unified-7d-sonnet",
+            "7d",
+            Some("Sonnet"),
+        ),
     ] {
         let util = header_f64(headers, &format!("{prefix}-utilization"));
         let (reset, reset_ms) = header_str(headers, &format!("{prefix}-reset"))
@@ -595,15 +881,18 @@ pub fn parse_http_rate_limits(
             .unwrap_or("")
             .to_ascii_lowercase();
         let limited = matches!(st.as_str(), "rejected" | "rate_limited" | "exhausted");
+        let pool_owned = pool.map(str::to_owned);
         if let Some(u) = util {
             let used_pct = if u <= 1.0 { u * 100.0 } else { u };
             windows.push(
                 agents::AllowanceWindow::from_used_percent(label, used_pct, reset, limited)
-                    .with_resets_at_ms(reset_ms),
+                    .with_resets_at_ms(reset_ms)
+                    .with_pool(pool_owned),
             );
         } else if limited || reset.is_some() {
             windows.push(agents::AllowanceWindow {
                 label: label.to_owned(),
+                pool: pool_owned,
                 used_percent: None,
                 remaining_percent: None,
                 resets_at: reset,
@@ -652,6 +941,7 @@ pub fn parse_http_rate_limits(
     if windows.is_empty() && is_429 {
         windows.push(agents::AllowanceWindow {
             label: "rate".to_owned(),
+            pool: None,
             used_percent: None,
             remaining_percent: None,
             resets_at: retry_after_reset,
@@ -5952,6 +6242,9 @@ pub(crate) struct MessageEmitter {
     /// `Arc::make_mut`, so the message is copied only while a consumer still
     /// holds the previous snapshot rather than on every delta.
     message: Arc<llm::AssistantMessage>,
+    /// Official per-request USD cost returned directly by the provider (such as
+    /// OpenRouter's `usage.cost` field), preferred over static catalog pricing.
+    reported_cost_usd: Option<f64>,
 }
 
 impl MessageEmitter {
@@ -5965,6 +6258,17 @@ impl MessageEmitter {
             model: model.clone(),
             cancellation,
             message: Arc::new(initial_assistant_message(model)),
+            reported_cost_usd: None,
+        }
+    }
+
+    fn record_reported_cost(&mut self, raw_usage: &Value) {
+        if let Some(cost) = raw_usage
+            .get("cost")
+            .and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0)
+        {
+            self.reported_cost_usd = Some(cost);
         }
     }
 
@@ -6249,8 +6553,20 @@ impl MessageEmitter {
     }
 
     fn calculate_usage_cost(&mut self) {
-        let Self { model, message, .. } = self;
-        stream::calculate_usage_cost(model, &mut Arc::make_mut(message).usage);
+        let Self {
+            model,
+            message,
+            reported_cost_usd,
+            ..
+        } = self;
+        let usage = &mut Arc::make_mut(message).usage;
+        stream::calculate_usage_cost(model, usage);
+        if let Some(cost) = *reported_cost_usd
+            && cost.is_finite()
+            && (cost > 0.0 || usage.cost.total == 0.0)
+        {
+            usage.cost.total = cost;
+        }
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -6559,6 +6875,7 @@ fn consume_openai_completions(
         }
         if let Some(usage) = chunk.get("usage") {
             apply_openai_usage(&mut emitter.message_mut().usage, usage);
+            emitter.record_reported_cost(usage);
         }
 
         let Some(choice) = chunk
@@ -6570,6 +6887,7 @@ fn consume_openai_completions(
         };
         if let Some(usage) = choice.get("usage") {
             apply_openai_usage(&mut emitter.message_mut().usage, usage);
+            emitter.record_reported_cost(usage);
         }
         // OpenRouter's `native_finish_reason`, the upstream provider's own
         // reason; kept across chunks (utils/openrouter-finish-reason.ts).
@@ -7489,6 +7807,7 @@ fn finalize_responses_response(
     }
     if let Some(usage) = response.get("usage") {
         apply_responses_usage(&mut emitter.message_mut().usage, usage);
+        emitter.record_reported_cost(usage);
     }
     if let Some(end_turn) = response.get("end_turn").and_then(Value::as_bool) {
         emitter.message_mut().end_turn = Some(end_turn);
@@ -7914,6 +8233,7 @@ fn consume_anthropic_messages(
                     }
                     if let Some(usage) = message.get("usage") {
                         apply_anthropic_usage(&mut emitter.message_mut().usage, usage);
+                        emitter.record_reported_cost(usage);
                     }
                 }
             }
@@ -8053,6 +8373,7 @@ fn consume_anthropic_messages(
                 }
                 if let Some(usage) = payload.get("usage") {
                     apply_anthropic_usage(&mut emitter.message_mut().usage, usage);
+                    emitter.record_reported_cost(usage);
                 }
             }
             "message_stop" => saw_message_stop = true,
@@ -11805,5 +12126,125 @@ mod tests {
         assert!(snap429.any_rate_limited());
         assert!(snap429.windows[0].remaining_percent.is_none());
         assert_eq!(snap429.windows[0].resets_at.as_deref(), Some("in 2m"));
+
+        // 5. Anthropic unified 7d Opus pool header stays distinct from shared 7d pool.
+        let mut ant = HeaderMap::new();
+        ant.insert(
+            "anthropic-ratelimit-unified-7d-utilization",
+            HeaderValue::from_static("0.40"),
+        );
+        ant.insert(
+            "anthropic-ratelimit-unified-7d-opus-utilization",
+            HeaderValue::from_static("0.82"),
+        );
+        let ant_snap =
+            parse_http_rate_limits("anthropic", &scope_a, &ant, 200, now_ms).expect("ant pools");
+        assert_eq!(ant_snap.windows.len(), 2);
+        assert_eq!(ant_snap.windows[0].pool, None);
+        assert_eq!(ant_snap.windows[1].pool.as_deref(), Some("Opus"));
+        assert!((ant_snap.windows[1].remaining_percent.unwrap() - 18.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn openrouter_key_balance_loopback_parsing_isolation_and_error_handling() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains("GET /api/v1/key"), "unexpected path: {req}");
+                let (status, body) = match idx {
+                    0 => (
+                        "200 OK",
+                        r#"{"data":{"label":"prod-key","limit":250.0,"limit_remaining":195.5,"usage":54.5,"limit_reset":"monthly","is_free_tier":false}}"#,
+                    ),
+                    1 => (
+                        "200 OK",
+                        r#"{"data":{"label":"uncapped","limit":null,"limit_remaining":null,"usage":12.34,"is_free_tier":false}}"#,
+                    ),
+                    _ => ("403 Forbidden", r#"{"error":"forbidden"}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}/api/v1");
+        let scope_a = auth_scope_for("env", "OPENROUTER_API_KEY", Some("sk-or-a"));
+        let scope_b = auth_scope_for("env", "OPENROUTER_API_KEY", Some("sk-or-b"));
+
+        let rev_before = usage_revision();
+        let bal_a =
+            fetch_openrouter_key_info_from_url(&base, "sk-or-a", &scope_a, Duration::from_secs(3))
+                .expect("capped balance");
+        assert!(usage_revision() > rev_before);
+        assert!((bal_a.limit_usd.unwrap() - 250.0).abs() < 1e-6);
+        assert!((bal_a.remaining_usd.unwrap() - 195.5).abs() < 1e-6);
+        assert!((bal_a.usage_usd.unwrap() - 54.5).abs() < 1e-6);
+        assert_eq!(bal_a.limit_reset.as_deref(), Some("monthly"));
+        assert!(
+            openrouter_balance(&scope_b).is_none(),
+            "balances must never leak across keys"
+        );
+
+        let bal_b =
+            fetch_openrouter_key_info_from_url(&base, "sk-or-b", &scope_b, Duration::from_secs(3))
+                .expect("uncapped balance");
+        assert!(bal_b.limit_usd.is_none());
+        assert!(bal_b.remaining_usd.is_none());
+        assert!((bal_b.usage_usd.unwrap() - 12.34).abs() < 1e-6);
+
+        let forbidden =
+            fetch_openrouter_key_info_from_url(&base, "sk-or-bad", "bad", Duration::from_secs(3));
+        assert!(
+            forbidden.is_none(),
+            "HTTP 403 must degrade gracefully to unavailable"
+        );
+
+        clear_rate_limits("openrouter");
+        assert!(openrouter_balance(&scope_a).is_none());
+        let _ = server.join();
+    }
+
+    #[test]
+    fn openrouter_reported_usage_cost_captures_provider_billed_total() {
+        let model = llm::Model {
+            id: "google/gemini-neon".to_owned(),
+            name: "Gemini Neon".to_owned(),
+            api: API_OPENAI_COMPLETIONS.to_owned(),
+            provider: "openrouter".to_owned(),
+            base_url: "https://openrouter.ai/api/v1".to_owned(),
+            reasoning: true,
+            input: vec!["text".to_owned()],
+            cost: llm::ModelCost::default(),
+            context_window: 128_000,
+            max_tokens: 8_192,
+            headers: BTreeMap::new(),
+            compat: None,
+            sampling_params: None,
+            thinking_level_map: BTreeMap::new(),
+        };
+        let stream = stream::AssistantMessageEventStream::new();
+        let mut emitter = MessageEmitter::new(stream, &model, agent::CancellationToken::new());
+        emitter.record_reported_cost(
+            &json!({ "prompt_tokens": 1000, "completion_tokens": 500, "cost": 0.0425 }),
+        );
+        {
+            let usage = &mut Arc::make_mut(&mut emitter.message).usage;
+            usage.input = 1000;
+            usage.output = 500;
+            usage.total_tokens = 1500;
+        }
+        emitter.calculate_usage_cost();
+        assert!((emitter.message.usage.cost.total - 0.0425).abs() < 1e-9);
     }
 }

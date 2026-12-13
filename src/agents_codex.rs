@@ -34,7 +34,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -50,8 +50,10 @@ use crate::{
     agents::{
         self, Activity, AllowanceKind, AllowanceSlot, AllowanceSnapshot, AllowanceWindow, Answer,
         Ask, AskKind, Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS,
-        Driver, Event, Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question,
-        Reply, Role, Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
+        Driver, Event, Failure, FailureKind, Finish, LiveContext, ModelIdentitySource, Outcome,
+        Permissions, Question, Reply, ResolvedAgentIdentity, Role, Running, Session, SessionTokens,
+        Spec, ToolEnd, ToolStart, bump_model_identity_revision, normalize_requested_model_key,
+        now_epoch_ms, resolve_agent_model_identity,
     },
     agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, lock, text},
     llm,
@@ -77,6 +79,132 @@ const SIGNED_OUT: &str = "Codex is not signed in. Run `codex login` in a termina
 /// Where the `codex` program is: the override, else the first on `PATH`.
 pub fn find_binary(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     agents::find_program("codex", BINARY_ENVIRONMENT, &[], &lookup)
+}
+
+/// Verified runtime model, effort, catalog, and billing account metadata
+/// observed directly from `codex app-server` protocol responses and notifications.
+#[derive(Default)]
+struct CodexRuntimeIdentity {
+    /// Requested model key (`"default"` or explicit id) -> `(verified_model_id, effective_effort, clamped_from)`.
+    by_requested: BTreeMap<String, (String, Option<String>, Option<String>)>,
+    /// Official `model/list` display names (`id -> displayName`).
+    catalog_names: BTreeMap<String, String>,
+    /// Official `model/list` entry marked `isDefault: true`.
+    catalog_default: Option<String>,
+    /// Official account type reported by `account/read` (`"chatgpt"`, `"apiKey"`).
+    account_type: Option<String>,
+}
+
+impl CodexRuntimeIdentity {
+    fn record_runtime(
+        &mut self,
+        requested_key: &str,
+        model_id: Option<&str>,
+        effort: Option<&str>,
+        clamped_from: Option<&str>,
+    ) -> bool {
+        let mut changed = false;
+        let model_clean = model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !agents::is_generic_default_id(s));
+        let effort_clean = effort.map(str::trim).filter(|s| !s.is_empty());
+        let clamp_clean = clamped_from.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(m) = model_clean {
+            let entry = self
+                .by_requested
+                .entry(requested_key.to_owned())
+                .or_insert_with(|| (m.to_owned(), None, None));
+            if entry.0 != m {
+                entry.0 = m.to_owned();
+                changed = true;
+            }
+            if let Some(e) = effort_clean
+                && entry.1.as_deref() != Some(e)
+            {
+                entry.1 = Some(e.to_owned());
+                changed = true;
+            }
+            if clamp_clean.is_some() && entry.2.as_deref() != clamp_clean {
+                entry.2 = clamp_clean.map(str::to_owned);
+                changed = true;
+            } else if effort_clean.is_some() && clamp_clean.is_none() && entry.2.is_some() {
+                entry.2 = None;
+                changed = true;
+            }
+        } else if let Some(entry) = self.by_requested.get_mut(requested_key) {
+            if let Some(e) = effort_clean
+                && entry.1.as_deref() != Some(e)
+            {
+                entry.1 = Some(e.to_owned());
+                changed = true;
+            }
+            if clamp_clean.is_some() && entry.2.as_deref() != clamp_clean {
+                entry.2 = clamp_clean.map(str::to_owned);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn record_account_type(&mut self, acct_type: &str) -> bool {
+        let trimmed = acct_type.trim();
+        if trimmed.is_empty() || self.account_type.as_deref() == Some(trimmed) {
+            return false;
+        }
+        self.account_type = Some(trimmed.to_owned());
+        true
+    }
+
+    fn record_catalog(&mut self, listed: &Value) -> bool {
+        let mut changed = false;
+        if let Some(models) = listed.get("data").and_then(Value::as_array) {
+            for model in models {
+                let id = [text(Some(model), "model"), text(Some(model), "id")]
+                    .into_iter()
+                    .find(|id| !id.is_empty())
+                    .unwrap_or_default();
+                if id.is_empty() {
+                    continue;
+                }
+                let display = text(Some(model), "displayName");
+                if !display.is_empty()
+                    && self.catalog_names.get(&id).map(String::as_str) != Some(display.as_str())
+                {
+                    self.catalog_names.insert(id.clone(), display);
+                    changed = true;
+                }
+                if model.get("isDefault").and_then(Value::as_bool) == Some(true)
+                    && self.catalog_default.as_deref() != Some(id.as_str())
+                {
+                    self.catalog_default = Some(id);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+fn extract_codex_model_and_effort(value: &Value) -> (Option<String>, Option<String>) {
+    let model = [
+        text(Some(value), "model"),
+        text(value.get("thread"), "model"),
+        text(value.get("turn"), "model"),
+        text(value.get("config"), "model"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty());
+    let effort = [
+        text(Some(value), "reasoningEffort"),
+        text(Some(value), "effort"),
+        text(value.get("thread"), "reasoningEffort"),
+        text(value.get("turn"), "reasoningEffort"),
+        text(value.get("turn"), "effort"),
+        text(value.get("config"), "model_reasoning_effort"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty());
+    (model, effort)
 }
 
 // ---------------------------------------------------------------------------
@@ -112,9 +240,11 @@ struct Fold {
 
 struct Shared {
     thread: String,
+    requested_key: String,
     cwd: PathBuf,
     fold: Mutex<Fold>,
     context: Mutex<ContextUsage>,
+    runtime_identity: Arc<Mutex<CodexRuntimeIdentity>>,
 }
 
 impl LiveContext for Shared {
@@ -138,6 +268,20 @@ impl Shared {
 
     fn notified(&self, method: &str, params: &Value) {
         match method {
+            "turn/started" | "thread/updated" => {
+                let (model, effort) = extract_codex_model_and_effort(params);
+                if model.is_some() || effort.is_some() {
+                    let changed = lock(&self.runtime_identity).record_runtime(
+                        &self.requested_key,
+                        model.as_deref(),
+                        effort.as_deref(),
+                        None,
+                    );
+                    if changed {
+                        bump_model_identity_revision();
+                    }
+                }
+            }
             "item/started" | "item/completed" => {
                 if let Some(item) = params.get("item") {
                     self.item(item, method == "item/completed");
@@ -877,6 +1021,7 @@ pub struct CodexDriver {
     launcher: Launcher,
     server: Mutex<Option<Arc<Server>>>,
     allowance: Arc<AllowanceSlot>,
+    runtime_identity: Arc<Mutex<CodexRuntimeIdentity>>,
     openings: agents::Openings,
     notes: Option<agents::ModelNotes>,
     /// Whether it has been said that Codex bills an API key.
@@ -898,6 +1043,7 @@ impl CodexDriver {
             launcher,
             server: Mutex::new(None),
             allowance: Arc::new(AllowanceSlot::default()),
+            runtime_identity: Arc::new(Mutex::new(CodexRuntimeIdentity::default())),
             openings: agents::Openings::default(),
             notes: None,
             told_of_key: AtomicBool::new(false),
@@ -953,14 +1099,22 @@ impl CodexDriver {
         }
         let server = Arc::new(Server { connection, hub });
         *slot = Some(Arc::clone(&server));
-        // What it offers is asked once, beside whatever was asked for.
-        if let Some(notes) = self.notes.clone() {
+        // Ask `model/list` once in the background to learn official display names
+        // and default model identity (and forward to `notes` when registered).
+        {
             let listing = Arc::clone(&server.connection);
+            let runtime_identity = Arc::clone(&self.runtime_identity);
+            let notes = self.notes.clone();
             thread::spawn(move || {
                 if let Ok(listed) =
                     listing.request("model/list", json!({"limit": 100}), REQUEST_TIMEOUT)
                 {
-                    notes(PROVIDER_ID, &listed_models(&listed));
+                    if lock(&runtime_identity).record_catalog(&listed) {
+                        bump_model_identity_revision();
+                    }
+                    if let Some(notes) = notes {
+                        notes(PROVIDER_ID, &listed_models(&listed));
+                    }
                 }
             });
         }
@@ -1006,43 +1160,100 @@ fn parse_codex_rate_limits(value: &Value, now_ms: i64) -> Option<AllowanceSnapsh
             _ => fallback.to_owned(),
         }
     };
-    let parse_block = |block: &Value, fallback: &str| -> Option<AllowanceWindow> {
-        if !block.is_object() {
-            return None;
-        }
-        let label = window_label(block, fallback);
-        let resets_at = block
-            .get("resetsAt")
-            .or_else(|| block.get("resetsAtMs"))
-            .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
-        if let Some(used) = block.get("usedPercent").and_then(Value::as_f64) {
-            return Some(AllowanceWindow::from_used_percent(
-                label,
-                used,
-                resets_at,
-                used >= 100.0,
-            ));
-        }
-        if let Some(rem) = block.get("remainingPercent").and_then(Value::as_f64) {
-            return Some(AllowanceWindow::from_remaining_percent(
-                label,
-                rem,
-                resets_at,
-                rem <= 0.0,
-            ));
-        }
-        None
-    };
+    let parse_block =
+        |block: &Value, fallback: &str, pool: Option<String>| -> Option<AllowanceWindow> {
+            if !block.is_object() {
+                return None;
+            }
+            let label = window_label(block, fallback);
+            let reset_val = block.get("resetsAt").or_else(|| block.get("resetsAtMs"));
+            let resets_at =
+                reset_val.and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+            let resets_at_ms = reset_val.and_then(AllowanceSnapshot::parse_reset_ms);
+            if let Some(used) = block.get("usedPercent").and_then(Value::as_f64) {
+                return Some(
+                    AllowanceWindow::from_used_percent(label, used, resets_at, used >= 100.0)
+                        .with_resets_at_ms(resets_at_ms)
+                        .with_pool(pool),
+                );
+            }
+            if let Some(rem) = block.get("remainingPercent").and_then(Value::as_f64) {
+                return Some(
+                    AllowanceWindow::from_remaining_percent(label, rem, resets_at, rem <= 0.0)
+                        .with_resets_at_ms(resets_at_ms)
+                        .with_pool(pool),
+                );
+            }
+            None
+        };
     let mut windows = Vec::new();
     if let Some(primary) = root.get("primary")
-        && let Some(w) = parse_block(primary, "primary")
+        && let Some(w) = parse_block(primary, "primary", None)
     {
         windows.push(w);
     }
     if let Some(secondary) = root.get("secondary")
-        && let Some(w) = parse_block(secondary, "secondary")
+        && let Some(w) = parse_block(secondary, "secondary", None)
     {
         windows.push(w);
+    }
+    // Preserve optional model-specific Codex rate-limit buckets when reported.
+    if let Some(by_id) = value
+        .get("rateLimitsByLimitId")
+        .or_else(|| root.get("rateLimitsByLimitId"))
+        .and_then(Value::as_object)
+    {
+        for (limit_id, entry) in by_id {
+            if limit_id == "codex" {
+                continue;
+            }
+            let pool_name = {
+                let explicit = text(Some(entry), "limitName");
+                if explicit.is_empty() {
+                    limit_id.clone()
+                } else {
+                    explicit
+                }
+            };
+            if let Some(primary) = entry.get("primary")
+                && let Some(w) = parse_block(primary, "primary", Some(pool_name.clone()))
+            {
+                windows.push(w);
+            }
+            if let Some(secondary) = entry.get("secondary")
+                && let Some(w) = parse_block(secondary, "secondary", Some(pool_name.clone()))
+            {
+                windows.push(w);
+            }
+        }
+    }
+    if let Some(additional) = value
+        .get("additionalRateLimits")
+        .or_else(|| root.get("additionalRateLimits"))
+        .and_then(Value::as_array)
+    {
+        for entry in additional {
+            let pool_name = {
+                let name = text(Some(entry), "limitName");
+                if !name.is_empty() {
+                    name
+                } else {
+                    text(Some(entry), "model")
+                }
+            };
+            let pool = (!pool_name.is_empty()).then_some(pool_name);
+            let nested = entry.get("rateLimits").unwrap_or(entry);
+            if let Some(primary) = nested.get("primary")
+                && let Some(w) = parse_block(primary, "primary", pool.clone())
+            {
+                windows.push(w);
+            }
+            if let Some(secondary) = nested.get("secondary")
+                && let Some(w) = parse_block(secondary, "secondary", pool.clone())
+            {
+                windows.push(w);
+            }
+        }
     }
     if windows.is_empty() {
         return None;
@@ -1173,6 +1384,74 @@ impl Driver for CodexDriver {
 
     fn clear_allowance(&self) {
         self.allowance.clear();
+        let mut rt = lock(&self.runtime_identity);
+        rt.account_type = None;
+        drop(rt);
+        bump_model_identity_revision();
+    }
+
+    fn resolve_model_identity(
+        &self,
+        requested_model: &str,
+        cwd: Option<&Path>,
+    ) -> ResolvedAgentIdentity {
+        let req_key = normalize_requested_model_key(requested_model);
+        let cfg = resolve_agent_model_identity(PROVIDER_ID, requested_model, cwd);
+        let rt = lock(&self.runtime_identity);
+        let billing_detail = match rt.account_type.as_deref() {
+            Some("chatgpt") => Some("ChatGPT subscription".to_owned()),
+            Some("apiKey") => Some("OpenAI API key".to_owned()),
+            _ => {
+                if self
+                    .allowance
+                    .get()
+                    .is_some_and(|a| a.kind == AllowanceKind::Reported)
+                {
+                    Some("ChatGPT subscription".to_owned())
+                } else {
+                    cfg.billing_detail.clone()
+                }
+            }
+        };
+        if let Some((verified_id, eff_effort, clamped_from)) = rt.by_requested.get(&req_key) {
+            return ResolvedAgentIdentity {
+                requested_id: cfg.requested_id,
+                resolved_id: Some(verified_id.clone()),
+                official_display_name: rt.catalog_names.get(verified_id).cloned(),
+                source: ModelIdentitySource::VerifiedRuntime,
+                billing_detail,
+                effective_effort: eff_effort.clone().or(cfg.effective_effort),
+                effort_clamped_from: clamped_from.clone(),
+            };
+        }
+        if cfg.resolved_id.is_some() {
+            let official_display_name = cfg
+                .resolved_id
+                .as_deref()
+                .and_then(|id| rt.catalog_names.get(id).cloned());
+            return ResolvedAgentIdentity {
+                official_display_name,
+                billing_detail,
+                ..cfg
+            };
+        }
+        if agents::is_generic_default_id(requested_model)
+            && let Some(cat_def) = rt.catalog_default.clone()
+        {
+            return ResolvedAgentIdentity {
+                requested_id: cfg.requested_id,
+                official_display_name: rt.catalog_names.get(&cat_def).cloned(),
+                resolved_id: Some(cat_def),
+                source: ModelIdentitySource::ConfiguredAgent,
+                billing_detail,
+                effective_effort: cfg.effective_effort,
+                effort_clamped_from: None,
+            };
+        }
+        ResolvedAgentIdentity {
+            billing_detail,
+            ..cfg
+        }
     }
 
     fn rest(&self) {
@@ -1203,13 +1482,18 @@ impl Driver for CodexDriver {
         if !signed_in && account.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true) {
             return Err(Failure::new(FailureKind::SignedOut, SIGNED_OUT));
         }
-        let notice = (text(account.get("account"), "type") == "apiKey"
+        let account_type = text(account.get("account"), "type");
+        if lock(&self.runtime_identity).record_account_type(&account_type) {
+            bump_model_identity_revision();
+        }
+        let notice = (account_type == "apiKey"
             && !self.told_of_key.swap(true, Ordering::AcqRel))
         .then(|| {
             "Codex is signed in with an API key, so this work is billed to that key and not to a ChatGPT plan. Which one it uses is chosen in Codex (`codex login`).".to_owned()
         });
 
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
+        let requested_key = normalize_requested_model_key(&spec.model);
         let mut params = Map::new();
         if let Some(model) = spec.model_choice() {
             params.insert("model".to_owned(), json!(model));
@@ -1249,11 +1533,24 @@ impl Driver for CodexDriver {
                 "Codex started a thread without saying which.",
             ));
         }
+        let (verified_model, verified_effort) = extract_codex_model_and_effort(&answer);
+        if (verified_model.is_some() || verified_effort.is_some())
+            && lock(&self.runtime_identity).record_runtime(
+                &requested_key,
+                verified_model.as_deref(),
+                verified_effort.as_deref(),
+                None,
+            )
+        {
+            bump_model_identity_revision();
+        }
         let shared = Arc::new(Shared {
             thread: thread.clone(),
+            requested_key,
             cwd,
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(ContextUsage::default()),
+            runtime_identity: Arc::clone(&self.runtime_identity),
         });
         lock(&server.hub.threads).insert(thread, Arc::clone(&shared));
         // What Codex's own configuration gives the thread, to go back to
@@ -1419,10 +1716,17 @@ impl Session for CodexSession {
             }
             params
         };
+        let mut clamped_from: Option<&str> = None;
         let started = match connection.call("turn/start", params(effort), REQUEST_TIMEOUT) {
-            Ok(Ok(started)) => Ok(started),
+            Ok(Ok(started)) => {
+                if !effort.is_empty() && effort_name(effort) != effort {
+                    clamped_from = Some(effort);
+                }
+                Ok(started)
+            }
             // A level this model does not take leaves the one it has.
             Ok(Err(_)) if !effort.is_empty() => {
+                clamped_from = Some(effort);
                 connection.request("turn/start", params(""), REQUEST_TIMEOUT)
             }
             Ok(Err(error)) => Err(error.failure(NAME, "start a turn")),
@@ -1435,6 +1739,24 @@ impl Session for CodexSession {
                 return Err(failure);
             }
         };
+        let (turn_model, turn_effort) = extract_codex_model_and_effort(&started);
+        let eff_reported = turn_effort.or_else(|| {
+            if clamped_from.is_none() && !effort.is_empty() {
+                Some(effort_name(effort).to_owned())
+            } else {
+                None
+            }
+        });
+        if (turn_model.is_some() || eff_reported.is_some() || clamped_from.is_some())
+            && lock(&self.shared.runtime_identity).record_runtime(
+                &self.shared.requested_key,
+                turn_model.as_deref(),
+                eff_reported.as_deref(),
+                clamped_from,
+            )
+        {
+            bump_model_identity_revision();
+        }
         let turn = text(started.get("turn"), "id");
         lock(&self.shared.fold).turn.clone_from(&turn);
         self.applied = self.permissions;
@@ -2569,5 +2891,125 @@ mod tests {
                 "stale startup account/rateLimits/read must never resurrect cleared allowance"
             );
         }
+    }
+
+    #[test]
+    fn codex_rate_limits_preserve_resets_at_ms_and_model_specific_pools() {
+        let now_secs = agents::now_epoch_ms() / 1_000;
+        let reset_5h = now_secs + 3 * 3_600;
+        let reset_7d = now_secs + 6 * 86_400;
+        let payload = json!({
+            "rateLimits": {
+                "planType": "pro",
+                "primary": { "usedPercent": 20.0, "windowDurationMins": 300, "resetsAt": reset_5h },
+                "secondary": { "usedPercent": 45.0, "windowDurationMins": 10080, "resetsAt": reset_7d }
+            },
+            "additionalRateLimits": [
+                {
+                    "limitName": "Codex Spark",
+                    "primary": { "usedPercent": 70.0, "windowDurationMins": 300, "resetsAt": reset_5h }
+                }
+            ]
+        });
+        let snap = parse_codex_rate_limits(&payload, now_secs * 1_000).expect("codex limits");
+        assert_eq!(snap.windows.len(), 3);
+        assert_eq!(snap.windows[0].resets_at_ms, Some(reset_5h * 1_000));
+        assert_eq!(snap.windows[1].resets_at_ms, Some(reset_7d * 1_000));
+        assert_eq!(snap.windows[2].pool.as_deref(), Some("Codex Spark"));
+        assert!((snap.windows[2].remaining_percent.unwrap() - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn codex_driver_verifies_runtime_model_identity_billing_and_effort_clamping() {
+        let rev_before = agents::model_identity_revision();
+        let fake = agent(
+            false,
+            Arc::new(move |frame, send| {
+                let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                match frame.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        send(json!({"id": id, "result": {"userAgent": "codex/1.0"}}))
+                    }
+                    Some("account/read") => send(json!({"id": id, "result": plan()})),
+                    Some("account/rateLimits/read") => {
+                        send(json!({"id": id, "result": {"rateLimits": null}}))
+                    }
+                    Some("model/list") => send(json!({
+                        "id": id,
+                        "result": {
+                            "data": [{
+                                "id": "gpt-6.3-astra",
+                                "model": "gpt-6.3-astra",
+                                "displayName": "Astra 6.3",
+                                "isDefault": true
+                            }]
+                        }
+                    })),
+                    Some("thread/start") => send(json!({
+                        "id": id,
+                        "result": {
+                            "thread": {"id": "thr_1"},
+                            "model": "gpt-6.3-astra",
+                            "reasoningEffort": "xhigh"
+                        }
+                    })),
+                    Some("turn/start") => {
+                        let effort = frame["params"]
+                            .get("effort")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if effort == "xhigh" {
+                            send(json!({
+                                "id": id,
+                                "error": {
+                                    "code": -32602,
+                                    "message": "unsupported effort: xhigh"
+                                }
+                            }));
+                        } else {
+                            let effective = if effort.is_empty() { "high" } else { effort };
+                            send(json!({
+                                "id": id,
+                                "result": {
+                                    "turn": {
+                                        "id": "turn_1",
+                                        "model": "gpt-6.3-astra",
+                                        "reasoningEffort": effective
+                                    }
+                                }
+                            }));
+                            completed(send, "completed", Value::Null);
+                        }
+                    }
+                    Some("turn/interrupt" | "thread/unsubscribe") => {
+                        send(json!({"id": id, "result": {}}));
+                    }
+                    _ => {}
+                }
+            }),
+        );
+
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("open thread");
+        let after_open = driver.resolve_model_identity("default", None);
+        assert_eq!(
+            after_open.source,
+            agents::ModelIdentitySource::VerifiedRuntime
+        );
+        assert_eq!(after_open.resolved_id.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(after_open.display_model_name(), "Astra 6.3");
+        assert_eq!(
+            after_open.billing_detail.as_deref(),
+            Some("ChatGPT subscription")
+        );
+        assert_eq!(after_open.effective_effort.as_deref(), Some("xhigh"));
+        assert!(agents::model_identity_revision() > rev_before);
+
+        // Sending `xhigh` when the server rejects xhigh clamps to `high` and records the clamp!
+        let running = session.send("audit kernel", "xhigh").expect("clamped turn");
+        let _ = collect(&running.events);
+        let after_clamp = driver.resolve_model_identity("default", None);
+        assert_eq!(after_clamp.effective_effort.as_deref(), Some("high"));
+        assert_eq!(after_clamp.effort_clamped_from.as_deref(), Some("xhigh"));
     }
 }

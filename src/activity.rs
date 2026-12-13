@@ -216,6 +216,41 @@ impl RoleActivity {
     }
 
     pub fn display_summary(&self) -> String {
+        self.display_summary_at(now_ms())
+    }
+
+    pub fn display_summary_at(&self, now_ms: i64) -> String {
+        if matches!(
+            self.state,
+            ActivityState::RateLimited | ActivityState::RetryingProvider
+        ) && let Some(retry_at) = self.retry_at_ms
+        {
+            let rem_ms = retry_at.saturating_sub(now_ms).max(0) as u64;
+            let rem_secs = rem_ms.div_ceil(1_000);
+            let prefix = if self.state == ActivityState::RateLimited {
+                "Rate limited"
+            } else {
+                "Retrying"
+            };
+            if let Some((attempt, max)) = self.retry_attempt {
+                return if rem_secs == 0 {
+                    format!("{prefix} · retry {attempt}/{max} now")
+                } else {
+                    format!(
+                        "{prefix} · retry {attempt}/{max} in {}",
+                        format_elapsed_ms(rem_secs * 1_000)
+                    )
+                };
+            }
+            return if rem_secs == 0 {
+                format!("{prefix} · retrying now")
+            } else {
+                format!(
+                    "{prefix} · retry in {}",
+                    format_elapsed_ms(rem_secs * 1_000)
+                )
+            };
+        }
         if !self.detail.trim().is_empty() {
             self.detail.trim().to_owned()
         } else {

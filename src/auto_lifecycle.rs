@@ -1284,6 +1284,14 @@ pub struct ClassificationInput {
     pub active_background_jobs_count: usize,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub audit_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_git_commit: Option<String>,
+    #[serde(default)]
+    pub unchanged_since_last_audit: bool,
+    #[serde(default)]
+    pub has_critical_finding: bool,
+    #[serde(default)]
+    pub development_turns_since_last_audit: u32,
     pub explicit_user_constraints: Vec<String>,
     pub state_version: String,
 }
@@ -1885,11 +1893,147 @@ pub struct PersistedAutoState {
     pub executor_msg_watermark_session: Option<String>,
     #[serde(default)]
     pub executor_msg_watermark_count: usize,
+    /// Last active Auto Mode (`Assisted` or `Full`) used by this workspace's mission
+    /// so resuming an interrupted mission restores its active Auto Mode safely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_effective_mode: Option<OperatingMode>,
+    /// Total audit start/retry/restart attempts (distinct from unique completed/started
+    /// audit cycles tracked in `audits_in_task`).
+    #[serde(default)]
+    pub audit_attempts_in_task: u32,
+    /// Number of interrupted-audit retries, recoveries, or auditor-reassignment restarts.
+    #[serde(default)]
+    pub audit_restarts_in_task: u32,
+    /// Epoch ms when the last audit cycle completed (cleanly or into hardening).
+    #[serde(default)]
+    pub last_audit_completed_at_ms: i64,
+    /// Epoch ms when the last hardening cycle completed back to implementation.
+    #[serde(default)]
+    pub last_hardening_completed_at_ms: i64,
+    /// Turn counter when the last audit/hardening cycle completed.
+    #[serde(default)]
+    pub last_audit_completed_turn: u32,
+    /// Ralph iteration checkpoint recorded when the last audit/hardening cycle completed.
+    #[serde(default)]
+    pub last_audit_completed_ralph_iteration: u64,
+    /// Substantive `Implementation` turns completed since the last audit/hardening completion.
+    #[serde(default)]
+    pub development_turns_since_last_audit: u32,
+    /// Git HEAD commit hash recorded when the last audit/hardening cycle completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_audit_git_commit: Option<String>,
+    /// Human-readable trigger reason for the previous/current independent audit cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_audit_trigger_reason: Option<String>,
+    /// Deduplication keys for major milestones that already triggered an audit.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub triggered_milestone_keys: BTreeSet<String>,
+    /// Deduplication commits for release-readiness gates that already triggered an audit.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub triggered_release_readiness_commits: BTreeSet<String>,
+    /// Non-destructive archive of incomplete audit evidence preserved when replacing an
+    /// interrupted auditor or restarting an audit cleanly.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub archived_audit_attempts: VecDeque<ArchivedAuditAttempt>,
     pub audit_findings: Vec<AuditFinding>,
     pub archived_sessions: VecDeque<ArchivedSessionRecord>,
     pub history: VecDeque<DecisionHistoryEntry>,
     pub next_history_id: u64,
     pub next_finding_id: u64,
+}
+
+/// Non-destructive archive of an incomplete audit attempt preserved when an
+/// interrupted auditor is replaced so audit independence is maintained.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ArchivedAuditAttempt {
+    pub audit_id: String,
+    pub stage: u8,
+    pub archived_at_ms: i64,
+    pub previous_auditor: String,
+    pub replacement_auditor: String,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_session_id: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub narrative_excerpt: String,
+    pub confirmed_findings_count: usize,
+    pub suspected_findings_count: usize,
+}
+
+/// Difference between a role's configured profile assignment in `auto.json`
+/// and its effective runtime/session assignment.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RoleAssignmentDiff {
+    pub role: String,
+    pub configured: String,
+    pub effective: String,
+    pub billing_changes: bool,
+    pub affects_audit_independence: bool,
+}
+
+/// Summary of profile drift between persisted/live session assignments and
+/// the current active profile in `auto.json`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProfileDriftReport {
+    pub active_profile: String,
+    pub configured_executor: String,
+    pub effective_executor: String,
+    pub configured_advisor: String,
+    pub effective_advisor: String,
+    pub configured_arbitrator: String,
+    pub effective_arbitrator: String,
+    pub in_active_audit: bool,
+    pub diffs: Vec<RoleAssignmentDiff>,
+}
+
+impl ProfileDriftReport {
+    pub fn has_drift(&self) -> bool {
+        !self.diffs.is_empty()
+    }
+
+    pub fn affects_audit_independence(&self) -> bool {
+        self.diffs.iter().any(|d| d.affects_audit_independence)
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.diffs.is_empty() {
+            return "Aligned with configured profile".to_owned();
+        }
+        let roles: Vec<&str> = self.diffs.iter().map(|d| d.role.as_str()).collect();
+        format!(
+            "DRIFT on {} (configured != effective; run /auto profile reapply)",
+            roles.join(", ")
+        )
+    }
+}
+
+/// Human-readable status of the next scheduled independent audit, its trigger
+/// conditions, and the reason for the previous audit.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NextAuditSchedule {
+    pub enabled: bool,
+    pub unique_cycles: u32,
+    pub max_cycles: u32,
+    pub total_attempts: u32,
+    pub restarts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_audit_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ralph_remaining: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ralph_interval: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minutes_remaining: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minutes_interval: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_note: Option<String>,
+    pub code_changes_since_audit: usize,
+    pub summary: String,
 }
 
 impl Default for PersistedAutoState {
@@ -1959,6 +2103,19 @@ impl Default for PersistedAutoState {
             arbitrator_sync_watermark_cost_usd: 0.0,
             executor_msg_watermark_session: None,
             executor_msg_watermark_count: 0,
+            last_effective_mode: None,
+            audit_attempts_in_task: 0,
+            audit_restarts_in_task: 0,
+            last_audit_completed_at_ms: 0,
+            last_hardening_completed_at_ms: 0,
+            last_audit_completed_turn: 0,
+            last_audit_completed_ralph_iteration: 0,
+            development_turns_since_last_audit: 0,
+            last_audit_git_commit: None,
+            last_audit_trigger_reason: None,
+            triggered_milestone_keys: BTreeSet::new(),
+            triggered_release_readiness_commits: BTreeSet::new(),
+            archived_audit_attempts: VecDeque::new(),
             audit_findings: Vec::new(),
             archived_sessions: VecDeque::new(),
             history: VecDeque::new(),
@@ -1983,6 +2140,61 @@ impl PersistedAutoState {
             self.archived_sessions.pop_front();
         }
         self.archived_sessions.push_back(record);
+    }
+
+    pub fn push_archived_audit_attempt(&mut self, attempt: ArchivedAuditAttempt) {
+        while self.archived_audit_attempts.len() >= MAX_ARCHIVED_SESSIONS {
+            self.archived_audit_attempts.pop_front();
+        }
+        self.archived_audit_attempts.push_back(attempt);
+    }
+
+    /// Returns the most recent epoch timestamp representing completion of the
+    /// last audit or hardening cycle (falling back to audit start or task start).
+    pub fn effective_audit_baseline_ms(&self) -> i64 {
+        let completed = self
+            .last_hardening_completed_at_ms
+            .max(self.last_audit_completed_at_ms);
+        if completed > 0 {
+            completed
+        } else if self.last_audit_at_ms > 0 {
+            self.last_audit_at_ms
+        } else {
+            self.task_started_at_ms
+        }
+    }
+
+    /// Returns the Ralph iteration checkpoint recorded when the last audit or
+    /// hardening cycle completed (or started).
+    pub fn effective_audit_ralph_checkpoint(&self) -> u64 {
+        self.last_audit_completed_ralph_iteration
+            .max(self.last_audit_ralph_iteration)
+    }
+
+    /// Resets periodic audit timers, Ralph checkpoints, development turn counters,
+    /// and code baseline commit after a clean audit or hardening cycle finishes.
+    pub fn reset_audit_schedule_checkpoints(
+        &mut self,
+        now_ms: i64,
+        ralph_iteration: u64,
+        git_commit: Option<String>,
+        from_hardening: bool,
+    ) {
+        self.last_audit_at_ms = now_ms;
+        self.last_audit_completed_at_ms = now_ms;
+        if from_hardening {
+            self.last_hardening_completed_at_ms = now_ms;
+        }
+        self.last_audit_ralph_iteration = ralph_iteration;
+        self.last_audit_completed_ralph_iteration = ralph_iteration;
+        self.last_audit_completed_turn = self.turn_counter;
+        self.development_turns_since_last_audit = 0;
+        if let Some(commit) = git_commit
+            && !commit.trim().is_empty()
+            && commit != "unknown"
+        {
+            self.last_audit_git_commit = Some(commit);
+        }
     }
 
     pub fn push_audit_finding(&mut self, severity: String, summary: String, evidence: String) {
@@ -2267,6 +2479,8 @@ pub struct LiveAccountingSnapshot {
     pub has_unknown_costs: bool,
     pub session_cumulative_tokens: u64,
     pub active_context_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_model: Vec<crate::summarizer::ModelUsageCounter>,
 }
 
 /// Lightweight atomic runtime snapshot written by a live interactive/Auto
@@ -2300,6 +2514,10 @@ pub struct LiveSessionSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_jobs: Vec<crate::background::BackgroundJobRecord>,
     pub accounting: LiveAccountingSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_drift: Option<ProfileDriftReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_audit_schedule: Option<NextAuditSchedule>,
 }
 
 impl LiveSessionSnapshot {
@@ -2981,17 +3199,181 @@ pub fn evaluate_context_rotation(
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic Audit Trigger Evaluator (Section 18)
+// Deterministic Audit Trigger Evaluator & Anti-Loop Scheduling (Section 18)
 
-/// Evaluates whether an independent periodic audit is due according to [`AuditPolicy`].
-pub fn is_periodic_audit_due(
+/// Returns true when `path` is documentation/notes/changelog-only and must NOT
+/// count as substantive code change or trigger a major-milestone audit on its own.
+pub fn is_documentation_only_path(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/").to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    if matches!(
+        file_name,
+        "readme"
+            | "readme.md"
+            | "changelog"
+            | "changelog.md"
+            | "continue.md"
+            | "license"
+            | "license.md"
+            | "contributing.md"
+            | "security.md"
+            | "notice"
+    ) {
+        return true;
+    }
+    if norm.starts_with("docs/")
+        || norm.contains("/docs/")
+        || norm.starts_with("doc/")
+        || norm.contains("/doc/")
+        || norm.starts_with(".ralph/")
+        || norm.starts_with(".goshcoder/")
+    {
+        return true;
+    }
+    matches!(
+        norm.rsplit('.').next(),
+        Some("md" | "mdx" | "txt" | "rst" | "adoc" | "png" | "jpg" | "jpeg" | "svg" | "webp")
+    )
+}
+
+/// Counts substantive non-documentation files changed in `workspace_root` since
+/// `baseline_commit` (including both committed diffs `baseline_commit..HEAD` and
+/// uncommitted working-tree changes), plus whether HEAD differs from `baseline_commit`.
+///
+/// Falls back cleanly to `(0, false)` outside a Git repository.
+pub fn substantive_changed_code_files_since(
+    workspace_root: &Path,
+    baseline_commit: Option<&str>,
+) -> (usize, Option<String>, bool) {
+    let run_git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(workspace_root)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let head = run_git(&["rev-parse", "--short=12", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let mut files = BTreeSet::<String>::new();
+    // 1. Committed changes since the last completed audit/hardening commit.
+    if let Some(base) = baseline_commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown")
+        && head.as_deref() != Some(base)
+    {
+        let range = format!("{base}..HEAD");
+        if let Some(diff) = run_git(&["diff", "--name-only", &range]) {
+            for line in diff.lines() {
+                let p = line.trim();
+                if !p.is_empty() && !is_documentation_only_path(p) {
+                    files.insert(p.to_owned());
+                }
+            }
+        }
+    }
+    // 2. Uncommitted staged, unstaged, and untracked changes in working tree.
+    if let Some(status) = run_git(&["status", "--porcelain"]) {
+        for line in status.lines() {
+            let trimmed = line.get(3..).unwrap_or("").trim();
+            // Handle rename lines `old -> new`.
+            let path = trimmed
+                .rsplit_once(" -> ")
+                .map_or(trimmed, |(_, new_p)| new_p)
+                .trim_matches('"');
+            if !path.is_empty() && !is_documentation_only_path(path) {
+                files.insert(path.to_owned());
+            }
+        }
+    }
+    let unchanged = match (baseline_commit, head.as_deref()) {
+        (Some(base), Some(cur)) if !base.is_empty() && base != "unknown" => {
+            base == cur && files.is_empty()
+        }
+        _ => false,
+    };
+    (files.len(), head, unchanged)
+}
+
+/// Rich deterministic context for evaluating whether a routine periodic audit is due.
+#[derive(Clone, Debug, Default)]
+pub struct AuditEvaluationContext<'a> {
+    pub ralph_iteration: u64,
+    /// Substantive non-doc code files changed since the last audit/hardening checkpoint.
+    pub verified_changed_code_files: usize,
+    pub milestone_completed: bool,
+    /// Optional stable key identifying the milestone (prevents duplicate milestone triggers).
+    pub milestone_key: Option<&'a str>,
+    pub release_readiness: bool,
+    /// Current Git commit (short or full SHA), if available.
+    pub current_git_commit: Option<&'a str>,
+    /// True when code is provably unchanged since `state.last_audit_git_commit`.
+    pub unchanged_since_last_audit: bool,
+    /// True when a genuinely critical finding/risk justifies bypassing the routine cooldown.
+    pub has_critical_finding: bool,
+    pub now_ms: i64,
+}
+
+/// Evaluates whether the routine post-audit minimum development interval or
+/// unchanged-code guard blocks a non-critical routine audit right now.
+///
+/// Returns `Some(reason)` when blocked, or `None` when a routine audit is eligible.
+pub fn audit_cooldown_block_reason(
     settings: &AutoSettings,
     state: &PersistedAutoState,
-    ralph_iteration: u64,
-    verified_changed_files: usize,
-    milestone_completed: bool,
-    release_readiness: bool,
+    unchanged_since_last_audit: bool,
+    has_critical_finding: bool,
     now_ms: i64,
+) -> Option<String> {
+    if has_critical_finding {
+        return None;
+    }
+    let had_prior_audit = state.audits_in_task > 0
+        || state.last_audit_completed_at_ms > 0
+        || state.last_hardening_completed_at_ms > 0;
+    if !had_prior_audit {
+        return None;
+    }
+    if unchanged_since_last_audit {
+        return Some("no substantive code changes since last completed audit/hardening".to_owned());
+    }
+    let min_turns = settings.audit.min_development_turns_between_audits;
+    if min_turns > 0 && state.development_turns_since_last_audit < min_turns {
+        return Some(format!(
+            "minimum development interval active ({}/{} substantive development turns since last audit/hardening)",
+            state.development_turns_since_last_audit, min_turns
+        ));
+    }
+    let min_mins = settings.audit.min_development_minutes_between_audits;
+    if min_mins > 0 {
+        let base_ms = state.effective_audit_baseline_ms();
+        if base_ms > 0 {
+            let elapsed_min = now_ms.saturating_sub(base_ms).max(0) as u64 / 60_000;
+            if elapsed_min < min_mins {
+                return Some(format!(
+                    "minimum development interval active ({elapsed_min}m/{min_mins}m elapsed since last audit/hardening)"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates whether an independent periodic audit is due according to [`AuditPolicy`]
+/// using full anti-loop context (timer/iteration resets, minimum development interval,
+/// unchanged-code guard, and milestone/release-readiness deduplication).
+pub fn is_periodic_audit_due_with_context(
+    settings: &AutoSettings,
+    state: &PersistedAutoState,
+    ctx: &AuditEvaluationContext<'_>,
 ) -> Option<String> {
     if !settings.audit.enabled {
         return None;
@@ -3003,48 +3385,300 @@ pub fn is_periodic_audit_due(
         return None;
     }
     settings.resolved_audit_profile()?;
-    if release_readiness && settings.audit.on_release_readiness {
-        return Some("release readiness gate requires independent audit".to_owned());
+
+    let commit_key = ctx
+        .current_git_commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown");
+
+    // Never re-audit unchanged code after a completed audit/hardening cycle
+    // unless a genuinely critical finding requires immediate review.
+    let had_prior_audit = state.audits_in_task > 0
+        || state.last_audit_completed_at_ms > 0
+        || state.last_hardening_completed_at_ms > 0;
+    let unchanged = ctx.unchanged_since_last_audit
+        || (had_prior_audit
+            && commit_key.is_some()
+            && commit_key == state.last_audit_git_commit.as_deref()
+            && ctx.verified_changed_code_files == 0);
+    if unchanged && !ctx.has_critical_finding {
+        return None;
     }
-    if milestone_completed && settings.audit.on_major_milestone {
-        return Some("major milestone completed".to_owned());
+
+    // Release-readiness gate: deduplicate by Git commit so the same release commit
+    // can never trigger repeated audits.
+    if ctx.release_readiness && settings.audit.on_release_readiness {
+        let already_triggered =
+            commit_key.is_some_and(|c| state.triggered_release_readiness_commits.contains(c));
+        if !already_triggered
+            && audit_cooldown_block_reason(
+                settings,
+                state,
+                unchanged,
+                ctx.has_critical_finding,
+                ctx.now_ms,
+            )
+            .is_none()
+        {
+            return Some("release readiness gate requires independent audit".to_owned());
+        }
     }
+
+    // Major milestone gate: deduplicate by milestone key/commit and require substantive
+    // code changes (routine commits, advisor approval, or docs-only edits do NOT qualify).
+    if ctx.milestone_completed && settings.audit.on_major_milestone {
+        let mkey = ctx
+            .milestone_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(commit_key);
+        let already_triggered = mkey.is_some_and(|k| state.triggered_milestone_keys.contains(k));
+        let has_code_delta = !had_prior_audit || ctx.verified_changed_code_files > 0;
+        if !already_triggered
+            && has_code_delta
+            && audit_cooldown_block_reason(
+                settings,
+                state,
+                unchanged,
+                ctx.has_critical_finding,
+                ctx.now_ms,
+            )
+            .is_none()
+        {
+            return Some(match ctx.milestone_key {
+                Some(k) if !k.trim().is_empty() => {
+                    format!("major milestone completed ({})", k.trim())
+                }
+                _ => "major milestone completed".to_owned(),
+            });
+        }
+    }
+
+    // All remaining periodic triggers enforce the post-audit minimum development interval.
+    if audit_cooldown_block_reason(
+        settings,
+        state,
+        unchanged,
+        ctx.has_critical_finding,
+        ctx.now_ms,
+    )
+    .is_some()
+    {
+        return None;
+    }
+
+    let ralph_checkpoint = state.effective_audit_ralph_checkpoint();
     if settings.audit.every_n_ralph_iterations > 0
-        && ralph_iteration > 0
-        && ralph_iteration.saturating_sub(state.last_audit_ralph_iteration)
+        && ctx.ralph_iteration > 0
+        && ctx.ralph_iteration.saturating_sub(ralph_checkpoint)
             >= settings.audit.every_n_ralph_iterations
     {
         return Some(format!(
             "completed {} Ralph iterations since last audit (interval {})",
-            ralph_iteration.saturating_sub(state.last_audit_ralph_iteration),
+            ctx.ralph_iteration.saturating_sub(ralph_checkpoint),
             settings.audit.every_n_ralph_iterations
         ));
     }
     if settings.audit.every_n_minutes > 0 {
-        let base_ms = if state.last_audit_at_ms > 0 {
-            state.last_audit_at_ms
-        } else {
-            state.task_started_at_ms
-        };
+        let base_ms = state.effective_audit_baseline_ms();
         if base_ms > 0 {
-            let elapsed_min = now_ms.saturating_sub(base_ms).max(0) as u64 / 60_000;
+            let elapsed_min = ctx.now_ms.saturating_sub(base_ms).max(0) as u64 / 60_000;
             if elapsed_min >= settings.audit.every_n_minutes {
                 return Some(format!(
-                    "{elapsed_min}m elapsed since last audit (interval {}m)",
+                    "{elapsed_min}m elapsed since last audit/hardening (interval {}m)",
                     settings.audit.every_n_minutes
                 ));
             }
         }
     }
     if settings.audit.min_verified_changed_files > 0
-        && verified_changed_files >= settings.audit.min_verified_changed_files
+        && ctx.verified_changed_code_files >= settings.audit.min_verified_changed_files
     {
         return Some(format!(
-            "{verified_changed_files} verified changed files reached audit threshold {}",
-            settings.audit.min_verified_changed_files
+            "{} verified changed code files since last audit reached threshold {}",
+            ctx.verified_changed_code_files, settings.audit.min_verified_changed_files
         ));
     }
     None
+}
+
+/// Evaluates whether an independent periodic audit is due according to [`AuditPolicy`].
+pub fn is_periodic_audit_due(
+    settings: &AutoSettings,
+    state: &PersistedAutoState,
+    ralph_iteration: u64,
+    verified_changed_files: usize,
+    milestone_completed: bool,
+    release_readiness: bool,
+    now_ms: i64,
+) -> Option<String> {
+    is_periodic_audit_due_with_context(
+        settings,
+        state,
+        &AuditEvaluationContext {
+            ralph_iteration,
+            verified_changed_code_files: verified_changed_files,
+            milestone_completed,
+            milestone_key: None,
+            release_readiness,
+            current_git_commit: None,
+            unchanged_since_last_audit: false,
+            has_critical_finding: false,
+            now_ms,
+        },
+    )
+}
+
+/// Computes a concise, honest status report of the next scheduled independent audit,
+/// its trigger conditions, remaining cooldowns, unique cycle count vs attempts, and
+/// the reason for the previous audit.
+pub fn compute_next_audit_schedule(
+    settings: &AutoSettings,
+    state: &PersistedAutoState,
+    ralph_iteration: u64,
+    code_changes_since_audit: usize,
+    unchanged_since_last_audit: bool,
+    now_ms: i64,
+) -> NextAuditSchedule {
+    let unique_cycles = state.audits_in_task;
+    let max_cycles = settings.audit.max_audits_per_task;
+    let total_attempts = state.audit_attempts_in_task.max(unique_cycles);
+    let restarts = state.audit_restarts_in_task;
+    let previous_audit_reason = state.last_audit_trigger_reason.clone().or_else(|| {
+        state
+            .history
+            .iter()
+            .rev()
+            .find(|h| h.to_phase == LifecyclePhase::IndependentAuditStage1.as_str())
+            .map(|h| h.rationale.clone())
+    });
+
+    if !settings.audit.enabled {
+        return NextAuditSchedule {
+            enabled: false,
+            unique_cycles,
+            max_cycles,
+            total_attempts,
+            restarts,
+            previous_audit_reason,
+            code_changes_since_audit,
+            summary: "Independent audits disabled in config".to_owned(),
+            ..NextAuditSchedule::default()
+        };
+    }
+
+    if state.phase.is_audit() {
+        let stage = if state.phase == LifecyclePhase::IndependentAuditStage2 {
+            2
+        } else {
+            1
+        };
+        return NextAuditSchedule {
+            enabled: true,
+            unique_cycles,
+            max_cycles,
+            total_attempts,
+            restarts,
+            previous_audit_reason,
+            code_changes_since_audit,
+            summary: format!("In progress (Stage {stage} · cycle {unique_cycles}/{max_cycles})"),
+            ..NextAuditSchedule::default()
+        };
+    }
+
+    if state.phase == LifecyclePhase::Hardening {
+        return NextAuditSchedule {
+            enabled: true,
+            unique_cycles,
+            max_cycles,
+            total_attempts,
+            restarts,
+            previous_audit_reason,
+            code_changes_since_audit,
+            summary:
+                "Paused during hardening (timers & Ralph checkpoint reset when hardening finishes)"
+                    .to_owned(),
+            ..NextAuditSchedule::default()
+        };
+    }
+
+    if unique_cycles >= max_cycles {
+        return NextAuditSchedule {
+            enabled: true,
+            unique_cycles,
+            max_cycles,
+            total_attempts,
+            restarts,
+            previous_audit_reason,
+            code_changes_since_audit,
+            summary: format!(
+                "Automatic cap reached ({unique_cycles}/{max_cycles} unique cycles; manual `/auto audit` still available)"
+            ),
+            ..NextAuditSchedule::default()
+        };
+    }
+
+    let ralph_interval = (settings.audit.every_n_ralph_iterations > 0)
+        .then_some(settings.audit.every_n_ralph_iterations);
+    let ralph_remaining = ralph_interval.map(|interval| {
+        let cp = state.effective_audit_ralph_checkpoint();
+        let done = ralph_iteration.saturating_sub(cp);
+        interval.saturating_sub(done)
+    });
+
+    let minutes_interval =
+        (settings.audit.every_n_minutes > 0).then_some(settings.audit.every_n_minutes);
+    let minutes_remaining = minutes_interval.map(|interval| {
+        let base_ms = state.effective_audit_baseline_ms();
+        if base_ms > 0 {
+            let elapsed = now_ms.saturating_sub(base_ms).max(0) as u64 / 60_000;
+            interval.saturating_sub(elapsed)
+        } else {
+            interval
+        }
+    });
+
+    let cooldown_note =
+        audit_cooldown_block_reason(settings, state, unchanged_since_last_audit, false, now_ms);
+
+    let mut triggers = Vec::new();
+    if let (Some(rem), Some(intv)) = (ralph_remaining, ralph_interval) {
+        let target_iter = state
+            .effective_audit_ralph_checkpoint()
+            .saturating_add(intv);
+        triggers.push(format!("Ralph iter {target_iter} ({rem}/{intv} left)"));
+    }
+    if let (Some(rem), Some(intv)) = (minutes_remaining, minutes_interval) {
+        triggers.push(format!("{rem}m/{intv}m elapsed"));
+    }
+    if settings.audit.min_verified_changed_files > 0 {
+        triggers.push(format!(
+            "{}/{} code files changed",
+            code_changes_since_audit, settings.audit.min_verified_changed_files
+        ));
+    }
+    if triggers.is_empty() {
+        triggers.push("major milestone or explicit `/auto audit`".to_owned());
+    }
+    let summary = match cooldown_note.as_deref() {
+        Some(cd) => format!("{} [held: {cd}]", triggers.join(" · ")),
+        None => triggers.join(" · "),
+    };
+    NextAuditSchedule {
+        enabled: true,
+        unique_cycles,
+        max_cycles,
+        total_attempts,
+        restarts,
+        previous_audit_reason,
+        ralph_remaining,
+        ralph_interval,
+        minutes_remaining,
+        minutes_interval,
+        cooldown_note,
+        code_changes_since_audit,
+        summary,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3217,11 +3851,13 @@ pub fn validate_initial_response(
     // 4. Continuity fast-path: retain active profile and phase using
     //    `is_continuation`'s own calibrated confidence (NEVER reporting unrelated
     //    missing/zero `task_category`/`complexity` confidence as `accepted (0%)`!).
-    if is_continuation && !matches!(trigger, DecisionTrigger::ExplicitUserRequest) {
+    let in_protected_phase = state.phase.is_audit() || state.phase == LifecyclePhase::Hardening;
+    if (is_continuation || (in_protected_phase && trigger == DecisionTrigger::FollowUpMessage))
+        && !matches!(trigger, DecisionTrigger::ExplicitUserRequest)
+    {
         let current_profile =
             (!state.active_profile.is_empty()).then(|| state.active_profile.clone());
         let thresh = settings.decision.confidence_threshold;
-        let in_protected_phase = state.phase.is_audit() || state.phase == LifecyclePhase::Hardening;
         let (authority, jev_status, rationale) = match continuation_conf {
             Some(c) if c >= thresh => (
                 DecisionAuthority::JevValidated,
@@ -4491,25 +5127,50 @@ pub fn validate_checkpoint_response(
             && sit_conf_opt
                 .is_some_and(|c| c >= settings.decision.high_impact_confidence_threshold)))
         && settings.audit.enabled
+        && !state.phase.is_audit()
+        && state.phase != LifecyclePhase::Hardening
         && state.audits_in_task < settings.audit.max_audits_per_task
         && !advisor_gate_blocking
         && let Some(audit_prof) = settings.resolved_audit_profile()
     {
-        if trigger == DecisionTrigger::AuditTriggered {
-            decision_authority = DecisionAuthority::DeterministicPolicy;
-            jev_recommendation_status = "deterministic-periodic-audit".to_owned();
-            applied_threshold = None;
+        let is_critical_exception = input.has_critical_finding;
+        let cooldown_block = if trigger == DecisionTrigger::AuditTriggered {
+            None
         } else {
-            decision_authority = DecisionAuthority::JevValidated;
-            jev_recommendation_status = "accepted".to_owned();
-            applied_threshold = Some(settings.decision.high_impact_confidence_threshold);
+            audit_cooldown_block_reason(
+                settings,
+                state,
+                input.unchanged_since_last_audit,
+                is_critical_exception,
+                crate::activity::now_ms(),
+            )
+        };
+        if let Some(reason) = cooldown_block {
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            jev_recommendation_status = "deferred-audit-cooldown".to_owned();
+            applied_threshold = None;
+            warnings.push(format!("deferred premature Jev audit suggestion: {reason}"));
+            rationale_parts.push(format!(
+                "deterministic policy: retaining {} because {reason}",
+                state.phase.as_str()
+            ));
+        } else {
+            if trigger == DecisionTrigger::AuditTriggered {
+                decision_authority = DecisionAuthority::DeterministicPolicy;
+                jev_recommendation_status = "deterministic-periodic-audit".to_owned();
+                applied_threshold = None;
+            } else {
+                decision_authority = DecisionAuthority::JevValidated;
+                jev_recommendation_status = "accepted".to_owned();
+                applied_threshold = Some(settings.decision.high_impact_confidence_threshold);
+            }
+            target_phase = LifecyclePhase::IndependentAuditStage1;
+            target_profile = Some(audit_prof.to_owned());
+            trigger_audit = true;
+            rationale_parts.push(format!(
+                "triggering independent audit with profile {audit_prof:?}"
+            ));
         }
-        target_phase = LifecyclePhase::IndependentAuditStage1;
-        target_profile = Some(audit_prof.to_owned());
-        trigger_audit = true;
-        rationale_parts.push(format!(
-            "triggering independent audit with profile {audit_prof:?}"
-        ));
     } else if !blocked_from_escalation
         && !advisor_gate_blocking
         && settings.escalation.enabled
@@ -7904,6 +8565,223 @@ mod tests {
         assert!(
             legacy_231.detect_inconsistent_231_audit().is_some(),
             "must detect legacy 2.3.1 unvalidated audit-complete -> implementation transition"
+        );
+    }
+
+    #[test]
+    fn anti_audit_loop_resets_timers_ralph_checkpoints_deduplicates_milestones_and_enforces_cooldown()
+     {
+        let mut settings = AutoSettings::default();
+        settings.audit.enabled = true;
+        settings.audit.every_n_ralph_iterations = 15;
+        settings.audit.every_n_minutes = 180;
+        settings.audit.min_verified_changed_files = 12;
+        settings.audit.min_development_turns_between_audits = 4;
+        settings.audit.min_development_minutes_between_audits = 20;
+        settings.audit.on_major_milestone = true;
+        settings.audit.on_release_readiness = true;
+        settings.audit.max_audits_per_task = 6;
+        settings.audit.audit_profile = Some("audit".to_owned());
+        settings.profiles.insert(
+            "audit".to_owned(),
+            EngineeringProfile {
+                name: "audit".to_owned(),
+                executor: RoleTarget::new("codex-cli", "default", "xhigh", None),
+                ..EngineeringProfile::default()
+            },
+        );
+
+        // Docs-only paths must never count as substantive code changes.
+        assert!(is_documentation_only_path("README.md"));
+        assert!(is_documentation_only_path("CHANGELOG.md"));
+        assert!(is_documentation_only_path("docs/auto-mode-guide.md"));
+        assert!(is_documentation_only_path(".ralph/state.json"));
+        assert!(!is_documentation_only_path("src/kernel/usb.rs"));
+        assert!(!is_documentation_only_path("Cargo.toml"));
+
+        let t0: i64 = 1_800_000_000_000;
+        let mut state = PersistedAutoState {
+            phase: LifecyclePhase::Implementation,
+            active_profile: "sustained".to_owned(),
+            task_started_at_ms: t0,
+            audits_in_task: 0,
+            audit_attempts_in_task: 0,
+            audit_restarts_in_task: 0,
+            ..PersistedAutoState::default()
+        };
+
+        // 1. First periodic audit fires cleanly at Ralph iteration 15 (default threshold retained!).
+        let due1 = is_periodic_audit_due_with_context(
+            &settings,
+            &state,
+            &AuditEvaluationContext {
+                ralph_iteration: 15,
+                verified_changed_code_files: 6,
+                current_git_commit: Some("aaa1111"),
+                now_ms: t0 + 45 * 60_000,
+                ..AuditEvaluationContext::default()
+            },
+        );
+        assert!(
+            due1.as_deref().is_some_and(|r| r.contains("15 Ralph")),
+            "expected 15-Ralph trigger, got {due1:?}"
+        );
+
+        // 2. Complete audit #1 + hardening at t0 + 90m (commit bbb2222, Ralph iter 15):
+        //    timers, Ralph checkpoint, dev turn counter, and git commit reset cleanly!
+        state.audits_in_task = 1;
+        state.audit_attempts_in_task = 2; // 1 restart did not double-count unique audits!
+        state.audit_restarts_in_task = 1;
+        state.last_audit_trigger_reason = due1.clone();
+        state
+            .triggered_milestone_keys
+            .insert("ms-usb-4kn".to_owned());
+        state
+            .triggered_release_readiness_commits
+            .insert("bbb2222".to_owned());
+        let t_harden_done = t0 + 90 * 60_000;
+        state.reset_audit_schedule_checkpoints(t_harden_done, 15, Some("bbb2222".to_owned()), true);
+        assert_eq!(state.effective_audit_ralph_checkpoint(), 15);
+        assert_eq!(state.effective_audit_baseline_ms(), t_harden_done);
+        assert_eq!(state.development_turns_since_last_audit, 0);
+        assert_eq!(state.last_audit_git_commit.as_deref(), Some("bbb2222"));
+
+        // 3. Immediately after hardening completion, NO audit triggers on unchanged code,
+        //    docs-only commits, duplicate milestone, duplicate release commit, or old 15-iter count!
+        assert_eq!(
+            is_periodic_audit_due_with_context(
+                &settings,
+                &state,
+                &AuditEvaluationContext {
+                    ralph_iteration: 15,
+                    verified_changed_code_files: 0,
+                    milestone_completed: true,
+                    milestone_key: Some("ms-usb-4kn"),
+                    release_readiness: true,
+                    current_git_commit: Some("bbb2222"),
+                    unchanged_since_last_audit: true,
+                    now_ms: t_harden_done + 5 * 60_000,
+                    ..AuditEvaluationContext::default()
+                },
+            ),
+            None,
+            "hardening completion must never immediately re-trigger an independent audit"
+        );
+
+        // 4. Even with new substantive code commits (ccc3333), minimum development interval
+        //    (4 turns AND 20 minutes) blocks premature routine re-audits!
+        state.development_turns_since_last_audit = 2;
+        assert_eq!(
+            is_periodic_audit_due_with_context(
+                &settings,
+                &state,
+                &AuditEvaluationContext {
+                    ralph_iteration: 18,
+                    verified_changed_code_files: 15,
+                    milestone_completed: true,
+                    milestone_key: Some("ms-new-milestone"),
+                    current_git_commit: Some("ccc3333"),
+                    now_ms: t_harden_done + 10 * 60_000,
+                    ..AuditEvaluationContext::default()
+                },
+            ),
+            None,
+            "minimum development interval must hold routine audits"
+        );
+
+        // 5. Exception: genuinely critical finding bypasses routine cooldown immediately!
+        let crit = is_periodic_audit_due_with_context(
+            &settings,
+            &state,
+            &AuditEvaluationContext {
+                ralph_iteration: 18,
+                verified_changed_code_files: 15,
+                current_git_commit: Some("ccc3333"),
+                has_critical_finding: true,
+                now_ms: t_harden_done + 10 * 60_000,
+                ..AuditEvaluationContext::default()
+            },
+        );
+        assert!(
+            crit.is_some(),
+            "genuinely critical findings must bypass routine cooldown"
+        );
+
+        // 6. Sustained development past cooldown: at Ralph iter 29 (14 since 15) & 170m elapsed
+        //    with <12 changed files -> still NO audit!
+        state.development_turns_since_last_audit = 14;
+        assert_eq!(
+            is_periodic_audit_due_with_context(
+                &settings,
+                &state,
+                &AuditEvaluationContext {
+                    ralph_iteration: 29,
+                    verified_changed_code_files: 5,
+                    current_git_commit: Some("ddd4444"),
+                    now_ms: t_harden_done + 170 * 60_000,
+                    ..AuditEvaluationContext::default()
+                },
+            ),
+            None
+        );
+
+        // Verify NextAuditSchedule honestly displays next triggers, unique vs attempts, and previous reason!
+        let sched = compute_next_audit_schedule(
+            &settings,
+            &state,
+            29,
+            5,
+            false,
+            t_harden_done + 170 * 60_000,
+        );
+        assert_eq!(sched.unique_cycles, 1);
+        assert_eq!(sched.total_attempts, 2);
+        assert_eq!(sched.restarts, 1);
+        assert_eq!(sched.ralph_remaining, Some(1));
+        assert_eq!(sched.minutes_remaining, Some(10));
+        assert!(
+            sched
+                .previous_audit_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("15 Ralph"))
+        );
+        assert!(sched.summary.contains("Ralph iter 30 (1/15 left)"));
+        assert!(sched.summary.contains("10m/180m elapsed"));
+
+        // 7. At Ralph iter 30 (15 full iterations since hardening checkpoint 15) -> fires cleanly!
+        let due_ralph = is_periodic_audit_due_with_context(
+            &settings,
+            &state,
+            &AuditEvaluationContext {
+                ralph_iteration: 30,
+                verified_changed_code_files: 5,
+                current_git_commit: Some("ddd4444"),
+                now_ms: t_harden_done + 170 * 60_000,
+                ..AuditEvaluationContext::default()
+            },
+        );
+        assert!(
+            due_ralph.as_deref().is_some_and(|r| r.contains("15 Ralph")),
+            "expected next 15-Ralph audit at iter 30, got {due_ralph:?}"
+        );
+
+        // 8. Or at 180 minutes elapsed since hardening completion -> fires cleanly!
+        let due_time = is_periodic_audit_due_with_context(
+            &settings,
+            &state,
+            &AuditEvaluationContext {
+                ralph_iteration: 22,
+                verified_changed_code_files: 3,
+                current_git_commit: Some("ddd4444"),
+                now_ms: t_harden_done + 180 * 60_000,
+                ..AuditEvaluationContext::default()
+            },
+        );
+        assert!(
+            due_time
+                .as_deref()
+                .is_some_and(|r| r.contains("180m elapsed")),
+            "expected 180m elapsed trigger, got {due_time:?}"
         );
     }
 }

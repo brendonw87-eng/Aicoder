@@ -49,6 +49,7 @@ pub mod plannotator;
 pub mod process;
 pub mod prompts;
 pub mod provider_cli;
+pub mod provider_usage;
 pub mod providers;
 pub mod ralph;
 pub mod ralph_cli;
@@ -785,10 +786,13 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let images = pictures_for(&prompt, &prepared)?;
     let mut next_message = Some(attachments::user_message(prompt, images, now_millis()));
     while let Some(message) = next_message.take() {
+        let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
+            &prepared.auto.settings().rate_limit_recovery,
+        );
         let turn_result = turns::run_message(
             &agent,
             message,
-            &turns::RetryPolicy::default(),
+            &retry_policy,
             Some(&prepared.runtime.notice_sender()),
         );
         let turn_failed = turn_result.is_err();
@@ -1791,10 +1795,13 @@ fn line_interactive_loop(
             let line_cancel = agent::CancellationToken::new();
             let mut next_message = Some(attachments::user_message(input, images, now_millis()));
             while let Some(message) = next_message.take() {
+                let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
+                    &prepared.auto.settings().rate_limit_recovery,
+                );
                 let turn_failed = match turns::run_message(
                     prepared.runtime.agent(),
                     message,
-                    &turns::RetryPolicy::default(),
+                    &retry_policy,
                     Some(&prepared.runtime.notice_sender()),
                 ) {
                     Ok(_) => false,
@@ -1983,6 +1990,8 @@ struct InteractiveView {
     agent_prompt: Option<agents::Prompt>,
     /// The current pause has been put to the user (or they left it).
     advisor_pause_seen: bool,
+    /// Active configurable provider rate-limit recovery policy synced from `auto.json`.
+    rate_limit_recovery: auto_config::RateLimitRecoveryPolicy,
 }
 
 /// The user's own request to the advisor or arbitrator, running on a worker thread.
@@ -2082,6 +2091,7 @@ impl Default for InteractiveView {
             agent_desk: None,
             agent_prompt: None,
             advisor_pause_seen: false,
+            rate_limit_recovery: auto_config::RateLimitRecoveryPolicy::default(),
         }
     }
 }
@@ -2101,6 +2111,7 @@ fn event_loop(
     let mut view = InteractiveView {
         message_count: prepared.runtime.agent().state().messages.len(),
         last_activity_rev: prepared.activity.revision(),
+        rate_limit_recovery: prepared.auto.settings().rate_limit_recovery,
         ..InteractiveView::default()
     };
     // What a driven agent asks (permission for a step, a question) is put to
@@ -2155,6 +2166,10 @@ fn event_loop(
     let mut last_draw = Instant::now();
     let mut last_rest = Instant::now();
     let mut last_snapshot_sync = Instant::now();
+    let mut last_usage_rev = agents::allowance_revision()
+        .wrapping_add(providers::usage_revision())
+        .wrapping_add(agents::model_identity_revision());
+    let mut last_countdown_tick = Instant::now();
     let mut replay = std::collections::VecDeque::<Event>::new();
     let mut last_paste: Option<Instant> = None;
     loop {
@@ -2171,6 +2186,13 @@ fn event_loop(
         let current_activity_rev = prepared.activity.revision();
         if current_activity_rev != view.last_activity_rev {
             view.last_activity_rev = current_activity_rev;
+            dirty = true;
+        }
+        let current_usage_rev = agents::allowance_revision()
+            .wrapping_add(providers::usage_revision())
+            .wrapping_add(agents::model_identity_revision());
+        if current_usage_rev != last_usage_rev {
+            last_usage_rev = current_usage_rev;
             dirty = true;
         }
         if drain_interactive_events(
@@ -2208,35 +2230,101 @@ fn event_loop(
         // never rest-close a coding agent while background verification runs.
         if last_rest.elapsed() >= AGENT_REST_CHECK {
             last_rest = Instant::now();
+            let auto_settings = prepared.auto.settings();
+            let adv_overview = prepared.advisor.overview();
+            let (exec_model, _, _, _) = prepared.runtime.agent().model_and_streaming_meta();
+            let mut agent_providers: Vec<String> = Vec::new();
+            let mut push_agent = |p: &str| {
+                let p = p.trim().to_ascii_lowercase();
+                if agents::is_agent_provider(&p) && !agent_providers.iter().any(|x| x == &p) {
+                    agent_providers.push(p);
+                }
+            };
+            if agents::is_agent_api(&exec_model.api)
+                || agents::is_agent_provider(&exec_model.provider)
+            {
+                push_agent(&exec_model.provider);
+            }
+            if adv_overview.settings.enabled {
+                push_agent(&adv_overview.settings.target().provider);
+                if adv_overview.settings.arbitrator.enabled {
+                    push_agent(&adv_overview.settings.arbitrator.provider);
+                }
+            }
+            if prepared.auto.is_active() {
+                for prof in auto_settings.profiles.values() {
+                    push_agent(&prof.executor.provider);
+                    if let Some(adv) = prof.advisor.as_ref() {
+                        push_agent(&adv.provider);
+                    }
+                    if let Some(arb) = prof.arbitrator.as_ref() {
+                        push_agent(&arb.provider);
+                    }
+                }
+            }
             if let Some(bridge) = agents::bridge().filter(|bridge| bridge.has_sessions()) {
-                let (exec_model, _, _, _) = prepared.runtime.agent().model_and_streaming_meta();
-                let exec_provider =
-                    agents::is_agent_api(&exec_model.api).then_some(exec_model.provider.clone());
-                let adv_overview = prepared.advisor.overview();
-                let adv_provider = adv_overview
-                    .settings
-                    .enabled
-                    .then(|| adv_overview.settings.target().provider)
-                    .filter(|p| !p.is_empty());
-                let arb_provider = (adv_overview.settings.enabled
-                    && adv_overview.settings.arbitrator.enabled)
-                    .then(|| adv_overview.settings.arbitrator.provider.clone())
-                    .filter(|p| !p.is_empty());
                 let keep_alive = active_work || has_running_bg;
                 thread::spawn(move || {
-                    if let Some(p) = exec_provider {
-                        bridge.maybe_refresh_allowance(&p);
-                    }
-                    if let Some(p) = adv_provider {
-                        bridge.maybe_refresh_allowance(&p);
-                    }
-                    if let Some(p) = arb_provider {
+                    for p in agent_providers {
                         bridge.maybe_refresh_allowance(&p);
                     }
                     if !keep_alive {
                         bridge.rest_idle(agents::IDLE_LIMIT);
                     }
                 });
+            }
+            // Bounded, non-blocking off-thread OpenRouter key metadata refresh
+            // (5-min TTL, 10-min error backoff) ONLY when OpenRouter is configured.
+            let uses_openrouter = exec_model.provider.eq_ignore_ascii_case("openrouter")
+                || (adv_overview.settings.enabled
+                    && (adv_overview
+                        .settings
+                        .provider
+                        .eq_ignore_ascii_case("openrouter")
+                        || (adv_overview.settings.arbitrator.enabled
+                            && adv_overview
+                                .settings
+                                .arbitrator
+                                .provider
+                                .eq_ignore_ascii_case("openrouter"))))
+                || (prepared.auto.is_active()
+                    && (auto_settings.decision.provider == decision::DecisionProvider::OpenRouter
+                        || (auto_settings.summarizer.enabled
+                            && auto_settings
+                                .summarizer
+                                .provider
+                                .eq_ignore_ascii_case("openrouter"))
+                        || auto_settings.profiles.values().any(|prof| {
+                            prof.executor.provider.eq_ignore_ascii_case("openrouter")
+                                || prof
+                                    .advisor
+                                    .as_ref()
+                                    .is_some_and(|t| t.provider.eq_ignore_ascii_case("openrouter"))
+                                || prof
+                                    .arbitrator
+                                    .as_ref()
+                                    .is_some_and(|t| t.provider.eq_ignore_ascii_case("openrouter"))
+                        })));
+            if uses_openrouter {
+                providers::maybe_refresh_openrouter_balance(catalog);
+            }
+        }
+        // Gently refresh locally calculated reset countdowns every 30s when idle
+        // so countdowns tick cleanly without redraw storms or polling overhead.
+        if !dirty
+            && !active_work
+            && !passive_wait
+            && last_countdown_tick.elapsed() >= Duration::from_secs(30)
+        {
+            last_countdown_tick = Instant::now();
+            if app
+                .team_sidebar
+                .provider_usage
+                .subscriptions
+                .iter()
+                .any(|s| !s.windows.is_empty())
+            {
+                dirty = true;
             }
         }
         let tick_interval = if active_work && !app.status_waiting {
@@ -2252,6 +2340,7 @@ fn event_loop(
             draw_frame(terminal, &app)?;
             dirty = false;
             last_draw = Instant::now();
+            last_countdown_tick = last_draw;
         }
 
         let wait = if active_work && !app.status_waiting {
@@ -3714,15 +3803,10 @@ fn begin_interactive_message(
     view.activity = activity.to_owned();
     view.activity_since = Some(Instant::now());
     let notices = prepared_notices;
+    let retry_policy = turns::RetryPolicy::from_rate_limit_policy(&view.rate_limit_recovery);
     thread::spawn(move || {
         let completion = TurnCompletion::new(turn_sender);
-        let result = turns::run_message(
-            &agent,
-            message,
-            &turns::RetryPolicy::default(),
-            Some(&notices),
-        )
-        .map(|_| ());
+        let result = turns::run_message(&agent, message, &retry_policy, Some(&notices)).map(|_| ());
         completion.finish(result);
     });
 }
@@ -4196,7 +4280,14 @@ enum AutoJobKind {
     },
     RunExplicitAudit,
     ApprovePending,
-    ResumeAuto,
+    ResumeAuto {
+        reapply_profile: bool,
+    },
+    ReapplyProfile {
+        profile: Option<String>,
+        restart_audit: bool,
+        resume: bool,
+    },
     RecoverAudit,
     SubmitAuditResult(String),
     TestConnections,
@@ -4232,6 +4323,10 @@ enum AutoJobResult {
     ResumedAuto {
         rotated: bool,
         result: Result<auto_runtime::ResumeOutcome, String>,
+    },
+    ReappliedProfile {
+        rotated: bool,
+        result: Result<auto_runtime::ProfileReapplyOutcome, String>,
     },
     RecoveredAudit(Result<String, String>),
     SubmittedAudit(Result<String, String>),
@@ -4281,7 +4376,8 @@ fn start_auto_job(
         AutoJobKind::PostTurn { .. } => "Evaluating Auto Mode checkpoint & advisor review",
         AutoJobKind::RunExplicitAudit => "Evaluating Independent Audit transition",
         AutoJobKind::ApprovePending => "Applying approved Auto Mode transition",
-        AutoJobKind::ResumeAuto => "Resuming Auto Mode lifecycle",
+        AutoJobKind::ResumeAuto { .. } => "Resuming Auto Mode lifecycle",
+        AutoJobKind::ReapplyProfile { .. } => "Validating & reapplying engineering profile",
         AutoJobKind::RecoverAudit => "Recovering audit state",
         AutoJobKind::SubmitAuditResult(_) => "Registering structured audit result",
         AutoJobKind::TestConnections => "Testing Auto Mode decision engine & summarizer",
@@ -4387,9 +4483,10 @@ fn start_auto_job(
                     result: res,
                 }
             }
-            AutoJobKind::ResumeAuto => {
+            AutoJobKind::ResumeAuto { reapply_profile } => {
                 let prev_sid = prepared_worker.runtime.agent().session_id();
-                let res = prepared_worker.auto.resume_with_session(
+                let res = prepared_worker.auto.resume_with_options(
+                    reapply_profile,
                     &prepared_worker.runtime,
                     &prepared_worker.advisor,
                     prepared_worker.ralph.as_ref(),
@@ -4397,6 +4494,27 @@ fn start_auto_job(
                 );
                 let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
                 AutoJobResult::ResumedAuto {
+                    rotated,
+                    result: res,
+                }
+            }
+            AutoJobKind::ReapplyProfile {
+                profile,
+                restart_audit,
+                resume,
+            } => {
+                let prev_sid = prepared_worker.runtime.agent().session_id();
+                let res = prepared_worker.auto.reapply_active_profile(
+                    profile.as_deref(),
+                    restart_audit,
+                    resume,
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                    &sync,
+                );
+                let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
+                AutoJobResult::ReappliedProfile {
                     rotated,
                     result: res,
                 }
@@ -4419,14 +4537,19 @@ fn start_auto_job(
                     .auto
                     .submit_audit_result_json(&payload, "slash-recovery")
                     .map(|record| {
-                        prepared_worker.auto.apply_active_profile(
-                            &prepared_worker.runtime,
-                            &prepared_worker.advisor,
-                            &sync,
-                        );
+                        let apply_warn = prepared_worker
+                            .auto
+                            .apply_active_profile(
+                                &prepared_worker.runtime,
+                                &prepared_worker.advisor,
+                                &sync,
+                            )
+                            .err()
+                            .map(|e| format!(" Warning: profile validation failed ({e})."))
+                            .unwrap_or_default();
                         let st = prepared_worker.auto.state_snapshot();
                         format!(
-                            "Validated audit result `{}` registered (status: {}, confirmed: {}, suspected: {}). Active phase: {}, profile: {}.",
+                            "Validated audit result `{}` registered (status: {}, confirmed: {}, suspected: {}). Active phase: {}, profile: {}.{apply_warn}",
                             record.audit_id,
                             record.status.as_str(),
                             record.confirmed_findings.len(),
@@ -4604,10 +4727,27 @@ fn finish_auto_outcome(
         auto_ui::CommandOutcome::ApprovePending => {
             start_auto_job(view, prepared, AutoJobKind::ApprovePending);
         }
-        auto_ui::CommandOutcome::ResumeAuto => {
-            start_auto_job(view, prepared, AutoJobKind::ResumeAuto);
+        auto_ui::CommandOutcome::ResumeAuto { reapply_profile } => {
+            start_auto_job(view, prepared, AutoJobKind::ResumeAuto { reapply_profile });
+        }
+        auto_ui::CommandOutcome::ReapplyProfile {
+            profile,
+            restart_audit,
+            resume,
+        } => {
+            start_auto_job(
+                view,
+                prepared,
+                AutoJobKind::ReapplyProfile {
+                    profile,
+                    restart_audit,
+                    resume,
+                },
+            );
         }
     }
+    view.rate_limit_recovery = prepared.auto.settings().rate_limit_recovery;
+    prepared.sync_auto_runtime();
     if let Some(panel) = app.auto_panel.as_mut()
         && panel.is_browsing()
     {
@@ -4861,6 +5001,27 @@ fn finish_auto_job(
             }
             Err(err) => append_view_message(view, MessageRole::Error, err),
         },
+        AutoJobResult::ReappliedProfile { rotated, result } => match result {
+            Ok(outcome) => {
+                if rotated {
+                    reset_view_transcript(view, prepared);
+                }
+                view.rate_limit_recovery = prepared.auto.settings().rate_limit_recovery;
+                append_view_message(view, MessageRole::Notice, outcome.message);
+                if let Some(prompt_text) = outcome.follow_up_prompt {
+                    let _ = prepared.sync_extensions();
+                    begin_interactive_message(
+                        view,
+                        prepared.runtime.agent().clone(),
+                        prepared.runtime.notice_sender(),
+                        turn_sender.clone(),
+                        llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
+                        "Starting Independent Audit Stage 1 on reassigned auditor",
+                    );
+                }
+            }
+            Err(err) => append_view_message(view, MessageRole::Error, err),
+        },
         AutoJobResult::RecoveredAudit(result) => match result {
             Ok(msg) => append_view_message(view, MessageRole::Notice, msg),
             Err(err) => append_view_message(view, MessageRole::Error, err),
@@ -5028,22 +5189,82 @@ fn run_auto_post_turn(
         .as_ref()
         .and_then(|r| r.current().ok().flatten());
     let ralph_iter = ralph_cur.as_ref().map_or(0, |l| l.iteration);
-    let audit_due = auto_lifecycle::is_periodic_audit_due(
+    let (git_code_changes, cur_git_commit, unchanged_since_audit) =
+        auto_lifecycle::substantive_changed_code_files_since(
+            prepared.auto.workspace_root(),
+            st_snap.last_audit_git_commit.as_deref(),
+        );
+    let effective_code_changes = if cur_git_commit.is_some() {
+        git_code_changes
+    } else {
+        adv_ov.snapshot.changes as usize
+    };
+    let audit_due = auto_lifecycle::is_periodic_audit_due_with_context(
         &settings,
         &st_snap,
-        ralph_iter,
-        adv_ov.snapshot.changes as usize,
-        false,
-        false,
-        now_millis(),
+        &auto_lifecycle::AuditEvaluationContext {
+            ralph_iteration: ralph_iter,
+            verified_changed_code_files: effective_code_changes,
+            milestone_completed: false,
+            milestone_key: cur_git_commit.as_deref(),
+            release_readiness: false,
+            current_git_commit: cur_git_commit.as_deref(),
+            unchanged_since_last_audit: unchanged_since_audit,
+            has_critical_finding: st_snap
+                .audit_findings
+                .iter()
+                .any(|f| !f.resolved && f.severity.eq_ignore_ascii_case("critical")),
+            now_ms: now_millis(),
+        },
     );
+
+    // If the turn failed due to an exhausted provider rate limit, pause Auto Mode
+    // explicitly rather than silently switching providers or metered API billing.
+    if failed && settings.rate_limit_recovery.never_fallback_to_metered {
+        let last_err_rl = prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                llm::Message::Assistant(a) if a.stop_reason == stream::STOP_ERROR => {
+                    Some(turns::is_rate_limit_error(a))
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        if last_err_rl {
+            let reason = "Provider rate limit persisted after bounded recovery; paused without silently switching providers or metered API billing. Run `/auto resume` when ready.".to_owned();
+            prepared.auto.pause(Some(reason.clone()));
+            prepared.auto.sync_session_label(&prepared.runtime);
+            prepared.auto.sync_live_snapshot(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+            );
+            return AutoPostTurnOutcome {
+                rotated: false,
+                notices: vec![reason],
+                follow_up_prompt: None,
+                waiting_for_background: false,
+            };
+        }
+    }
 
     // Two-stage independent audit progression (Section 13/15):
     // When Stage 1 completes cleanly without pending advisor obligations, record
     // the auditor's independent assessment, advance to Stage 2, update session
     // labels/tools, and return the Stage 2 comparison + contract prompt.
+    let stage1_already_submitted =
+        st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+            && st_snap.active_audit.as_ref().is_some_and(|a| {
+                !a.submitted_via.is_empty() && a.status.is_valid_submitted_outcome()
+            });
     if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
         && settings.audit.two_stage_independent
+        && !stage1_already_submitted
     {
         if failed {
             let reason =
@@ -5063,8 +5284,18 @@ fn run_auto_post_turn(
                 waiting_for_background: false,
             };
         }
-        if !prepared.advisor.has_pending_review()
-            && !last_assistant_text.trim().is_empty()
+        if prepared.advisor.has_pending_review() {
+            return AutoPostTurnOutcome {
+                rotated: false,
+                notices: vec![
+                    "Independent Audit Stage 1 waiting on a pending advisor review/objection before advancing to Stage 2 structured submission."
+                        .to_owned(),
+                ],
+                follow_up_prompt: None,
+                waiting_for_background: false,
+            };
+        }
+        if !last_assistant_text.trim().is_empty()
             && let Ok(stage2_prompt) = prepared.auto.complete_audit_stage1_with_session(
                 last_assistant_text,
                 &prepared.runtime,
@@ -5096,7 +5327,7 @@ fn run_auto_post_turn(
     let in_audit_final_stage = st_snap.phase
         == auto_lifecycle::LifecyclePhase::IndependentAuditStage2
         || (st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-            && !settings.audit.two_stage_independent);
+            && (!settings.audit.two_stage_independent || stage1_already_submitted));
     if in_audit_final_stage {
         match prepared
             .auto
@@ -5297,7 +5528,7 @@ fn run_auto_post_turn(
     if let Err(err) = prepared.auto.on_checkpoint(
         trigger,
         active_ctx_pct,
-        adv_ov.snapshot.changes as usize,
+        effective_code_changes,
         false,
         false,
         &prepared.runtime,
@@ -5378,7 +5609,7 @@ fn run_auto_post_turn(
                 let _ = prepared.auto.on_checkpoint(
                     auto_lifecycle::DecisionTrigger::HardeningComplete,
                     active_ctx_pct,
-                    adv_ov.snapshot.changes as usize,
+                    effective_code_changes,
                     false,
                     false,
                     &prepared.runtime,
@@ -5437,16 +5668,26 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         Arc::clone(&catalog),
         providers::ProviderConfig::default(),
     )?;
-    let is_shadow = trimmed.starts_with("shadow");
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    let is_shadow = lower_trimmed.starts_with("shadow");
+    let is_reapply = lower_trimmed.starts_with("profile reapply")
+        || lower_trimmed.starts_with("profiles reapply")
+        || lower_trimmed.starts_with("profile reload")
+        || lower_trimmed.starts_with("profiles reload")
+        || lower_trimmed.starts_with("reload-profile")
+        || lower_trimmed.starts_with("reapply-profile")
+        || lower_trimmed.starts_with("reapply");
     let is_resume_or_approve =
-        trimmed.eq_ignore_ascii_case("resume") || trimmed.eq_ignore_ascii_case("approve");
+        lower_trimmed.starts_with("resume") || lower_trimmed.eq_ignore_ascii_case("approve");
+    let needs_persisted_session = is_shadow || is_reapply || is_resume_or_approve;
     let config = runtime::SessionConfig {
         allow_unselected_model: true,
-        no_session: !is_shadow,
-        continue_session: is_shadow,
+        no_session: !needs_persisted_session,
+        continue_session: needs_persisted_session,
         enable_tools: false,
-        enable_ralph: is_resume_or_approve,
+        enable_ralph: is_resume_or_approve || is_reapply,
         quiet: true,
+        auto_cli_management: true,
         ..runtime::SessionConfig::default()
     };
     let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
@@ -5578,19 +5819,45 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             );
             Ok(())
         }
-        auto_ui::CommandOutcome::ResumeAuto => {
+        auto_ui::CommandOutcome::ResumeAuto { reapply_profile } => {
             let sync = || {
                 prepared.sync_auto_runtime();
             };
             let outcome = prepared
                 .auto
-                .resume_with_session(
+                .resume_with_options(
+                    reapply_profile,
                     &prepared.runtime,
                     &prepared.advisor,
                     prepared.ralph.as_ref(),
                     &sync,
                 )
                 .map_err(io::Error::other)?;
+            let _ = prepared.runtime.sync();
+            println!("{}", outcome.message);
+            Ok(())
+        }
+        auto_ui::CommandOutcome::ReapplyProfile {
+            profile,
+            restart_audit,
+            resume,
+        } => {
+            let sync = || {
+                prepared.sync_auto_runtime();
+            };
+            let outcome = prepared
+                .auto
+                .reapply_active_profile(
+                    profile.as_deref(),
+                    restart_audit,
+                    resume,
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    prepared.ralph.as_ref(),
+                    &sync,
+                )
+                .map_err(io::Error::other)?;
+            let _ = prepared.runtime.sync();
             println!("{}", outcome.message);
             Ok(())
         }
@@ -9700,9 +9967,10 @@ fn format_reasoning_badge(level: &str) -> String {
 }
 
 /// Converts verbose provider/model identifiers (such as
-/// `openrouter/google/gemini-neon` or `typesafe/jev-1.14-20261014`) into a
-/// readable 1-line display name for the compact Engineering Team roster, while
-/// keeping full raw identifiers in the expanded detail view.
+/// `openrouter/google/gemini-neon`, `gpt-6.3-astra`, or
+/// `typesafe/jev-1.14-20261014`) into a readable 1-line display name for the
+/// compact Engineering Team roster, while keeping full raw identifiers in the
+/// expanded detail view.
 fn short_team_model_name(provider: &str, id: &str, display_name: Option<&str>) -> String {
     let raw = if !id.trim().is_empty() {
         id.trim()
@@ -9711,59 +9979,202 @@ fn short_team_model_name(provider: &str, id: &str, display_name: Option<&str>) -
     } else {
         provider.trim()
     };
-    if raw.is_empty() || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
-        return "Off".to_owned();
+    agents::humanize_model_name(raw, display_name)
+}
+
+/// Resolved model name, delivery mechanism, billing designation, provenance,
+/// and effective reasoning effort for one Engineering Team role card.
+struct RoleIdentityDisplay {
+    model_short: String,
+    provider_subtitle: String,
+    provider_name: String,
+    billing_label: String,
+    model_detail: String,
+    identity_detail: Option<String>,
+    effective_thinking: String,
+    reasoning_detail: String,
+}
+
+fn provider_clamped_effort(provider: &str, requested: &str) -> String {
+    let req = requested.trim();
+    if req.is_empty() {
+        return String::new();
     }
-    // Strip leading provider path segments (`openrouter/google/gemini-neon` -> `gemini-neon`).
-    let tail = raw.rsplit('/').next().unwrap_or(raw);
-    let lower = tail.to_ascii_lowercase();
-    // Strip trailing YYYYMMDD date stamps like `-20261014`.
-    let cleaned = if let Some((prefix, suffix)) = lower.rsplit_once('-')
-        && suffix.len() == 8
-        && suffix.chars().all(|c| c.is_ascii_digit())
-    {
-        prefix
+    match (
+        provider.trim().to_ascii_lowercase().as_str(),
+        req.to_ascii_lowercase().as_str(),
+    ) {
+        ("codex-cli", "max") => "xhigh".to_owned(),
+        ("claude-code", "minimal") => "low".to_owned(),
+        _ => req.to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_role_identity_display(
+    prepared: &runtime::PreparedSession,
+    catalog: &catalog::Catalog,
+    provider: &str,
+    model_id: &str,
+    display_name: Option<&str>,
+    required_auth: Option<catalog::AuthMechanism>,
+    requested_thinking: &str,
+    allowance: Option<&agents::AllowanceSnapshot>,
+) -> RoleIdentityDisplay {
+    let provider = provider.trim();
+    let model_id = model_id.trim();
+    let provider_name = provider_usage::short_provider_name(provider);
+
+    // Resolve billing designation from catalog auth without mutating billing identity.
+    let reference = if !provider.is_empty() && !model_id.is_empty() {
+        format!("{provider}/{model_id}")
     } else {
-        lower.as_str()
+        String::new()
     };
-    // Strip common vendor prefixes that add visual clutter in narrow cards while
-    // keeping distinctive family names (`Gemini Neon`, `Opus 5.5`, `Haiku 5.5`,
-    // `Wonder Full`, `Ember 1.1`, `Jev 1.14`).
-    let stripped = cleaned
-        .strip_prefix("claude-")
-        .or_else(|| cleaned.strip_prefix("muse-"))
-        .unwrap_or(cleaned);
-    let raw_tokens: Vec<&str> = stripped
-        .split(['-', '_'])
-        .filter(|t| !t.is_empty())
-        .collect();
-    if raw_tokens.is_empty() {
-        return tail.to_owned();
-    }
-    let mut parts: Vec<String> = Vec::with_capacity(raw_tokens.len());
-    let mut i = 0;
-    while i < raw_tokens.len() {
-        let tok = raw_tokens[i];
-        // Merge adjacent short numeric version tokens: `5`, `5` -> `5.5`.
-        if i + 1 < raw_tokens.len()
-            && tok.len() <= 2
-            && tok.chars().all(|c| c.is_ascii_digit())
-            && raw_tokens[i + 1].len() <= 2
-            && raw_tokens[i + 1].chars().all(|c| c.is_ascii_digit())
-        {
-            parts.push(format!("{tok}.{}", raw_tokens[i + 1]));
-            i += 2;
-            continue;
-        }
-        let mut chars = tok.chars();
-        let pretty = match chars.next() {
-            Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-            None => String::new(),
+    let catalog_billing = if !reference.is_empty() {
+        let resolved = match required_auth {
+            Some(auth) => catalog.resolve_model_requiring(&reference, auth).ok(),
+            None => catalog.resolve_model(&reference).ok(),
         };
-        parts.push(pretty);
-        i += 1;
+        if let Some(ref res) = resolved {
+            let env_names: Vec<String> = res.auth().environment().keys().cloned().collect();
+            Some(advisor::billing(
+                provider,
+                res.auth().mechanism(),
+                &env_names,
+            ))
+        } else if let Ok(Some(ra)) = catalog.resolve_auth(provider) {
+            let env_names: Vec<String> = ra.environment().keys().cloned().collect();
+            Some(advisor::billing(provider, ra.mechanism(), &env_names))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if agents::is_agent_provider(provider) {
+        let cwd = prepared
+            .workspace
+            .as_ref()
+            .map(|w| w.root())
+            .or(Some(prepared.config.workdir.as_path()));
+        let resolved = agents::bridge()
+            .map(|b| b.resolve_model_identity(provider, model_id))
+            .unwrap_or_else(|| agents::resolve_agent_model_identity(provider, model_id, cwd));
+        let model_short = resolved.display_model_name();
+        let has_reported_plan = allowance.is_some_and(|s| {
+            s.kind == agents::AllowanceKind::Reported
+                || s.plan_label
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+        });
+        let billing_label = if let Some(ref detail) = resolved.billing_detail {
+            detail.clone()
+        } else {
+            match catalog_billing.as_ref().map(|b| b.kind) {
+                Some(advisor::BillingKind::ApiUsage) => "API key".to_owned(),
+                Some(advisor::BillingKind::CloudAccount) => "Cloud API".to_owned(),
+                Some(advisor::BillingKind::Gateway) => "Gateway".to_owned(),
+                Some(advisor::BillingKind::Subscription) => "Subscription".to_owned(),
+                Some(advisor::BillingKind::AgentSignIn) | None => {
+                    if has_reported_plan
+                        || matches!(
+                            provider.to_ascii_lowercase().as_str(),
+                            "claude-code" | "muse-code"
+                        )
+                    {
+                        "Subscription".to_owned()
+                    } else {
+                        "Agent sign-in".to_owned()
+                    }
+                }
+            }
+        };
+        let provider_subtitle = match resolved.source.compact_tag() {
+            Some(tag) => format!("{provider_name} · {billing_label} · {tag}"),
+            None => format!("{provider_name} · {billing_label}"),
+        };
+        let model_detail = match resolved.resolved_id.as_deref() {
+            Some(actual) if !actual.eq_ignore_ascii_case(model_id) && !model_id.is_empty() => {
+                format!("{provider}/{actual} (via {model_id})")
+            }
+            Some(actual) => format!("{provider}/{actual}"),
+            None => format!("{provider}/{model_id} (unverified)"),
+        };
+
+        // Determine effective reasoning effort including any provider-side clamping.
+        let req_clean = requested_thinking.trim();
+        let clamped_static = provider_clamped_effort(provider, req_clean);
+        let (effective_thinking, reasoning_detail) =
+            if let Some(ref clamped_from) = resolved.effort_clamped_from {
+                if let Some(ref eff) = resolved.effective_effort {
+                    (
+                        eff.clone(),
+                        format!("{clamped_from} (effective: {eff} · provider-clamped)"),
+                    )
+                } else {
+                    (
+                        clamped_static.clone(),
+                        format!("{clamped_from} (provider default · clamped)"),
+                    )
+                }
+            } else if let Some(ref rt_eff) = resolved.effective_effort {
+                if !req_clean.is_empty() && !rt_eff.eq_ignore_ascii_case(req_clean) {
+                    (rt_eff.clone(), format!("{req_clean} (effective: {rt_eff})"))
+                } else {
+                    (rt_eff.clone(), rt_eff.clone())
+                }
+            } else if !req_clean.is_empty() && !clamped_static.eq_ignore_ascii_case(req_clean) {
+                (
+                    clamped_static.clone(),
+                    format!("{req_clean} (effective: {clamped_static} · provider-clamped)"),
+                )
+            } else {
+                (req_clean.to_owned(), req_clean.to_owned())
+            };
+
+        return RoleIdentityDisplay {
+            model_short,
+            provider_subtitle,
+            provider_name,
+            billing_label,
+            model_detail,
+            identity_detail: Some(resolved.source.detail_label().to_owned()),
+            effective_thinking,
+            reasoning_detail,
+        };
     }
-    parts.join(" ")
+
+    // Standard direct / gateway / metered API provider.
+    let model_short = short_team_model_name(provider, model_id, display_name);
+    let billing_label = match catalog_billing.as_ref().map(|b| b.kind) {
+        Some(advisor::BillingKind::Subscription) => "Subscription".to_owned(),
+        Some(advisor::BillingKind::Gateway) => "Gateway".to_owned(),
+        Some(advisor::BillingKind::CloudAccount) => "Cloud API".to_owned(),
+        Some(advisor::BillingKind::AgentSignIn) => "Agent sign-in".to_owned(),
+        Some(advisor::BillingKind::ApiUsage) | None => "Metered API".to_owned(),
+    };
+    let provider_subtitle = if !provider_name.is_empty() {
+        format!("{provider_name} · {billing_label}")
+    } else {
+        String::new()
+    };
+    let req_clean = requested_thinking.trim().to_owned();
+    RoleIdentityDisplay {
+        model_short,
+        provider_subtitle,
+        provider_name,
+        billing_label,
+        model_detail: if !reference.is_empty() {
+            reference
+        } else {
+            model_id.to_owned()
+        },
+        identity_detail: None,
+        effective_thinking: req_clean.clone(),
+        reasoning_detail: req_clean,
+    }
 }
 
 fn format_last_event_detail(role_act: Option<&activity::RoleActivity>, now_ms: i64) -> String {
@@ -9929,15 +10340,33 @@ fn build_team_sidebar(
     // -----------------------------------------------------------------------
     // 1. Executor role card
     let exec_eff_thinking = effective_thinking_level(state);
-    let exec_model_short = if runtime::model_is_selected(&state.model) {
-        short_team_model_name(
+    let exec_identity = if runtime::model_is_selected(&state.model) {
+        Some(resolve_role_identity_display(
+            prepared,
+            catalog,
             &state.model.provider,
             &state.model.id,
             Some(&state.model.name),
-        )
+            None,
+            &exec_eff_thinking,
+            primary_allowance.as_ref(),
+        ))
     } else {
-        "No model".to_owned()
+        None
     };
+    let exec_model_short = exec_identity
+        .as_ref()
+        .map(|i| i.model_short.clone())
+        .unwrap_or_else(|| "No model".to_owned());
+    let exec_provider_subtitle = exec_identity
+        .as_ref()
+        .map(|i| i.provider_subtitle.clone())
+        .unwrap_or_default();
+    let exec_badge_thinking = exec_identity
+        .as_ref()
+        .map(|i| i.effective_thinking.as_str())
+        .filter(|t| !t.is_empty())
+        .unwrap_or(&exec_eff_thinking);
     let (exec_status, exec_elapsed, exec_active, exec_waiting, exec_warning, exec_error) =
         if advisor_busy && !exec_act.is_some_and(|a| a.state == ActivityState::ExecutingTool) {
             (
@@ -9977,7 +10406,7 @@ fn build_team_sidebar(
             )
         } else if let Some(act) = exec_act.filter(|a| a.state.is_active()) {
             let mut st = act.state;
-            let mut txt = act.display_summary();
+            let mut txt = act.display_summary_at(now_ms);
             if st == ActivityState::ReceivingModelOutput && !streaming_message_has_text(state) {
                 if streaming_message_has_thinking(state) {
                     txt = "Thinking".to_owned();
@@ -10041,21 +10470,45 @@ fn build_team_sidebar(
     } else {
         "unavailable / $0.0000".to_owned()
     };
+    let exec_reasoning_detail = if let Some(ref id) = exec_identity {
+        if !state
+            .thinking_level
+            .eq_ignore_ascii_case(&id.effective_thinking)
+        {
+            format!(
+                "{} (effective: {})",
+                state.thinking_level, id.effective_thinking
+            )
+        } else {
+            id.reasoning_detail.clone()
+        }
+    } else if state.thinking_level == exec_eff_thinking {
+        exec_eff_thinking.clone()
+    } else {
+        format!("{} (effective: {exec_eff_thinking})", state.thinking_level)
+    };
     let mut exec_details = vec![
-        ("Model".to_owned(), model_label(&state.model)),
         (
-            "Reasoning".to_owned(),
-            if state.thinking_level == exec_eff_thinking {
-                exec_eff_thinking.clone()
-            } else {
-                format!("{} (effective: {exec_eff_thinking})", state.thinking_level)
-            },
+            "Model".to_owned(),
+            exec_identity
+                .as_ref()
+                .map(|i| i.model_detail.clone())
+                .unwrap_or_else(|| model_label(&state.model)),
         ),
         (
-            "Billing".to_owned(),
-            billing
+            "Provider".to_owned(),
+            exec_identity
                 .as_ref()
-                .map(|b| b.label.clone())
+                .map(|i| i.provider_name.clone())
+                .unwrap_or_else(|| "none".to_owned()),
+        ),
+        ("Reasoning".to_owned(), exec_reasoning_detail),
+        (
+            "Billing".to_owned(),
+            exec_identity
+                .as_ref()
+                .map(|i| i.billing_label.clone())
+                .or_else(|| billing.as_ref().map(|b| b.label.clone()))
                 .unwrap_or_else(|| "unknown".to_owned()),
         ),
         ("Activity".to_owned(), exec_status.clone()),
@@ -10087,21 +10540,45 @@ fn build_team_sidebar(
             advisor_ui::format_allowance_summary(primary_allowance.as_ref(), now_ms),
         ),
     ];
+    if let Some(ident) = exec_identity
+        .as_ref()
+        .and_then(|i| i.identity_detail.as_ref())
+    {
+        exec_details.insert(1, ("Identity".to_owned(), ident.clone()));
+    }
+    if let Some(diff) = auto_overview
+        .profile_drift
+        .diffs
+        .iter()
+        .find(|d| d.role == "executor")
+    {
+        exec_details.insert(
+            1,
+            (
+                "Configured".to_owned(),
+                format!(
+                    "{} (DRIFT vs runtime {}; run /auto profile reapply)",
+                    diff.configured, diff.effective
+                ),
+            ),
+        );
+    }
     if let Some(tool) = summary.last_tool.as_deref() {
-        exec_details.insert(4, ("Current/Last tool".to_owned(), first_line(tool)));
+        exec_details.insert(5, ("Current/Last tool".to_owned(), first_line(tool)));
     }
     if let Some(el) = exec_elapsed.as_deref() {
-        exec_details.insert(5, ("Turn duration".to_owned(), el.to_owned()));
+        exec_details.insert(6, ("Turn duration".to_owned(), el.to_owned()));
     }
     if let Some(blocking) = exec_act.and_then(|a| a.blocking_operation.as_deref()) {
-        exec_details.insert(4, ("Blocking".to_owned(), blocking.to_owned()));
+        exec_details.insert(5, ("Blocking".to_owned(), blocking.to_owned()));
     }
 
     let exec_card = state::TeamRoleCard {
         role: RoleId::Executor,
         role_label: "Executor".to_owned(),
-        reasoning_badge: format_reasoning_badge(&exec_eff_thinking),
+        reasoning_badge: format_reasoning_badge(exec_badge_thinking),
         model_short: exec_model_short,
+        provider_subtitle: exec_provider_subtitle,
         elapsed: exec_elapsed,
         status_line: exec_status,
         active: exec_active,
@@ -10114,21 +10591,35 @@ fn build_team_sidebar(
     // -----------------------------------------------------------------------
     // 2. Advisor role card (NEVER appears consulting merely because configured!)
     let adv_enabled = advisor_overview.settings.enabled && advisor_target.is_configured();
-    let adv_model_short = if adv_enabled {
-        short_team_model_name(&advisor_target.provider, &advisor_target.model, None)
-    } else {
-        "Off".to_owned()
-    };
-    let adv_badge = if adv_enabled {
-        format_reasoning_badge(&advisor_overview.settings.thinking)
-    } else {
-        String::new()
-    };
+    let adv_identity = adv_enabled.then(|| {
+        resolve_role_identity_display(
+            prepared,
+            catalog,
+            &advisor_target.provider,
+            &advisor_target.model,
+            None,
+            advisor_target.auth,
+            &advisor_overview.settings.thinking,
+            advisor_allowance.as_ref(),
+        )
+    });
+    let adv_model_short = adv_identity
+        .as_ref()
+        .map(|i| i.model_short.clone())
+        .unwrap_or_else(|| "Off".to_owned());
+    let adv_provider_subtitle = adv_identity
+        .as_ref()
+        .map(|i| i.provider_subtitle.clone())
+        .unwrap_or_default();
+    let adv_badge = adv_identity
+        .as_ref()
+        .map(|i| format_reasoning_badge(&i.effective_thinking))
+        .unwrap_or_default();
     let (adv_status, adv_elapsed, adv_active, adv_waiting, adv_warning, adv_error) =
         if let Some(act) = advisor_act.filter(|a| a.state.is_active()) {
             let el = act.elapsed_ms(now_ms).map(activity::format_elapsed_ms);
             (
-                act.display_summary(),
+                act.display_summary_at(now_ms),
                 el,
                 !act.state.is_waiting(),
                 act.state.is_waiting(),
@@ -10240,22 +10731,27 @@ fn build_team_sidebar(
             advisor_overview.totals.metered_cost_usd, auto_overview.advisor_cost_usd
         )
     };
-    let adv_details = vec![
+    let mut adv_details = vec![
         (
             "Model".to_owned(),
-            if adv_enabled {
-                advisor_target.reference()
-            } else {
-                "off".to_owned()
-            },
+            adv_identity
+                .as_ref()
+                .map(|i| i.model_detail.clone())
+                .unwrap_or_else(|| "off".to_owned()),
+        ),
+        (
+            "Provider".to_owned(),
+            adv_identity
+                .as_ref()
+                .map(|i| format!("{} · {}", i.provider_name, i.billing_label))
+                .unwrap_or_else(|| "off".to_owned()),
         ),
         (
             "Reasoning".to_owned(),
-            if adv_enabled {
-                advisor_overview.settings.thinking.clone()
-            } else {
-                "off".to_owned()
-            },
+            adv_identity
+                .as_ref()
+                .map(|i| i.reasoning_detail.clone())
+                .unwrap_or_else(|| "off".to_owned()),
         ),
         ("Role status".to_owned(), adv_role_mode.to_owned()),
         ("Phase".to_owned(), adv_status.clone()),
@@ -10300,11 +10796,18 @@ fn build_team_sidebar(
             advisor_ui::format_allowance_summary(advisor_allowance.as_ref(), now_ms),
         ),
     ];
+    if let Some(ident) = adv_identity
+        .as_ref()
+        .and_then(|i| i.identity_detail.as_ref())
+    {
+        adv_details.insert(1, ("Identity".to_owned(), ident.clone()));
+    }
     let advisor_card = state::TeamRoleCard {
         role: RoleId::Advisor,
         role_label: "Advisor".to_owned(),
         reasoning_badge: adv_badge,
         model_short: adv_model_short,
+        provider_subtitle: adv_provider_subtitle,
         elapsed: adv_elapsed,
         status_line: adv_status,
         active: adv_active,
@@ -10319,16 +10822,30 @@ fn build_team_sidebar(
     let arb_enabled = advisor_overview.settings.enabled
         && advisor_overview.settings.arbitrator.enabled
         && arb_target.is_configured();
-    let arb_model_short = if arb_enabled {
-        short_team_model_name(&arb_target.provider, &arb_target.model, None)
-    } else {
-        "Off".to_owned()
-    };
-    let arb_badge = if arb_enabled {
-        format_reasoning_badge(&advisor_overview.settings.arbitrator.thinking)
-    } else {
-        String::new()
-    };
+    let arb_identity = arb_enabled.then(|| {
+        resolve_role_identity_display(
+            prepared,
+            catalog,
+            &arb_target.provider,
+            &arb_target.model,
+            None,
+            arb_target.auth,
+            &advisor_overview.settings.arbitrator.thinking,
+            arb_allowance.as_ref(),
+        )
+    });
+    let arb_model_short = arb_identity
+        .as_ref()
+        .map(|i| i.model_short.clone())
+        .unwrap_or_else(|| "Off".to_owned());
+    let arb_provider_subtitle = arb_identity
+        .as_ref()
+        .map(|i| i.provider_subtitle.clone())
+        .unwrap_or_default();
+    let arb_badge = arb_identity
+        .as_ref()
+        .map(|i| format_reasoning_badge(&i.effective_thinking))
+        .unwrap_or_default();
     let arb_problem = advisor_overview
         .arbitrator_target
         .as_ref()
@@ -10337,7 +10854,7 @@ fn build_team_sidebar(
         if let Some(act) = arb_act.filter(|a| a.state.is_active()) {
             let el = act.elapsed_ms(now_ms).map(activity::format_elapsed_ms);
             (
-                act.display_summary(),
+                act.display_summary_at(now_ms),
                 el,
                 !act.state.is_waiting(),
                 act.state.is_waiting(),
@@ -10394,22 +10911,27 @@ fn build_team_sidebar(
         || "none yet".to_owned(),
         |r| format!("#{} {} — {}", r.id, r.outcome, first_line(&r.summary)),
     );
-    let arb_details = vec![
+    let mut arb_details = vec![
         (
             "Model".to_owned(),
-            if arb_enabled {
-                arb_target.reference()
-            } else {
-                "off".to_owned()
-            },
+            arb_identity
+                .as_ref()
+                .map(|i| i.model_detail.clone())
+                .unwrap_or_else(|| "off".to_owned()),
+        ),
+        (
+            "Provider".to_owned(),
+            arb_identity
+                .as_ref()
+                .map(|i| format!("{} · {}", i.provider_name, i.billing_label))
+                .unwrap_or_else(|| "off".to_owned()),
         ),
         (
             "Reasoning".to_owned(),
-            if arb_enabled {
-                advisor_overview.settings.arbitrator.thinking.clone()
-            } else {
-                "off".to_owned()
-            },
+            arb_identity
+                .as_ref()
+                .map(|i| i.reasoning_detail.clone())
+                .unwrap_or_else(|| "off".to_owned()),
         ),
         ("State".to_owned(), arb_status.clone()),
         (
@@ -10452,11 +10974,18 @@ fn build_team_sidebar(
             advisor_ui::format_allowance_summary(arb_allowance.as_ref(), now_ms),
         ),
     ];
+    if let Some(ident) = arb_identity
+        .as_ref()
+        .and_then(|i| i.identity_detail.as_ref())
+    {
+        arb_details.insert(1, ("Identity".to_owned(), ident.clone()));
+    }
     let arbitrator_card = state::TeamRoleCard {
         role: RoleId::Arbitrator,
         role_label: "Arbitrator".to_owned(),
         reasoning_badge: arb_badge,
         model_short: arb_model_short,
+        provider_subtitle: arb_provider_subtitle,
         elapsed: arb_elapsed,
         status_line: arb_status,
         active: arb_active,
@@ -10468,18 +10997,34 @@ fn build_team_sidebar(
 
     // -----------------------------------------------------------------------
     // 4. Decision engine (Jev) role card
-    let jev_model_short = if !auto_overview.decision_engine.trim().is_empty() {
-        short_team_model_name("", &auto_overview.decision_engine, None)
-    } else if !auto_overview.settings.decision.model.trim().is_empty() {
-        short_team_model_name("", &auto_overview.settings.decision.model, None)
-    } else {
-        "Jev".to_owned()
+    let jev_provider_id = match auto_overview.settings.decision.provider {
+        decision::DecisionProvider::OpenRouter => "openrouter",
+        decision::DecisionProvider::TypeSafe => "typesafe",
     };
+    let jev_model_id = if !auto_overview.decision_engine.trim().is_empty() {
+        auto_overview.decision_engine.as_str()
+    } else if !auto_overview.settings.decision.model.trim().is_empty() {
+        auto_overview.settings.decision.model.as_str()
+    } else {
+        "Jev"
+    };
+    let jev_identity = resolve_role_identity_display(
+        prepared,
+        catalog,
+        jev_provider_id,
+        jev_model_id,
+        None,
+        auto_overview.settings.decision.auth,
+        "",
+        None,
+    );
+    let jev_model_short = jev_identity.model_short;
+    let jev_provider_subtitle = jev_identity.provider_subtitle;
     let (jev_status, jev_elapsed, jev_active, jev_waiting, jev_warning, jev_error) =
         if let Some(act) = jev_act.filter(|a| a.state.is_active()) {
             let el = act.elapsed_ms(now_ms).map(activity::format_elapsed_ms);
             (
-                act.display_summary(),
+                act.display_summary_at(now_ms),
                 el,
                 !act.state.is_waiting(),
                 act.state.is_waiting(),
@@ -10555,6 +11100,7 @@ fn build_team_sidebar(
         role_label: "Decision engine".to_owned(),
         reasoning_badge: String::new(),
         model_short: jev_model_short,
+        provider_subtitle: jev_provider_subtitle,
         elapsed: jev_elapsed,
         status_line: jev_status,
         active: jev_active,
@@ -10568,11 +11114,26 @@ fn build_team_sidebar(
     // 5. Context summarizer (Haiku) role card
     let sum_cfg = &auto_overview.settings.summarizer;
     let sum_configured = sum_cfg.enabled || !sum_cfg.model.trim().is_empty();
-    let sum_model_short = if sum_configured {
-        short_team_model_name(&sum_cfg.provider, &sum_cfg.model, None)
-    } else {
-        "Off".to_owned()
-    };
+    let sum_identity = sum_configured.then(|| {
+        resolve_role_identity_display(
+            prepared,
+            catalog,
+            &sum_cfg.provider,
+            &sum_cfg.model,
+            None,
+            sum_cfg.auth,
+            &sum_cfg.thinking,
+            None,
+        )
+    });
+    let sum_model_short = sum_identity
+        .as_ref()
+        .map(|i| i.model_short.clone())
+        .unwrap_or_else(|| "Off".to_owned());
+    let sum_provider_subtitle = sum_identity
+        .as_ref()
+        .map(|i| i.provider_subtitle.clone())
+        .unwrap_or_default();
     let sum_badge = if sum_configured {
         if sum_cfg.thinking.trim().is_empty() {
             "OFF".to_owned()
@@ -10586,7 +11147,7 @@ fn build_team_sidebar(
         if let Some(act) = sum_act.filter(|a| a.state.is_active()) {
             let el = act.elapsed_ms(now_ms).map(activity::format_elapsed_ms);
             (
-                act.display_summary(),
+                act.display_summary_at(now_ms),
                 el,
                 !act.state.is_waiting(),
                 act.state.is_waiting(),
@@ -10662,6 +11223,7 @@ fn build_team_sidebar(
         role_label: "Summarizer".to_owned(),
         reasoning_badge: sum_badge,
         model_short: sum_model_short,
+        provider_subtitle: sum_provider_subtitle,
         elapsed: sum_elapsed,
         status_line: sum_status,
         active: sum_active,
@@ -10756,6 +11318,7 @@ fn build_team_sidebar(
         role_label: "Mission manager".to_owned(),
         reasoning_badge: String::new(),
         model_short: "Ralph".to_owned(),
+        provider_subtitle: String::new(),
         elapsed: None,
         status_line: ralph_status,
         active: ralph_active,
@@ -10779,6 +11342,15 @@ fn build_team_sidebar(
         ),
         ("Mode source".to_owned(), auto_overview.mode_source.clone()),
     ];
+    if auto_overview.profile_drift.has_drift() {
+        lifecycle_details.push((
+            "Profile drift".to_owned(),
+            format!(
+                "{} (run /auto profile reapply)",
+                auto_overview.profile_drift.summary_line()
+            ),
+        ));
+    }
     if let Some(ref ret) = auto_state.return_profile {
         lifecycle_details.push(("Return profile".to_owned(), ret.clone()));
     }
@@ -10792,6 +11364,23 @@ fn build_team_sidebar(
     if let Some(ref audit_st) = auto_overview.active_audit_status {
         lifecycle_details.push(("Audit status".to_owned(), audit_st.clone()));
     }
+    lifecycle_details.push((
+        "Audit cycles".to_owned(),
+        format!(
+            "{}/{} unique · {} attempts · {} restarts",
+            auto_overview.audits_completed,
+            auto_overview.settings.audit.max_audits_per_task,
+            auto_overview.audit_attempts,
+            auto_overview.audit_restarts,
+        ),
+    ));
+    if let Some(ref prev_reason) = auto_overview.next_audit_schedule.previous_audit_reason {
+        lifecycle_details.push(("Previous audit".to_owned(), prev_reason.clone()));
+    }
+    lifecycle_details.push((
+        "Next audit".to_owned(),
+        auto_overview.next_audit_schedule.summary.clone(),
+    ));
     lifecycle_details.push((
         "Findings".to_owned(),
         format!(
@@ -10961,6 +11550,16 @@ fn build_team_sidebar(
         None
     };
 
+    let provider_usage = build_provider_usage_for_sidebar(
+        prepared,
+        catalog,
+        state,
+        &auto_overview,
+        &auto_state,
+        &advisor_overview,
+        &session_id,
+        now_ms,
+    );
     let context_summary = match context.percent {
         Some(pct) => format!("{pct}% · {}", format_status_context(context)),
         None => format_status_context(context),
@@ -10982,6 +11581,7 @@ fn build_team_sidebar(
         ],
         lifecycle: lifecycle_card,
         background: background_card,
+        provider_usage,
         workspace_path: home_relative(&cwd),
         version: ui_version().to_owned(),
         plan_items,
@@ -11005,6 +11605,381 @@ fn build_team_sidebar(
     }
     let team_hint = hint_parts.join(" · ");
     (team_sidebar, team_hint)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_provider_usage_for_sidebar(
+    prepared: &runtime::PreparedSession,
+    catalog: &catalog::Catalog,
+    state: &agent::State,
+    auto_overview: &auto_runtime::AutoOverview,
+    auto_state: &auto_lifecycle::PersistedAutoState,
+    advisor_overview: &advisor_runtime::Overview,
+    session_id: &str,
+    now_ms: i64,
+) -> provider_usage::ProviderUsageView {
+    let mut configured_targets = Vec::new();
+    let mut push_target = |role_label: &str,
+                           provider: &str,
+                           model: &str,
+                           model_name: Option<&str>,
+                           required_auth: Option<catalog::AuthMechanism>,
+                           is_active_role: bool| {
+        let provider = provider.trim();
+        let model = model.trim();
+        if provider.is_empty() || model.is_empty() {
+            return;
+        }
+        let reference = format!("{provider}/{model}");
+        let resolved = match required_auth {
+            Some(auth) => catalog.resolve_model_requiring(&reference, auth).ok(),
+            None => catalog.resolve_model(&reference).ok(),
+        };
+        let (billing_kind, auth_scope) = if let Some(ref res) = resolved {
+            let env_names: Vec<String> = res.auth().environment().keys().cloned().collect();
+            let b = advisor::billing(provider, res.auth().mechanism(), &env_names);
+            (b.kind, providers::auth_scope_for_resolved(res))
+        } else if agents::is_agent_provider(provider) {
+            (advisor::BillingKind::AgentSignIn, "agent-signin".to_owned())
+        } else if let Ok(Some(ra)) = catalog.resolve_auth(provider) {
+            let env_names: Vec<String> = ra.environment().keys().cloned().collect();
+            let b = advisor::billing(provider, ra.mechanism(), &env_names);
+            let scope =
+                providers::auth_scope_for(ra.mechanism().as_str(), ra.source(), ra.api_key());
+            (b.kind, scope)
+        } else if catalog.auth_overview(provider).active == Some(catalog::AuthMechanism::OauthLogin)
+        {
+            (advisor::BillingKind::Subscription, "oauth".to_owned())
+        } else {
+            (advisor::BillingKind::ApiUsage, "api".to_owned())
+        };
+        let allowance = allowance_for_target(catalog, provider, model, required_auth);
+        let openrouter_balance = if provider.eq_ignore_ascii_case("openrouter") {
+            providers::openrouter_balance(&auth_scope)
+        } else {
+            None
+        };
+        let (model_id_effective, model_short, billing_detail) =
+            if agents::is_agent_provider(provider) {
+                let cwd = prepared
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.root())
+                    .or(Some(prepared.config.workdir.as_path()));
+                let ident = agents::bridge()
+                    .map(|b| b.resolve_model_identity(provider, model))
+                    .unwrap_or_else(|| agents::resolve_agent_model_identity(provider, model, cwd));
+                let eff_id = ident.effective_id_or_requested().to_owned();
+                let short = ident.display_model_name();
+                (eff_id, short, ident.billing_detail)
+            } else {
+                (
+                    model.to_owned(),
+                    short_team_model_name(provider, model, model_name),
+                    None,
+                )
+            };
+        configured_targets.push(provider_usage::ConfiguredProviderTarget {
+            role_label: role_label.to_owned(),
+            provider_id: provider.to_owned(),
+            model_id: model_id_effective,
+            model_short,
+            billing_kind,
+            billing_detail,
+            auth_scope,
+            allowance,
+            openrouter_balance,
+            is_active_role,
+        });
+    };
+
+    // 1. Active roles first (highest visual ordering priority).
+    if runtime::model_is_selected(&state.model) {
+        push_target(
+            "Executor",
+            &state.model.provider,
+            &state.model.id,
+            Some(&state.model.name),
+            None,
+            true,
+        );
+    }
+    if advisor_overview.settings.enabled {
+        let adv_t = advisor_overview.settings.target();
+        if adv_t.is_configured() {
+            push_target(
+                "Advisor",
+                &adv_t.provider,
+                &adv_t.model,
+                None,
+                adv_t.auth,
+                true,
+            );
+        }
+        if let Some(fb) = advisor_overview.settings.fallback.as_ref()
+            && fb.is_configured()
+        {
+            push_target(
+                "Fallback advisor",
+                &fb.provider,
+                &fb.model,
+                None,
+                fb.auth,
+                true,
+            );
+        }
+        for fb in &advisor_overview.settings.fallback_advisors {
+            if fb.is_configured() {
+                push_target(
+                    "Fallback advisor",
+                    &fb.provider,
+                    &fb.model,
+                    None,
+                    fb.auth,
+                    true,
+                );
+            }
+        }
+        if advisor_overview.settings.arbitrator.enabled {
+            let arb_t = advisor_overview.settings.arbitrator.target();
+            if arb_t.is_configured() {
+                push_target(
+                    "Arbitrator",
+                    &arb_t.provider,
+                    &arb_t.model,
+                    None,
+                    arb_t.auth,
+                    true,
+                );
+            }
+        }
+    }
+    if prepared.auto.is_active() {
+        let dec_prov = match auto_overview.settings.decision.provider {
+            decision::DecisionProvider::OpenRouter => "openrouter",
+            decision::DecisionProvider::TypeSafe => "typesafe",
+        };
+        push_target(
+            "Decision engine",
+            dec_prov,
+            &auto_overview.settings.decision.model,
+            None,
+            auto_overview.settings.decision.auth,
+            true,
+        );
+    }
+    if auto_overview.settings.summarizer.enabled
+        && auto_overview.settings.summarizer.is_configured()
+    {
+        push_target(
+            "Summarizer",
+            &auto_overview.settings.summarizer.provider,
+            &auto_overview.settings.summarizer.model,
+            None,
+            auto_overview.settings.summarizer.auth,
+            true,
+        );
+    }
+    // 2. Other configured Auto Mode profile targets so all configured subscription
+    //    accounts and metered API providers stay visible across profile switches.
+    if prepared.auto.is_active() {
+        for prof in auto_overview.settings.profiles.values() {
+            if prof.executor.is_configured() {
+                push_target(
+                    "Executor",
+                    &prof.executor.provider,
+                    &prof.executor.model,
+                    None,
+                    prof.executor.auth,
+                    false,
+                );
+            }
+            if prof.advisor_enabled
+                && let Some(adv) = prof.advisor.as_ref()
+                && adv.is_configured()
+            {
+                push_target("Advisor", &adv.provider, &adv.model, None, adv.auth, false);
+            }
+            if prof.advisor_enabled
+                && let Some(fb) = prof.advisor_fallback.as_ref()
+                && fb.is_configured()
+            {
+                push_target(
+                    "Fallback advisor",
+                    &fb.provider,
+                    &fb.model,
+                    None,
+                    fb.auth,
+                    false,
+                );
+            }
+            if prof.arbitrator_enabled
+                && let Some(arb) = prof.arbitrator.as_ref()
+                && arb.is_configured()
+            {
+                push_target(
+                    "Arbitrator",
+                    &arb.provider,
+                    &arb.model,
+                    None,
+                    arb.auth,
+                    false,
+                );
+            }
+        }
+    }
+
+    // 3. Collect live current-session & unwatermarked task deltas without double-counting.
+    let auto_active = prepared.auto.is_active();
+    let exec_wm = if auto_active
+        && auto_state.executor_msg_watermark_session.as_deref() == Some(session_id)
+    {
+        auto_state.executor_msg_watermark_count
+    } else {
+        0
+    };
+    let adv_wm = if auto_active
+        && auto_state.advisor_sync_watermark_session.as_deref() == Some(session_id)
+    {
+        auto_state.advisor_sync_watermark_consultations as usize
+    } else {
+        0
+    };
+    let arb_wm = if auto_active
+        && auto_state.advisor_sync_watermark_session.as_deref() == Some(session_id)
+    {
+        auto_state.advisor_sync_watermark_arbitrations as usize
+    } else {
+        0
+    };
+
+    let mut pending_task_deltas = Vec::new();
+    let mut current_session_deltas = Vec::new();
+
+    for (idx, msg) in state.messages.iter().enumerate() {
+        let llm::Message::Assistant(a) = msg else {
+            continue;
+        };
+        if agents::is_agent_api(&a.api) || agents::is_agent_provider(&a.provider) {
+            continue;
+        }
+        let is_oauth_sub = catalog.auth_overview(&a.provider).active
+            == Some(catalog::AuthMechanism::OauthLogin)
+            && advisor::billing(&a.provider, catalog::AuthMechanism::OauthLogin, &[]).kind
+                == advisor::BillingKind::Subscription;
+        if is_oauth_sub && a.usage.cost.total <= 0.0 {
+            continue;
+        }
+        let tok = a
+            .usage
+            .input
+            .saturating_add(a.usage.cache_read)
+            .saturating_add(a.usage.cache_write)
+            .saturating_add(a.usage.output);
+        let cost = if a.usage.cost.total.is_finite() && a.usage.cost.total > 0.0 {
+            a.usage.cost.total
+        } else {
+            0.0
+        };
+        let unknown = u32::from(cost == 0.0 && tok > 0);
+        if cost > 0.0 || unknown > 0 {
+            let delta = provider_usage::MeteredModelDelta {
+                provider: a.provider.clone(),
+                model: a.model.clone(),
+                role: "Executor".to_owned(),
+                cost_usd: cost,
+                unknown_cost_calls: unknown,
+            };
+            if auto_active && idx >= exec_wm {
+                pending_task_deltas.push(delta.clone());
+            }
+            current_session_deltas.push(delta);
+        }
+    }
+
+    for (idx, rec) in prepared.advisor.history().into_iter().enumerate() {
+        let Some((prov, model_id)) = rec.target.split_once('/') else {
+            continue;
+        };
+        let bill_low = rec.billing.to_ascii_lowercase();
+        if agents::is_agent_provider(prov)
+            || bill_low.contains("subscription")
+            || bill_low.contains("agent sign-in")
+        {
+            continue;
+        }
+        let tok = rec
+            .input_tokens
+            .saturating_add(rec.output_tokens)
+            .saturating_add(rec.cache_read_tokens);
+        let cost = if rec.metered_cost_usd.is_finite() && rec.metered_cost_usd > 0.0 {
+            rec.metered_cost_usd
+        } else {
+            0.0
+        };
+        let unknown = u32::from(cost == 0.0 && tok > 0);
+        if cost > 0.0 || unknown > 0 {
+            let delta = provider_usage::MeteredModelDelta {
+                provider: prov.to_owned(),
+                model: model_id.to_owned(),
+                role: "Advisor".to_owned(),
+                cost_usd: cost,
+                unknown_cost_calls: unknown,
+            };
+            if auto_active && idx >= adv_wm {
+                pending_task_deltas.push(delta.clone());
+            }
+            current_session_deltas.push(delta);
+        }
+    }
+
+    for (idx, arb) in prepared.advisor.arbitrations().into_iter().enumerate() {
+        let Some((prov, model_id)) = arb.target.split_once('/') else {
+            continue;
+        };
+        let bill_low = arb.billing.to_ascii_lowercase();
+        if agents::is_agent_provider(prov)
+            || bill_low.contains("subscription")
+            || bill_low.contains("agent sign-in")
+        {
+            continue;
+        }
+        let tok = arb
+            .input_tokens
+            .saturating_add(arb.output_tokens)
+            .saturating_add(arb.cache_read_tokens);
+        let cost = if arb.metered_cost_usd.is_finite() && arb.metered_cost_usd > 0.0 {
+            arb.metered_cost_usd
+        } else {
+            0.0
+        };
+        let unknown = u32::from(cost == 0.0 && tok > 0);
+        if cost > 0.0 || unknown > 0 {
+            let delta = provider_usage::MeteredModelDelta {
+                provider: prov.to_owned(),
+                model: model_id.to_owned(),
+                role: "Arbitrator".to_owned(),
+                cost_usd: cost,
+                unknown_cost_calls: unknown,
+            };
+            if auto_active && idx >= arb_wm {
+                pending_task_deltas.push(delta.clone());
+            }
+            current_session_deltas.push(delta);
+        }
+    }
+
+    provider_usage::build_provider_usage(&provider_usage::ProviderUsageInput {
+        auto_mode_active: auto_active,
+        configured_targets,
+        persisted_budgets: auto_state.budgets.clone(),
+        pending_task_deltas,
+        current_session_deltas,
+        configured_task_budget_usd: auto_active
+            .then_some(auto_overview.settings.budgets.total_task.max_spend_usd)
+            .flatten(),
+        now_ms,
+    })
 }
 
 fn format_status_context(usage: &ContextUsage) -> String {

@@ -103,6 +103,10 @@ pub struct SessionConfig {
     /// Optional isolated agent configuration directory override (used by tests to
     /// guarantee hermeticity without reading or writing `~/.goshcoder/agent`).
     pub agent_dir: Option<PathBuf>,
+    /// True when invoked from a `goshcoder auto <subcommand>` management CLI
+    /// command so `prepare_session` remains free of startup Auto Mode mutations
+    /// (such as auto-pausing or silently applying profiles before dispatch).
+    pub auto_cli_management: bool,
 }
 
 impl Default for SessionConfig {
@@ -136,6 +140,7 @@ impl Default for SessionConfig {
             permissions_from_flag: false,
             auto_mode: None,
             agent_dir: None,
+            auto_cli_management: false,
         }
     }
 }
@@ -1561,15 +1566,91 @@ pub fn prepare_session_with_advisor(
     prepared.aperture_session_start();
     prepared.omni_session_start();
     prepared.mcp_session_start();
-    if prepared.auto.is_active() {
+    // When resuming an existing session (`-continue` / `-resume`) without an
+    // explicit `-auto=...` override, restore the workspace's active Auto Mode
+    // mission so interrupted audits/hardening do not silently drop into Manual
+    // mode with `submit_audit_result` disabled.
+    let st_initial = prepared.auto.state_snapshot();
+    let has_active_mission = !matches!(
+        st_initial.phase,
+        crate::auto_lifecycle::LifecyclePhase::Idle
+            | crate::auto_lifecycle::LifecyclePhase::Completed
+            | crate::auto_lifecycle::LifecyclePhase::Cancelled
+    ) && (st_initial.task_id > 0
+        || !st_initial.active_profile.is_empty()
+        || st_initial.active_audit.is_some());
+    if (prepared.config.continue_session || prepared.config.session_ref.is_some())
+        && prepared.config.auto_mode.is_none()
+        && !prepared.auto.is_active()
+        && has_active_mission
+    {
+        let restored = st_initial
+            .last_effective_mode
+            .unwrap_or(crate::auto_config::OperatingMode::Full);
+        prepared
+            .auto
+            .set_session_mode_with_source(restored, "resumed-mission");
+        prepared.runtime.notice_sender().push(
+            crate::auto_runtime::NOTICE_KIND,
+            format!(
+                "Restored {} for resumed active mission (phase: {}, profile: {}). Pass `-auto=manual` to open in Manual mode.",
+                restored.title(),
+                st_initial.phase.title(),
+                if st_initial.active_profile.is_empty() {
+                    "none"
+                } else {
+                    &st_initial.active_profile
+                }
+            ),
+        );
+    } else if !prepared.auto.is_active()
+        && (st_initial.phase.is_audit()
+            || st_initial
+                .pre_pause_phase
+                .is_some_and(crate::auto_lifecycle::LifecyclePhase::is_audit))
+    {
+        prepared.runtime.notice_sender().push(
+            crate::auto_runtime::NOTICE_KIND,
+            "Active independent audit is persisted for this workspace, but Auto Mode is Manual: structured audit registration (`submit_audit_result`) and lifecycle progression are inactive until you run `/auto full` or `/auto resume`.".to_owned(),
+        );
+    }
+
+    if prepared.auto.is_active() && !prepared.config.auto_cli_management {
         let st = prepared.auto.state_snapshot();
         if !st.active_profile.is_empty() {
             if !prepared.config.model_from_flag {
-                prepared
+                let drift = prepared
                     .auto
-                    .apply_active_profile(&prepared.runtime, &prepared.advisor, &|| {
-                        prepared.sync_auto_runtime()
-                    });
+                    .detect_profile_drift(&prepared.runtime, &prepared.advisor);
+                if drift.affects_audit_independence() {
+                    let msg = format!(
+                        "Profile drift detected during active audit — configured: {}, persisted session: {}. Mission paused to preserve audit independence (will not silently mix auditors or fall back to metered billing). Run `/auto profile reapply --resume` (or `goshcoder auto profile reapply`) to archive incomplete evidence and restart Independent Audit Stage 1 cleanly.",
+                        drift.configured_executor, drift.effective_executor
+                    );
+                    if !st.paused {
+                        prepared.auto.pause(Some(msg.clone()));
+                    }
+                    prepared
+                        .runtime
+                        .notice_sender()
+                        .push(crate::auto_runtime::NOTICE_KIND, msg);
+                } else if let Err(err) = prepared.auto.apply_active_profile(
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    &|| prepared.sync_auto_runtime(),
+                ) {
+                    let msg = format!(
+                        "Configured profile `{}` failed validation ({err}); pausing without silently falling back to the previous provider or metered billing.",
+                        st.active_profile
+                    );
+                    if !st.paused {
+                        prepared.auto.pause(Some(msg.clone()));
+                    }
+                    prepared
+                        .runtime
+                        .notice_sender()
+                        .push(crate::auto_runtime::NOTICE_KIND, msg);
+                }
             } else if let Some(prof) = prepared.auto.settings().profiles.get(&st.active_profile) {
                 let _ = prepared.advisor.apply_profile_override(prof);
             }

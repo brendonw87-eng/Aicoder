@@ -123,8 +123,16 @@ pub enum CommandOutcome {
     SubmitAuditResult(String),
     /// Approve and apply pending Assisted Auto transition (may summarize/rotate).
     ApprovePending,
-    /// Resume Auto Mode with full runtime handles (supports 2.3.2 recovery & incomplete hardening continuation).
-    ResumeAuto,
+    /// Resume Auto Mode with full runtime handles (supports 2.3.2 recovery,
+    /// incomplete hardening/audit continuation, and optional `--reapply-profile`).
+    ResumeAuto { reapply_profile: bool },
+    /// Explicitly reload `auto.json`, validate provider/model/reasoning/auth, and
+    /// safely reapply the active (or named) profile onto the current mission.
+    ReapplyProfile {
+        profile: Option<String>,
+        restart_audit: bool,
+        resume: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -2960,7 +2968,8 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
             )
         }
         "status" => CommandOutcome::Message(format_status(session)),
-        "profiles" => dispatch_profiles_subcommand(session, args, fullscreen),
+        "profile" | "profiles" => dispatch_profiles_subcommand(session, args, fullscreen),
+        "reload-profile" | "reapply-profile" | "reapply" => parse_reapply_profile_args(args),
         "rubric" => dispatch_rubric_subcommand(session, args, fullscreen),
         "history" => {
             let limit = args.parse::<usize>().ok().unwrap_or(15).clamp(1, 200);
@@ -3000,12 +3009,17 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
             )
         }
         "resume" => {
-            if session.auto.state_snapshot().pending_transition.is_some() {
+            let reapply = args
+                .split_whitespace()
+                .any(|tok| matches!(tok, "--reapply-profile" | "--reapply" | "--reload-profile"));
+            if !reapply && session.auto.state_snapshot().pending_transition.is_some() {
                 session.auto.resume();
                 session.auto.sync_session_label(&session.runtime);
                 CommandOutcome::ApprovePending
             } else {
-                CommandOutcome::ResumeAuto
+                CommandOutcome::ResumeAuto {
+                    reapply_profile: reapply,
+                }
             }
         }
         "approve" => CommandOutcome::ApprovePending,
@@ -3059,8 +3073,40 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
         }
         "help" => CommandOutcome::Message(AUTO_HELP.to_owned()),
         other => CommandOutcome::Error(format!(
-            "unknown /auto subcommand {other:?}; try `/auto help`, `/auto status`, `/auto settings`, `/auto profiles`, `/auto rubric`, `/auto test`, `/auto history`, `/auto explain`"
+            "unknown /auto subcommand {other:?}; try `/auto help`, `/auto status`, `/auto profile reapply`, `/auto reload-profile`, `/auto settings`, `/auto profiles`, `/auto rubric`, `/auto test`, `/auto history`, `/auto explain`"
         )),
+    }
+}
+
+fn parse_reapply_profile_args(args: &str) -> CommandOutcome {
+    let mut profile: Option<String> = None;
+    let mut restart_audit = false;
+    let mut resume = false;
+    for tok in args.split_whitespace() {
+        match tok {
+            "--restart-audit" | "--restart" => restart_audit = true,
+            "--resume" => resume = true,
+            other if other.starts_with("--") => {
+                return CommandOutcome::Error(format!(
+                    "unknown flag {other:?}; usage: /auto profile reapply [profile] [--restart-audit] [--resume]"
+                ));
+            }
+            other => {
+                if profile.is_none() {
+                    profile = Some(other.to_owned());
+                } else {
+                    return CommandOutcome::Error(
+                        "usage: /auto profile reapply [profile] [--restart-audit] [--resume]"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    CommandOutcome::ReapplyProfile {
+        profile,
+        restart_audit,
+        resume,
     }
 }
 
@@ -3087,6 +3133,9 @@ fn dispatch_audit_subcommand(session: &PreparedSession, args: &str) -> CommandOu
         }
         "status" => {
             let st = session.auto.state_snapshot();
+            let sched = session
+                .auto
+                .compute_live_audit_schedule(session.ralph.as_ref());
             let phase_display = match (st.phase, st.pre_pause_phase) {
                 (LifecyclePhase::Paused, Some(prev)) => {
                     format!("Paused (from {})", prev.title())
@@ -3094,11 +3143,18 @@ fn dispatch_audit_subcommand(session: &PreparedSession, args: &str) -> CommandOu
                 _ => st.phase.title().to_owned(),
             };
             let mut lines = vec![format!(
-                "Audit status: phase={phase_display} · audits in task={} · open findings={} (blocking={})",
-                st.audits_in_task,
+                "Audit status: phase={phase_display} · unique cycles={}/{} (attempts={}, restarts={}) · open findings={} (blocking={})",
+                sched.unique_cycles,
+                sched.max_cycles,
+                sched.total_attempts,
+                sched.restarts,
                 st.open_audit_findings_count(),
                 st.open_blocking_findings_count()
             )];
+            lines.push(format!("  Next scheduled audit: {}", sched.summary));
+            if let Some(ref prev_reason) = sched.previous_audit_reason {
+                lines.push(format!("  Previous audit reason: {prev_reason}"));
+            }
             if let Some(ref rec) = st.active_audit {
                 lines.push(format!(
                     "  Active audit: id={} stage={} status={} confirmed={} suspected={} advisor_reviewed={}",
@@ -3115,6 +3171,12 @@ fn dispatch_audit_subcommand(session: &PreparedSession, args: &str) -> CommandOu
                         rec.validation_errors.join("; ")
                     ));
                 }
+            }
+            if !st.archived_audit_attempts.is_empty() {
+                lines.push(format!(
+                    "  Archived incomplete audit attempts: {}",
+                    st.archived_audit_attempts.len()
+                ));
             }
             if let Some(ref last) = st.last_audit_result {
                 lines.push(format!(
@@ -3150,6 +3212,7 @@ fn dispatch_profiles_subcommand(
         .split_once(char::is_whitespace)
         .map_or((args, ""), |(a, b)| (a, b.trim()));
     match action.to_ascii_lowercase().as_str() {
+        "reapply" | "reload" | "apply" => parse_reapply_profile_args(rest),
         "" | "list" => {
             if fullscreen && action.is_empty() {
                 return CommandOutcome::OpenPanel(PanelTab::Profiles);
@@ -3881,6 +3944,47 @@ fn format_role_cost(cost_usd: f64, is_subscription: bool) -> String {
     }
 }
 
+fn format_role_with_agent_identity(session: &PreparedSession, raw_role: &str) -> String {
+    let trimmed = raw_role.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return trimmed.to_owned();
+    }
+    let first_tok = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let Some((prov, model)) = first_tok.split_once('/') else {
+        return trimmed.to_owned();
+    };
+    if !crate::agents::is_agent_provider(prov) {
+        return trimmed.to_owned();
+    }
+    let cwd = session
+        .workspace
+        .as_ref()
+        .map(|w| w.root())
+        .or(Some(session.config.workdir.as_path()));
+    let ident = crate::agents::bridge()
+        .map(|b| b.resolve_model_identity(prov, model))
+        .unwrap_or_else(|| crate::agents::resolve_agent_model_identity(prov, model, cwd));
+    let display = ident.display_model_name();
+    let prov_name = crate::provider_usage::short_provider_name(prov);
+    let billing = ident
+        .billing_detail
+        .as_deref()
+        .map(|b| format!(" · {b}"))
+        .unwrap_or_default();
+    let concrete = ident
+        .resolved_id
+        .as_deref()
+        .map(|id| format!("{id}, "))
+        .unwrap_or_default();
+    format!(
+        "{trimmed} -> {display} ({concrete}{prov_name}{billing}; {})",
+        ident.source.detail_label()
+    )
+}
+
 pub fn format_status(session: &PreparedSession) -> String {
     let ov = session
         .auto
@@ -3915,14 +4019,23 @@ pub fn format_status(session: &PreparedSession) -> String {
             },
             ov.settings.profiles.len()
         ),
-        format!("Executor: {}", ov.active_executor),
-        format!("Advisor: {}", ov.active_advisor),
-        format!("Arbitrator: {}", ov.active_arbitrator),
+        format!(
+            "Executor (effective): {}",
+            format_role_with_agent_identity(session, &ov.active_executor)
+        ),
+        format!(
+            "Advisor (effective): {}",
+            format_role_with_agent_identity(session, &ov.active_advisor)
+        ),
+        format!(
+            "Arbitrator (effective): {}",
+            format_role_with_agent_identity(session, &ov.active_arbitrator)
+        ),
         format!("Ralph: {}", ov.ralph_summary),
         format!("Decision engine: {}", ov.decision_engine),
         format!("Context summarizer: {}", ov.summarizer),
         format!(
-            "Counters: decisions task {}/{} · session {}/{} · summarizations={} · rotations={} · audits={} (open findings={}, blocking={}, suspected={}) · hardening cycles={} (continuation turns={}) · escalations={} · archived sessions={}",
+            "Counters: decisions task {}/{} · session {}/{} · summarizations={} · rotations={} · audits={} unique (attempts={}, restarts={}, open findings={}, blocking={}, suspected={}) · hardening cycles={} (continuation turns={}) · escalations={} · archived sessions={}",
             ov.decisions_task,
             ov.settings.decision.max_decisions_per_task,
             ov.decisions_session,
@@ -3930,6 +4043,8 @@ pub fn format_status(session: &PreparedSession) -> String {
             ov.summarizations_task,
             ov.context_rotations,
             ov.audits_completed,
+            ov.audit_attempts,
+            ov.audit_restarts,
             ov.open_audit_findings,
             ov.blocking_audit_findings,
             ov.suspected_audit_findings,
@@ -3939,6 +4054,41 @@ pub fn format_status(session: &PreparedSession) -> String {
             ov.archived_sessions_count
         ),
     ];
+    if ov.profile_drift.has_drift() {
+        lines.push(format!(
+            "PROFILE DRIFT WARNING: {}",
+            ov.profile_drift.summary_line()
+        ));
+        for d in &ov.profile_drift.diffs {
+            lines.push(format!(
+                "  {}: configured={} | effective={}{}",
+                d.role,
+                d.configured,
+                d.effective,
+                if d.affects_audit_independence {
+                    " (reapplying will archive incomplete audit and restart independently)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        lines.push(
+            "  Action: run `/auto profile reapply --resume` (or `/auto reload-profile`) to validate and switch safely."
+                .to_owned(),
+        );
+    } else if !ov.active_profile.is_empty() {
+        lines.push(format!(
+            "Configured profile `{}` alignment: aligned (configured executor={})",
+            ov.active_profile, ov.profile_drift.configured_executor
+        ));
+    }
+    let sched = session
+        .auto
+        .compute_live_audit_schedule(session.ralph.as_ref());
+    lines.push(format!("Next scheduled audit: {}", sched.summary));
+    if let Some(ref prev_reason) = sched.previous_audit_reason {
+        lines.push(format!("Previous audit reason: {prev_reason}"));
+    }
     let (sess_tokens, sess_cost_usd, sess_unknown_cost) =
         session.runtime.agent().session_usage_totals();
     lines.push(format!(
@@ -4062,13 +4212,49 @@ pub fn format_external_status(
                     &snap.active_profile
                 }
             ),
-            format!("Executor: {}", snap.executor),
-            format!("Advisor: {}", snap.advisor),
-            format!("Arbitrator: {}", snap.arbitrator),
+            format!("Executor (effective): {}", snap.executor),
+            format!("Advisor (effective): {}", snap.advisor),
+            format!("Arbitrator (effective): {}", snap.arbitrator),
             format!("Decision engine: {}", snap.decision_engine),
             format!("Context summarizer: {}", snap.summarizer),
             format!("Ralph: {}", snap.ralph_summary),
         ];
+        // Re-check live runtime against current on-disk auto.json so external config
+        // edits show drift immediately in `goshcoder auto status`!
+        let live_exec_think = snap
+            .roles
+            .iter()
+            .find(|r| r.role.eq_ignore_ascii_case("Executor"))
+            .map(|r| r.reasoning.as_str())
+            .unwrap_or("");
+        let drift = session.auto.detect_profile_drift_against(
+            &snap.executor,
+            live_exec_think,
+            (!snap.advisor.eq_ignore_ascii_case("off")).then(|| {
+                let base = snap.advisor.split(" (").next().unwrap_or(&snap.advisor);
+                (base, "")
+            }),
+            (!snap.arbitrator.eq_ignore_ascii_case("off"))
+                .then_some((snap.arbitrator.as_str(), "")),
+        );
+        if drift.has_drift() {
+            lines.push(format!("PROFILE DRIFT WARNING: {}", drift.summary_line()));
+            for d in &drift.diffs {
+                lines.push(format!(
+                    "  {}: configured={} | effective={}",
+                    d.role, d.configured, d.effective
+                ));
+            }
+            lines.push(
+                "  Action: run `/auto profile reapply --resume` in the live TUI (or `goshcoder auto profile reapply` once paused/stopped)."
+                    .to_owned(),
+            );
+        } else if !drift.active_profile.is_empty() {
+            lines.push(format!(
+                "Configured profile `{}`: executor={} (aligned with effective runtime)",
+                drift.active_profile, drift.configured_executor
+            ));
+        }
         if !snap.roles.is_empty() {
             lines.push("Live engineering team activity:".to_owned());
             for r in &snap.roles {
@@ -4146,6 +4332,16 @@ pub fn format_external_status(
         let ov = session
             .auto
             .overview(&session.runtime, &session.advisor, session.ralph.as_ref());
+        if let Some(ref sched) = snap.next_audit_schedule {
+            lines.push(format!(
+                "Audit cycles: {} unique / {} max (attempts={}, restarts={})",
+                sched.unique_cycles, sched.max_cycles, sched.total_attempts, sched.restarts
+            ));
+            lines.push(format!("Next scheduled audit: {}", sched.summary));
+            if let Some(ref prev_reason) = sched.previous_audit_reason {
+                lines.push(format!("Previous audit reason: {prev_reason}"));
+            }
+        }
         if let Some(ref audit_status) = ov.active_audit_status {
             lines.push(format!("Active audit: {audit_status}"));
         }
@@ -4203,9 +4399,12 @@ pub fn format_external_status(
             "Status source: PERSISTED workspace state & configured defaults (no live TUI session active; persisted updated {persisted_age}{stale_live_note})"
         ),
         format!(
-            "Configured default mode: {} (source={}, not an active live override)",
+            "Configured default mode: {} (source={}, last active mission mode={})",
             ov.mode.title(),
-            ov.mode_source
+            ov.mode_source,
+            st.last_effective_mode
+                .map(OperatingMode::title)
+                .unwrap_or("unrecorded")
         ),
         format!("Persisted lifecycle phase: {}", ov.phase.title()),
         format!(
@@ -4219,10 +4418,11 @@ pub fn format_external_status(
         ),
     ];
     if let Some(prof) = ov.settings.profiles.get(&ov.active_profile) {
+        let exec_str = format_role_with_agent_identity(session, &prof.executor.reference());
         let adv_str = if prof.advisor_enabled {
             prof.advisor
                 .as_ref()
-                .map(|t| t.reference())
+                .map(|t| format_role_with_agent_identity(session, &t.reference()))
                 .unwrap_or_else(|| "unconfigured".to_owned())
         } else {
             "off".to_owned()
@@ -4230,18 +4430,78 @@ pub fn format_external_status(
         let arb_str = if prof.arbitrator_enabled {
             prof.arbitrator
                 .as_ref()
-                .map(|t| t.reference())
+                .map(|t| format_role_with_agent_identity(session, &t.reference()))
                 .unwrap_or_else(|| "unconfigured".to_owned())
         } else {
             "off".to_owned()
         };
         lines.push(format!(
-            "Persisted profile team (`{}`): executor={} · advisor={} · arbitrator={}",
+            "Configured profile team (`{}`): executor={} [{}] · advisor={} · arbitrator={}",
             prof.name,
-            prof.executor.reference(),
+            exec_str,
+            if prof.executor.thinking.is_empty() {
+                "MEDIUM".to_owned()
+            } else {
+                prof.executor.thinking.to_ascii_uppercase()
+            },
             adv_str,
             arb_str
         ));
+        let drift_opt = if let Some(last_live) = live {
+            let last_exec_think = last_live
+                .roles
+                .iter()
+                .find(|r| r.role.eq_ignore_ascii_case("Executor"))
+                .map(|r| r.reasoning.as_str())
+                .unwrap_or("");
+            Some(
+                session.auto.detect_profile_drift_against(
+                    &last_live.executor,
+                    last_exec_think,
+                    (!last_live.advisor.eq_ignore_ascii_case("off")).then(|| {
+                        let base = last_live
+                            .advisor
+                            .split(" (")
+                            .next()
+                            .unwrap_or(&last_live.advisor);
+                        (base, "")
+                    }),
+                    (!last_live.arbitrator.eq_ignore_ascii_case("off"))
+                        .then_some((last_live.arbitrator.as_str(), "")),
+                ),
+            )
+        } else {
+            crate::session::most_recent_persisted_executor(
+                session.auto.agent_dir(),
+                session.auto.workspace_root(),
+            )
+            .map(|(persisted_exec, persisted_thinking)| {
+                session.auto.detect_profile_drift_against(
+                    &persisted_exec,
+                    &persisted_thinking,
+                    None,
+                    None,
+                )
+            })
+        };
+        if let Some(drift) = drift_opt
+            && drift.has_drift()
+        {
+            lines.push(format!(
+                "PROFILE DRIFT DETECTED (configured != last persisted session): {}",
+                drift.summary_line()
+            ));
+            for d in &drift.diffs {
+                lines.push(format!(
+                    "  {}: configured={} | last session effective={}",
+                    d.role, d.configured, d.effective
+                ));
+            }
+            lines.push(
+                "  Action: run `goshcoder auto profile reapply` before resuming, or run `/auto profile reapply --resume` inside `goshcoder -continue -auto=full`."
+                    .to_owned(),
+            );
+        }
     } else {
         lines.push(format!(
             "Configured default bindings (inactive): executor={} · advisor={} · arbitrator={}",
@@ -4255,16 +4515,25 @@ pub fn format_external_status(
     lines.push(format!("Decision engine: {}", ov.decision_engine));
     lines.push(format!("Context summarizer: {}", ov.summarizer));
     lines.push(format!(
-        "Counters: decisions task {}/{} · session {}/{} · audits={} (open findings={}, blocking={}) · hardening cycles={}",
+        "Counters: decisions task {}/{} · session {}/{} · audits={} unique (attempts={}, restarts={}, open findings={}, blocking={}) · hardening cycles={}",
         ov.decisions_task,
         ov.settings.decision.max_decisions_per_task,
         ov.decisions_session,
         ov.settings.decision.max_decisions_per_session,
         ov.audits_completed,
+        ov.audit_attempts,
+        ov.audit_restarts,
         ov.open_audit_findings,
         ov.blocking_audit_findings,
         ov.hardening_cycles,
     ));
+    let sched = session
+        .auto
+        .compute_live_audit_schedule(session.ralph.as_ref());
+    lines.push(format!("Next scheduled audit: {}", sched.summary));
+    if let Some(ref prev_reason) = sched.previous_audit_reason {
+        lines.push(format!("Previous audit reason: {prev_reason}"));
+    }
     lines.push(format!(
         "Persisted task metered expenditure (known total): ${:.5} (executor={}, advisor={}, arbitrator={}, Jev=${:.5}, summarizer=${:.5})",
         ov.total_metered_cost_usd,
@@ -4549,22 +4818,28 @@ const AUTO_HELP: &str = r#"Auto Mode commands:
   /auto                       Open interactive Auto Mode panel (or status in line mode)
   /auto on | off | manual     Enable Assisted Auto or return to Manual Mode
   /auto assisted | full       Switch between Assisted Auto and Full Auto
-  /auto status                Show Auto Mode phase, profile, roles, budgets, and checkpoints
+  /auto status                Show Auto Mode phase, profile, configured vs effective roles, audit schedule, and budgets
   /auto settings              Open interactive Auto Mode settings panel
-  /auto profiles [list|add|rm|export|import]
+  /auto profiles [list|add|rm|reapply|export|import]
                               Manage engineering profiles (supports --thinking, --advisor-thinking,
                               --arbitrator-thinking, --advisor-fallback, --allow-arbitrator-substitute)
+  /auto profile reapply [p] [--restart-audit] [--resume]
+                              Reload auto.json, validate provider/model/reasoning/auth, and safely reassign
+                              roles (preserves mission/budgets/Ralph; archives incomplete audit on auditor change)
+  /auto reload-profile [--restart-audit] [--resume]
+                              Alias for `/auto profile reapply`
   /auto rubric [list|add|rm]  Inspect or customize task classification rubric
   /auto history [n]           Show recent decision and transition history
   /auto explain [id]          Explain a structured decision from probabilities and policy
   /auto test [prompt]         Test Jev & summarizer connectivity, or dry-run a task prompt
   /auto shadow [n]            Shadow-evaluate historical session prompts without executing
-  /auto pause | resume        Pause or resume automatic transitions (also recovers 2.3.2 verified hardening)
+  /auto pause | resume [--reapply-profile]
+                              Pause or resume automatic transitions (also recovers 2.3.2 verified hardening)
   /auto approve | reject      Approve or reject a pending Assisted Auto recommendation
   /auto override <p|phase:X|clear>
                               Pin explicit user profile/phase override over Jev
   /auto audit [status|recover|submit <file.json>]
-                              Trigger an audit, inspect audit status, recover 2.3.1 state, or submit results
+                              Trigger an audit, inspect audit status/schedule, recover 2.3.1 state, or submit results
   /auto set <key> <value>     Set a global Auto Mode dotted setting
   /auto unset <key>           Remove a global Auto Mode dotted setting
   /auto reset [state|config]  Reset workspace lifecycle state or clear saved settings"#;
@@ -4596,6 +4871,8 @@ mod tests {
             pending_transition: None,
             context_rotations: 0,
             audits_completed: 0,
+            audit_attempts: 0,
+            audit_restarts: 0,
             open_audit_findings: 0,
             blocking_audit_findings: 0,
             suspected_audit_findings: 0,
@@ -4627,6 +4904,10 @@ mod tests {
             user_override_profile: None,
             user_override_phase: None,
             archived_sessions_count: 0,
+            by_model: std::collections::BTreeMap::new(),
+            has_unknown_metered_costs: false,
+            profile_drift: crate::auto_lifecycle::ProfileDriftReport::default(),
+            next_audit_schedule: crate::auto_lifecycle::NextAuditSchedule::default(),
         };
         assert!(
             sidebar_lines(&ov).is_empty(),
@@ -4736,7 +5017,31 @@ mod tests {
         ));
         assert!(matches!(
             dispatch_command(&prepared, "resume", true),
-            CommandOutcome::ResumeAuto
+            CommandOutcome::ResumeAuto {
+                reapply_profile: false
+            }
+        ));
+        assert!(matches!(
+            dispatch_command(&prepared, "resume --reapply-profile", true),
+            CommandOutcome::ResumeAuto {
+                reapply_profile: true
+            }
+        ));
+        assert!(matches!(
+            dispatch_command(&prepared, "profile reapply --restart-audit --resume", true),
+            CommandOutcome::ReapplyProfile {
+                profile: None,
+                restart_audit: true,
+                resume: true,
+            }
+        ));
+        assert!(matches!(
+            dispatch_command(&prepared, "reload-profile audit", true),
+            CommandOutcome::ReapplyProfile {
+                profile: Some(ref p),
+                restart_audit: false,
+                resume: false,
+            } if p == "audit"
         ));
         assert!(matches!(
             dispatch_command(&prepared, "off", true),

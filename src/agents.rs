@@ -48,7 +48,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -503,6 +503,9 @@ pub const ALLOWANCE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 pub struct AllowanceWindow {
     /// Short window label (e.g. `"5h"`, `"7d"`, `"window"`, `"weekly"`, `"requests"`, `"tokens"`).
     pub label: String,
+    /// Optional model-specific quota pool name (e.g. `"Opus"`, `"Sonnet"`) when
+    /// a provider reports separate per-model allowances alongside shared pools.
+    pub pool: Option<String>,
     /// Official percentage used in `0.0..=100.0`, when reported.
     pub used_percent: Option<f64>,
     /// Official percentage remaining in `0.0..=100.0`, when reported or directly derived from `used_percent`.
@@ -527,6 +530,7 @@ impl AllowanceWindow {
         let remaining = (100.0 - used).clamp(0.0, 100.0);
         Self {
             label: label.into(),
+            pool: None,
             used_percent: Some(used),
             remaining_percent: Some(remaining),
             resets_at,
@@ -545,6 +549,7 @@ impl AllowanceWindow {
         let used = (100.0 - remaining).clamp(0.0, 100.0);
         Self {
             label: label.into(),
+            pool: None,
             used_percent: Some(used),
             remaining_percent: Some(remaining),
             resets_at,
@@ -555,6 +560,14 @@ impl AllowanceWindow {
 
     pub fn with_resets_at_ms(mut self, resets_at_ms: Option<i64>) -> Self {
         self.resets_at_ms = resets_at_ms;
+        self
+    }
+
+    pub fn with_pool(mut self, pool: Option<String>) -> Self {
+        self.pool = pool.and_then(|p| {
+            let trimmed = p.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
         self
     }
 
@@ -739,6 +752,14 @@ pub fn now_epoch_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+static ALLOWANCE_GLOBAL_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Cheap lock-free monotonic counter incremented whenever any driven agent's
+/// cached allowance snapshot changes, letting the TUI redraw only on real updates.
+pub fn allowance_revision() -> u64 {
+    ALLOWANCE_GLOBAL_REVISION.load(Ordering::Acquire)
+}
+
 #[derive(Default)]
 struct AllowanceState {
     snapshot: Option<AllowanceSnapshot>,
@@ -768,6 +789,7 @@ impl AllowanceSlot {
         let mut guard = lock(&self.0);
         guard.snapshot = Some(snapshot);
         guard.revision = guard.revision.wrapping_add(1);
+        ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_if_unchanged(&self, expected_revision: u64, snapshot: AllowanceSnapshot) -> bool {
@@ -777,6 +799,7 @@ impl AllowanceSlot {
         }
         guard.snapshot = Some(snapshot);
         guard.revision = guard.revision.wrapping_add(1);
+        ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -784,13 +807,892 @@ impl AllowanceSlot {
         let mut guard = lock(&self.0);
         f(&mut guard.snapshot);
         guard.revision = guard.revision.wrapping_add(1);
+        ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
     }
 
     pub fn clear(&self) {
         let mut guard = lock(&self.0);
         guard.snapshot = None;
         guard.revision = guard.revision.wrapping_add(1);
+        ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Coding-agent model identity resolution (GoshCoder 2.3.4)
+
+static MODEL_IDENTITY_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Cheap lock-free monotonic counter incremented whenever any driven agent's
+/// verified runtime model identity, billing account type, or effort clamping
+/// updates. Lets the TUI redraw immediately on real changes without polling.
+pub fn model_identity_revision() -> u64 {
+    MODEL_IDENTITY_REVISION.load(Ordering::Acquire)
+}
+
+/// Signals that a driven agent's resolved model or billing identity changed.
+pub fn bump_model_identity_revision() {
+    MODEL_IDENTITY_REVISION.fetch_add(1, Ordering::Release);
+}
+
+/// Provenance of a coding agent's resolved underlying model identity.
+///
+/// Strictly distinguishes live runtime verification from official agent
+/// configuration and unverified generic aliases (`default`, `opus`, etc.).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ModelIdentitySource {
+    /// Confirmed directly from live agent runtime metadata / protocol frames
+    /// (`thread/start`, `turn/started`, Claude `system/init` / `assistant.message.model`,
+    /// Muse `session/start` / `session/modelChanged`, ACP `configOptions`).
+    VerifiedRuntime,
+    /// Discovered from the agent's official non-secret configuration or advertised
+    /// catalog default (`~/.codex/config.toml`, `~/.claude/settings.json`,
+    /// `~/.muse/settings.json`, official env vars, `model/list` default) before
+    /// a live turn confirms it.
+    ConfiguredAgent,
+    /// Explicit non-alias model identifier configured in GoshCoder, not yet
+    /// confirmed by a live runtime frame from the agent.
+    ConfiguredExplicit,
+    /// Generic alias (`default`, `opus`, `sonnet`, `haiku`, etc.) whose actual
+    /// underlying model could not be verified from either runtime metadata or
+    /// official agent configuration.
+    #[default]
+    Unverified,
+}
+
+impl ModelIdentitySource {
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::VerifiedRuntime)
+    }
+
+    /// Compact provenance tag appended to sidebar provider subtitles only when
+    /// runtime identity is not yet verified.
+    pub const fn compact_tag(self) -> Option<&'static str> {
+        match self {
+            Self::VerifiedRuntime => None,
+            Self::ConfiguredAgent | Self::ConfiguredExplicit => Some("cfg"),
+            Self::Unverified => Some("unverified"),
+        }
+    }
+
+    /// Descriptive label for expanded sidebar and CLI diagnostics.
+    pub const fn detail_label(self) -> &'static str {
+        match self {
+            Self::VerifiedRuntime => "verified runtime",
+            Self::ConfiguredAgent => "agent config (unverified at runtime)",
+            Self::ConfiguredExplicit => "configured model (unverified at runtime)",
+            Self::Unverified => "unverified (no runtime or config metadata)",
+        }
+    }
+}
+
+/// Resolved underlying model identity, billing detail, and effective reasoning
+/// effort for a coding agent target (e.g. `codex-cli/default` -> `gpt-6.3-astra`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedAgentIdentity {
+    /// Model identifier requested by GoshCoder (e.g. `"default"`, `"opus"`, `"muse-wonder-full-1.0"`).
+    pub requested_id: String,
+    /// Underlying concrete model ID when known (e.g. `"gpt-6.3-astra"`, `"claude-opus-5-5-20260915"`).
+    /// `None` when completely unverified — never fabricated or guessed.
+    pub resolved_id: Option<String>,
+    /// Official human display name reported by the agent (`displayName` / `label`), if any.
+    pub official_display_name: Option<String>,
+    /// Provenance distinguishing runtime-verified vs configured vs unverified identity.
+    pub source: ModelIdentitySource,
+    /// Official provider billing detail when known (e.g. `"ChatGPT subscription"`,
+    /// `"OpenAI API key"`), overriding generic `"Agent sign-in"` when verified.
+    pub billing_detail: Option<String>,
+    /// Effective reasoning effort reported by the agent or configured in its
+    /// official config (including provider-side clamping).
+    pub effective_effort: Option<String>,
+    /// If the provider clamped or ignored a requested reasoning level, records
+    /// the originally requested level so the UI can surface the clamping.
+    pub effort_clamped_from: Option<String>,
+}
+
+impl ResolvedAgentIdentity {
+    /// Human-readable short engineer/model name suitable for prominent display
+    /// in the Engineering Team sidebar and Provider Usage views.
+    ///
+    /// Never displays `"Default"` as a model name and never guesses version
+    /// numbers for unverified aliases.
+    pub fn display_model_name(&self) -> String {
+        if let Some(raw) = self
+            .resolved_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            return humanize_model_name(raw, self.official_display_name.as_deref());
+        }
+        let req = self.requested_id.trim();
+        if req.is_empty() || is_generic_default_id(req) {
+            return "Unverified model".to_owned();
+        }
+        humanize_model_name(req, self.official_display_name.as_deref())
+    }
+
+    /// Raw model identifier for expanded details and diagnostics.
+    pub fn effective_id_or_requested(&self) -> &str {
+        self.resolved_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| self.requested_id.trim())
+    }
+}
+
+/// Normalizes a requested model identifier into a canonical lookup key for
+/// runtime identity caches (`""` and `"default"` map to `"default"`).
+pub fn normalize_requested_model_key(requested: &str) -> String {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_MODEL) {
+        DEFAULT_MODEL.to_owned()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Returns true for generic catch-all model identifiers that carry no concrete
+/// model identity on their own.
+pub fn is_generic_default_id(model_id: &str) -> bool {
+    let low = model_id.trim().to_ascii_lowercase();
+    low.is_empty() || matches!(low.as_str(), "default" | "auto" | "latest")
+}
+
+/// Returns true for Claude Code / coding-agent short model aliases that resolve
+/// dynamically to concrete versioned models at runtime or via official config.
+pub fn is_model_alias(provider: &str, model_id: &str) -> bool {
+    let low = model_id.trim().to_ascii_lowercase();
+    if is_generic_default_id(&low) {
+        return true;
+    }
+    if provider.eq_ignore_ascii_case("claude-code") {
+        return matches!(
+            low.as_str(),
+            "opus" | "sonnet" | "haiku" | "opusplan" | "fable" | "best"
+        );
+    }
+    false
+}
+
+/// Converts a concrete provider/model identifier (and optional official display
+/// name) into a clean, compact engineer name without hardcoding any model
+/// versions or vendor release catalogs.
+///
+/// Examples:
+/// - `gpt-6.3-astra` -> `Astra 6.3`
+/// - `gpt-5.4` -> `GPT-5.4`
+/// - `gpt-5.4-mini` -> `GPT-5.4 Mini`
+/// - `claude-opus-5-5-20260915` -> `Opus 5.5`
+/// - `muse-wonder-full-1.0` -> `Wonder Full 1.0`
+/// - `muse-ember-1.1` -> `Ember 1.1`
+/// - `openrouter/google/gemini-neon` -> `Gemini Neon`
+/// - `typesafe/jev-1.14-20261014` -> `Jev 1.14`
+pub fn humanize_model_name(raw_id: &str, official_display: Option<&str>) -> String {
+    if let Some(display) = official_display.map(str::trim).filter(|s| !s.is_empty())
+        && !is_generic_default_id(display)
+        && !display.contains('/')
+        && display.contains(' ')
+        && !display.chars().all(|c| c.is_ascii_lowercase() || c == ' ')
+    {
+        let stripped = display
+            .strip_prefix("Claude ")
+            .or_else(|| display.strip_prefix("Muse "))
+            .unwrap_or(display)
+            .trim();
+        if !stripped.is_empty() {
+            return stripped.to_owned();
+        }
+    }
+
+    let raw = raw_id.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
+        return "Off".to_owned();
+    }
+    if is_generic_default_id(raw) {
+        return "Unverified model".to_owned();
+    }
+    // Strip leading provider path segments (`openrouter/google/gemini-neon` -> `gemini-neon`).
+    let tail = raw.rsplit('/').next().unwrap_or(raw);
+    if is_generic_default_id(tail) {
+        return "Unverified model".to_owned();
+    }
+    // Strip optional `:free` / `:thinking` / `@variant` suffixes when formatting short labels.
+    let base = tail.split(':').next().unwrap_or(tail);
+    let lower = base.to_ascii_lowercase();
+    // Strip trailing YYYYMMDD date stamps like `-20261014` or `-20260915`.
+    let cleaned = if let Some((prefix, suffix)) = lower.rsplit_once('-')
+        && suffix.len() == 8
+        && suffix.chars().all(|c| c.is_ascii_digit())
+    {
+        prefix
+    } else {
+        lower.as_str()
+    };
+    // Strip redundant vendor prefixes so distinctive model names take prominence.
+    let stripped = cleaned
+        .strip_prefix("claude-")
+        .or_else(|| cleaned.strip_prefix("muse-"))
+        .unwrap_or(cleaned);
+
+    let raw_tokens: Vec<&str> = stripped
+        .split(['-', '_'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    if raw_tokens.is_empty() {
+        return tail.to_owned();
+    }
+
+    // Merge adjacent short numeric version tokens (`5`, `5` -> `5.5`; `6`, `3` -> `6.3`).
+    let mut merged: Vec<String> = Vec::with_capacity(raw_tokens.len());
+    let mut i = 0;
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i];
+        if i + 1 < raw_tokens.len()
+            && tok.len() <= 2
+            && tok.chars().all(|c| c.is_ascii_digit())
+            && raw_tokens[i + 1].len() <= 2
+            && raw_tokens[i + 1].chars().all(|c| c.is_ascii_digit())
+        {
+            merged.push(format!("{tok}.{}", raw_tokens[i + 1]));
+            i += 2;
+            continue;
+        }
+        merged.push(tok.to_owned());
+        i += 1;
+    }
+
+    // Algorithmic GPT family formatting:
+    // - `gpt-<ver>-<codename>` where `<codename>` is a proper model name (not a
+    //   generic size/tier modifier like mini/nano/pro/turbo/preview/codex) promotes
+    //   the codename cleanly: e.g. `gpt-6.3-astra` -> `Astra 6.3`.
+    // - Standard GPT versions render cleanly as `GPT-5.4`, `GPT-5.4 Mini`, `GPT-5.3 Codex`.
+    if merged.first().map(String::as_str) == Some("gpt") && merged.len() >= 2 {
+        let ver = &merged[1];
+        let looks_like_version = ver.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if looks_like_version {
+            if merged.len() == 2 {
+                return format!("GPT-{ver}");
+            }
+            let third = merged[2].as_str();
+            let is_generic_modifier = matches!(
+                third,
+                "mini"
+                    | "nano"
+                    | "micro"
+                    | "turbo"
+                    | "pro"
+                    | "preview"
+                    | "latest"
+                    | "fast"
+                    | "lite"
+                    | "high"
+                    | "low"
+                    | "medium"
+                    | "max"
+                    | "codex"
+                    | "chat"
+                    | "realtime"
+                    | "audio"
+                    | "instruct"
+                    | "oss"
+                    | "spark"
+            ) || third.chars().next().is_some_and(|c| c.is_ascii_digit());
+            if !is_generic_modifier {
+                let mut out = vec![title_case_token(third), ver.clone()];
+                for extra in &merged[3..] {
+                    out.push(title_case_token(extra));
+                }
+                return out.join(" ");
+            }
+            let mut out = vec![format!("GPT-{ver}")];
+            for extra in &merged[2..] {
+                out.push(title_case_token(extra));
+            }
+            return out.join(" ");
+        }
+    }
+
+    merged
+        .iter()
+        .map(|tok| title_case_token(tok))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn title_case_token(tok: &str) -> String {
+    if tok.eq_ignore_ascii_case("gpt") {
+        return "GPT".to_owned();
+    }
+    if tok.eq_ignore_ascii_case("glm") {
+        return "GLM".to_owned();
+    }
+    // Preserve OpenAI reasoning family lowercase `o` (`o1`, `o3`, `o4`).
+    if tok.len() == 2 && tok.starts_with('o') && tok.as_bytes()[1].is_ascii_digit() {
+        return tok.to_owned();
+    }
+    let mut chars = tok.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Official non-secret agent configuration readers (never read credentials)
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CodexTomlConfig {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub billing_hint: Option<String>,
+}
+
+/// Parses non-secret model and reasoning settings from Codex's official
+/// `config.toml` (`model`, `model_reasoning_effort`, active `profile` ->
+/// `[profiles.<name>]`, and `forced_login_method` / `preferred_auth_method`).
+///
+/// Never reads credentials, tokens, or auth files.
+pub fn parse_codex_config_toml(content: &str) -> CodexTomlConfig {
+    let mut top_model: Option<String> = None;
+    let mut top_effort: Option<String> = None;
+    let mut top_profile: Option<String> = None;
+    let mut top_auth_method: Option<String> = None;
+    let mut profiles: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut current_section = String::new();
+
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+            current_section = line[1..line.len() - 1].trim().to_owned();
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().trim_matches('"').trim_matches('\'');
+        let Some(val) = parse_toml_string(raw_val.trim()) else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+        if current_section.is_empty() {
+            match key {
+                "model" => top_model = Some(val),
+                "model_reasoning_effort" => top_effort = Some(val),
+                "profile" => top_profile = Some(val),
+                "forced_login_method" | "preferred_auth_method" => top_auth_method = Some(val),
+                _ => {}
+            }
+        } else if let Some(rest) = current_section.strip_prefix("profiles.") {
+            let prof_name = rest.trim().trim_matches('"').trim_matches('\'').to_owned();
+            if !prof_name.is_empty() {
+                let entry = profiles.entry(prof_name).or_insert((None, None));
+                match key {
+                    "model" => entry.0 = Some(val),
+                    "model_reasoning_effort" => entry.1 = Some(val),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let (prof_model, prof_effort) = top_profile
+        .as_deref()
+        .and_then(|name| profiles.get(name))
+        .cloned()
+        .unwrap_or((None, None));
+    let billing_hint = top_auth_method.as_deref().and_then(|method| {
+        match method.trim().to_ascii_lowercase().as_str() {
+            "chatgpt" => Some("ChatGPT subscription".to_owned()),
+            "api" | "apikey" | "api_key" => Some("OpenAI API key".to_owned()),
+            _ => None,
+        }
+    });
+    CodexTomlConfig {
+        model: prof_model.or(top_model),
+        reasoning_effort: prof_effort.or(top_effort),
+        billing_hint,
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                match next {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out.trim().to_owned());
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return Some(trimmed[1..trimmed.len() - 1].trim().to_owned());
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClaudeSettingsConfig {
+    model: Option<String>,
+    default_opus: Option<String>,
+    default_sonnet: Option<String>,
+    default_haiku: Option<String>,
+    effort_level: Option<String>,
+}
+
+fn home_dir_from(lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|key| lookup(key).filter(|v| !v.trim().is_empty()))
+        .map(PathBuf::from)
+}
+
+fn read_small_text_file(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn read_codex_config(
+    cwd: Option<&Path>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> CodexTomlConfig {
+    let mut paths = Vec::new();
+    if let Some(codex_home) = lookup("CODEX_HOME").filter(|v| !v.trim().is_empty()) {
+        paths.push(PathBuf::from(codex_home.trim()).join("config.toml"));
+    } else if let Some(home) = home_dir_from(lookup) {
+        paths.push(home.join(".codex").join("config.toml"));
+    }
+    if let Some(dir) = cwd {
+        paths.push(dir.join(".codex").join("config.toml"));
+    }
+    let mut merged = CodexTomlConfig::default();
+    for path in paths {
+        if let Some(text) = read_small_text_file(&path) {
+            let parsed = parse_codex_config_toml(&text);
+            if parsed.model.is_some() {
+                merged.model = parsed.model;
+            }
+            if parsed.reasoning_effort.is_some() {
+                merged.reasoning_effort = parsed.reasoning_effort;
+            }
+            if parsed.billing_hint.is_some() {
+                merged.billing_hint = parsed.billing_hint;
+            }
+        }
+    }
+    merged
+}
+
+fn read_claude_config(
+    cwd: Option<&Path>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> ClaudeSettingsConfig {
+    let mut cfg = ClaudeSettingsConfig::default();
+    let mut paths = Vec::new();
+    if let Some(dir) = lookup("CLAUDE_CONFIG_DIR").filter(|v| !v.trim().is_empty()) {
+        paths.push(PathBuf::from(dir.trim()).join("settings.json"));
+    } else if let Some(home) = home_dir_from(lookup) {
+        paths.push(home.join(".claude").join("settings.json"));
+    }
+    if let Some(dir) = cwd {
+        paths.push(dir.join(".claude").join("settings.json"));
+        paths.push(dir.join(".claude").join("settings.local.json"));
+    }
+    for path in paths {
+        let Some(text) = read_small_text_file(&path) else {
+            continue;
+        };
+        let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(m) = root
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.model = Some(m.to_owned());
+        }
+        if let Some(e) = root
+            .get("effortLevel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.effort_level = Some(e.to_owned());
+        }
+        if let Some(Value::Object(env_obj)) = root.get("env") {
+            let env_str = |k: &str| {
+                env_obj
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            if let Some(m) = env_str("ANTHROPIC_MODEL") {
+                cfg.model = Some(m);
+            }
+            if let Some(m) = env_str("ANTHROPIC_DEFAULT_OPUS_MODEL") {
+                cfg.default_opus = Some(m);
+            }
+            if let Some(m) = env_str("ANTHROPIC_DEFAULT_SONNET_MODEL") {
+                cfg.default_sonnet = Some(m);
+            }
+            if let Some(m) = env_str("ANTHROPIC_DEFAULT_HAIKU_MODEL") {
+                cfg.default_haiku = Some(m);
+            }
+            if let Some(e) = env_str("CLAUDE_CODE_EFFORT_LEVEL") {
+                cfg.effort_level = Some(e);
+            }
+        }
+    }
+    // Process environment overrides settings files, matching Claude Code precedence.
+    let env_opt = |k: &str| {
+        lookup(k)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(m) = env_opt("ANTHROPIC_MODEL") {
+        cfg.model = Some(m);
+    }
+    if let Some(m) = env_opt("ANTHROPIC_DEFAULT_OPUS_MODEL") {
+        cfg.default_opus = Some(m);
+    }
+    if let Some(m) = env_opt("ANTHROPIC_DEFAULT_SONNET_MODEL") {
+        cfg.default_sonnet = Some(m);
+    }
+    if let Some(m) = env_opt("ANTHROPIC_DEFAULT_HAIKU_MODEL") {
+        cfg.default_haiku = Some(m);
+    }
+    if let Some(e) = env_opt("CLAUDE_CODE_EFFORT_LEVEL") {
+        cfg.effort_level = Some(e);
+    }
+    cfg
+}
+
+fn read_muse_config(cwd: Option<&Path>, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let mut paths = Vec::new();
+    if let Some(dir) = lookup("MUSE_HOME").filter(|v| !v.trim().is_empty()) {
+        paths.push(PathBuf::from(dir.trim()).join("settings.json"));
+    } else if let Some(home) = home_dir_from(lookup) {
+        paths.push(home.join(".config").join("muse").join("settings.json"));
+        paths.push(home.join(".muse").join("settings.json"));
+    }
+    if let Some(dir) = cwd {
+        paths.push(dir.join(".muse").join("settings.json"));
+    }
+    let mut model = None;
+    for path in paths {
+        let Some(text) = read_small_text_file(&path) else {
+            continue;
+        };
+        let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        for key in ["modelId", "model", "defaultModel", "default_model"] {
+            if let Some(m) = root
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_generic_default_id(s))
+            {
+                model = Some(m.to_owned());
+                break;
+            }
+        }
+    }
+    model
+}
+
+/// Resolves a coding agent's model identity from official non-secret agent
+/// configuration and environment variables (zero subprocesses, zero API calls,
+/// zero caching so callers with synthetic environments get immediate results).
+pub fn resolve_agent_model_identity_with_env(
+    provider: &str,
+    requested_model: &str,
+    cwd: Option<&Path>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> ResolvedAgentIdentity {
+    let prov = provider.trim().to_ascii_lowercase();
+    let req = requested_model.trim();
+    let requested_id = if req.is_empty() {
+        DEFAULT_MODEL.to_owned()
+    } else {
+        req.to_owned()
+    };
+
+    match prov.as_str() {
+        "codex-cli" => {
+            let cfg = read_codex_config(cwd, lookup);
+            if is_generic_default_id(&requested_id) {
+                if let Some(model) = cfg.model.filter(|m| !is_generic_default_id(m)) {
+                    return ResolvedAgentIdentity {
+                        requested_id,
+                        resolved_id: Some(model),
+                        official_display_name: None,
+                        source: ModelIdentitySource::ConfiguredAgent,
+                        billing_detail: cfg.billing_hint,
+                        effective_effort: cfg.reasoning_effort,
+                        effort_clamped_from: None,
+                    };
+                }
+                return ResolvedAgentIdentity {
+                    requested_id,
+                    resolved_id: None,
+                    official_display_name: None,
+                    source: ModelIdentitySource::Unverified,
+                    billing_detail: cfg.billing_hint,
+                    effective_effort: cfg.reasoning_effort,
+                    effort_clamped_from: None,
+                };
+            }
+            ResolvedAgentIdentity {
+                requested_id: requested_id.clone(),
+                resolved_id: Some(requested_id),
+                official_display_name: None,
+                source: ModelIdentitySource::ConfiguredExplicit,
+                billing_detail: cfg.billing_hint,
+                effective_effort: cfg.reasoning_effort,
+                effort_clamped_from: None,
+            }
+        }
+        "claude-code" => {
+            let cfg = read_claude_config(cwd, lookup);
+            let resolve_alias = |alias: &str| -> Option<String> {
+                match alias.trim().to_ascii_lowercase().as_str() {
+                    "opus" | "opusplan" => cfg.default_opus.clone(),
+                    "sonnet" => cfg.default_sonnet.clone(),
+                    "haiku" => cfg.default_haiku.clone(),
+                    _ => None,
+                }
+            };
+            if is_generic_default_id(&requested_id) {
+                if let Some(configured) = cfg.model.clone() {
+                    let concrete = if is_model_alias("claude-code", &configured) {
+                        resolve_alias(&configured)
+                    } else {
+                        Some(configured.clone())
+                    };
+                    if let Some(model) = concrete.filter(|m| !is_generic_default_id(m)) {
+                        return ResolvedAgentIdentity {
+                            requested_id,
+                            resolved_id: Some(model),
+                            official_display_name: None,
+                            source: ModelIdentitySource::ConfiguredAgent,
+                            billing_detail: None,
+                            effective_effort: cfg.effort_level,
+                            effort_clamped_from: None,
+                        };
+                    }
+                    // Settings explicitly points to an alias (e.g. `"opus"`), but no
+                    // pinned version env var is set -> surface the alias honestly as unverified.
+                    return ResolvedAgentIdentity {
+                        requested_id: configured,
+                        resolved_id: None,
+                        official_display_name: None,
+                        source: ModelIdentitySource::Unverified,
+                        billing_detail: None,
+                        effective_effort: cfg.effort_level,
+                        effort_clamped_from: None,
+                    };
+                }
+                return ResolvedAgentIdentity {
+                    requested_id,
+                    resolved_id: None,
+                    official_display_name: None,
+                    source: ModelIdentitySource::Unverified,
+                    billing_detail: None,
+                    effective_effort: cfg.effort_level,
+                    effort_clamped_from: None,
+                };
+            }
+            if is_model_alias("claude-code", &requested_id) {
+                if let Some(pinned) = resolve_alias(&requested_id) {
+                    return ResolvedAgentIdentity {
+                        requested_id,
+                        resolved_id: Some(pinned),
+                        official_display_name: None,
+                        source: ModelIdentitySource::ConfiguredAgent,
+                        billing_detail: None,
+                        effective_effort: cfg.effort_level,
+                        effort_clamped_from: None,
+                    };
+                }
+                return ResolvedAgentIdentity {
+                    requested_id,
+                    resolved_id: None,
+                    official_display_name: None,
+                    source: ModelIdentitySource::Unverified,
+                    billing_detail: None,
+                    effective_effort: cfg.effort_level,
+                    effort_clamped_from: None,
+                };
+            }
+            ResolvedAgentIdentity {
+                requested_id: requested_id.clone(),
+                resolved_id: Some(requested_id),
+                official_display_name: None,
+                source: ModelIdentitySource::ConfiguredExplicit,
+                billing_detail: None,
+                effective_effort: cfg.effort_level,
+                effort_clamped_from: None,
+            }
+        }
+        "muse-code" => {
+            if is_generic_default_id(&requested_id) {
+                if let Some(model) = read_muse_config(cwd, lookup) {
+                    return ResolvedAgentIdentity {
+                        requested_id,
+                        resolved_id: Some(model),
+                        official_display_name: None,
+                        source: ModelIdentitySource::ConfiguredAgent,
+                        billing_detail: None,
+                        effective_effort: None,
+                        effort_clamped_from: None,
+                    };
+                }
+                return ResolvedAgentIdentity {
+                    requested_id,
+                    resolved_id: None,
+                    official_display_name: None,
+                    source: ModelIdentitySource::Unverified,
+                    billing_detail: None,
+                    effective_effort: None,
+                    effort_clamped_from: None,
+                };
+            }
+            ResolvedAgentIdentity {
+                requested_id: requested_id.clone(),
+                resolved_id: Some(requested_id),
+                official_display_name: None,
+                source: ModelIdentitySource::ConfiguredExplicit,
+                billing_detail: None,
+                effective_effort: None,
+                effort_clamped_from: None,
+            }
+        }
+        _ => {
+            if is_generic_default_id(&requested_id) {
+                ResolvedAgentIdentity {
+                    requested_id,
+                    resolved_id: None,
+                    official_display_name: None,
+                    source: ModelIdentitySource::Unverified,
+                    billing_detail: None,
+                    effective_effort: None,
+                    effort_clamped_from: None,
+                }
+            } else {
+                ResolvedAgentIdentity {
+                    requested_id: requested_id.clone(),
+                    resolved_id: Some(requested_id),
+                    official_display_name: None,
+                    source: ModelIdentitySource::ConfiguredExplicit,
+                    billing_detail: None,
+                    effective_effort: None,
+                    effort_clamped_from: None,
+                }
+            }
+        }
+    }
+}
+
+/// Short-TTL cache for live TUI config resolution so 30 FPS rendering never
+/// hammers the filesystem while still detecting external config file edits
+/// automatically within ~1 second.
+struct ConfigIdentityCache {
+    entries: BTreeMap<(String, String, PathBuf), (Instant, ResolvedAgentIdentity)>,
+}
+
+const CONFIG_IDENTITY_TTL: Duration = Duration::from_secs(1);
+const MAX_CONFIG_IDENTITY_ENTRIES: usize = 64;
+
+fn config_identity_cache() -> &'static Mutex<ConfigIdentityCache> {
+    static CACHE: OnceLock<Mutex<ConfigIdentityCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ConfigIdentityCache {
+            entries: BTreeMap::new(),
+        })
+    })
+}
+
+/// Resolves a coding agent's model identity from official non-secret agent
+/// configuration and the live process environment, bounded by a 1-second TTL
+/// cache so UI rendering stays allocation-light while automatically picking up
+/// external configuration edits.
+pub fn resolve_agent_model_identity(
+    provider: &str,
+    requested_model: &str,
+    cwd: Option<&Path>,
+) -> ResolvedAgentIdentity {
+    let key = (
+        provider.trim().to_ascii_lowercase(),
+        requested_model.trim().to_owned(),
+        cwd.map(Path::to_path_buf).unwrap_or_default(),
+    );
+    let now = Instant::now();
+    {
+        let cache = lock(config_identity_cache());
+        if let Some((at, cached)) = cache.entries.get(&key)
+            && now.saturating_duration_since(*at) < CONFIG_IDENTITY_TTL
+        {
+            return cached.clone();
+        }
+    }
+    let resolved = resolve_agent_model_identity_with_env(provider, requested_model, cwd, &|k| {
+        std::env::var(k).ok()
+    });
+    let mut cache = lock(config_identity_cache());
+    if cache.entries.len() >= MAX_CONFIG_IDENTITY_ENTRIES && !cache.entries.contains_key(&key) {
+        cache.entries.clear();
+    }
+    cache.entries.insert(key, (now, resolved.clone()));
+    resolved
 }
 
 /// Active context occupancy as reported by a coding agent, distinct from
@@ -1001,6 +1903,17 @@ pub trait Driver: Send + Sync {
     }
     /// Clears cached allowance state (for example on account or auth change).
     fn clear_allowance(&self) {}
+    /// Resolves the actual underlying model identity, official billing detail,
+    /// and effective reasoning effort for `requested_model` using verified
+    /// runtime metadata or official non-secret agent configuration. Must never
+    /// block, spawn a subprocess, or make a billable inference request.
+    fn resolve_model_identity(
+        &self,
+        requested_model: &str,
+        cwd: Option<&Path>,
+    ) -> ResolvedAgentIdentity {
+        resolve_agent_model_identity(self.provider(), requested_model, cwd)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1939,6 +2852,21 @@ impl Bridge {
 
     pub fn drivers(&self) -> &[Arc<dyn Driver>] {
         &self.drivers
+    }
+
+    /// Resolves the actual underlying model identity, official billing detail,
+    /// and effective reasoning effort for a coding-agent target using live
+    /// runtime metadata when available, else official non-secret agent config.
+    pub fn resolve_model_identity(
+        &self,
+        provider: &str,
+        requested_model: &str,
+    ) -> ResolvedAgentIdentity {
+        let cwd = lock(&self.workspace).clone();
+        if let Some(driver) = self.driver(provider) {
+            return driver.resolve_model_identity(requested_model, cwd.as_deref());
+        }
+        resolve_agent_model_identity(provider, requested_model, cwd.as_deref())
     }
 
     /// Who answers what agents ask. `None` declines everything.
@@ -7415,5 +8343,207 @@ mod tests {
         slot.update(|guard| *guard = Some(snap(0.0)));
         assert!(!slot.set_if_unchanged(rev_before_update, snap(50.0)));
         assert_eq!(slot.get().unwrap().windows[0].remaining_percent, Some(0.0));
+    }
+
+    #[test]
+    fn humanize_model_name_handles_arbitrary_model_ids_without_hardcoding_versions() {
+        assert_eq!(humanize_model_name("gpt-6.3-astra", None), "Astra 6.3");
+        assert_eq!(
+            humanize_model_name("openai/gpt-6.3-astra", None),
+            "Astra 6.3"
+        );
+        assert_eq!(
+            humanize_model_name("gpt-7.2-nova-pro", None),
+            "Nova 7.2 Pro"
+        );
+        assert_eq!(humanize_model_name("gpt-5.4", None), "GPT-5.4");
+        assert_eq!(humanize_model_name("gpt-5.4-mini", None), "GPT-5.4 Mini");
+        assert_eq!(humanize_model_name("gpt-5.3-codex", None), "GPT-5.3 Codex");
+        assert_eq!(
+            humanize_model_name("claude-opus-5-5-20260915", None),
+            "Opus 5.5"
+        );
+        assert_eq!(
+            humanize_model_name("anthropic/claude-opus-5-5", None),
+            "Opus 5.5"
+        );
+        assert_eq!(
+            humanize_model_name("anthropic/claude-haiku-5-5", None),
+            "Haiku 5.5"
+        );
+        assert_eq!(
+            humanize_model_name("muse-wonder-full-1.0", None),
+            "Wonder Full 1.0"
+        );
+        assert_eq!(humanize_model_name("muse-ember-1.1", None), "Ember 1.1");
+        assert_eq!(
+            humanize_model_name("google/gemini-neon", None),
+            "Gemini Neon"
+        );
+        assert_eq!(humanize_model_name("typesafe/jev-1.14", None), "Jev 1.14");
+        assert_eq!(humanize_model_name("default", None), "Unverified model");
+        assert_eq!(
+            humanize_model_name("codex-cli/default", None),
+            "Unverified model"
+        );
+        assert_eq!(humanize_model_name("o3-mini", None), "o3 Mini");
+    }
+
+    #[test]
+    fn codex_claude_and_muse_config_resolution_detects_models_aliases_changes_and_missing_metadata()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "goshcoder-ident-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let codex_home = root.join("codex-home");
+        let claude_home = root.join("claude-home");
+        let muse_home = root.join("muse-home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&claude_home).unwrap();
+        std::fs::create_dir_all(&muse_home).unwrap();
+        std::fs::create_dir_all(ws.join(".codex")).unwrap();
+
+        // 1. Codex missing config.toml -> Unverified (never guessed or hardcoded!).
+        let env_missing = |k: &str| match k {
+            "CODEX_HOME" => Some(codex_home.to_string_lossy().into_owned()),
+            "HOME" => Some(root.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let unv =
+            resolve_agent_model_identity_with_env("codex-cli", "default", Some(&ws), &env_missing);
+        assert_eq!(unv.source, ModelIdentitySource::Unverified);
+        assert_eq!(unv.resolved_id, None);
+        assert_eq!(unv.display_model_name(), "Unverified model");
+
+        // 2. Codex config.toml with top-level model + active profile + forced_login_method.
+        std::fs::write(
+            codex_home.join("config.toml"),
+            r#"
+# User Codex config
+model = "gpt-5.4"
+model_reasoning_effort = "high"
+forced_login_method = "chatgpt"
+profile = "engineering"
+
+[profiles.engineering]
+model = "gpt-6.3-astra"
+model_reasoning_effort = "xhigh"
+"#,
+        )
+        .unwrap();
+        let resolved_codex =
+            resolve_agent_model_identity_with_env("codex-cli", "default", Some(&ws), &env_missing);
+        assert_eq!(resolved_codex.source, ModelIdentitySource::ConfiguredAgent);
+        assert_eq!(resolved_codex.resolved_id.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(resolved_codex.display_model_name(), "Astra 6.3");
+        assert_eq!(resolved_codex.effective_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            resolved_codex.billing_detail.as_deref(),
+            Some("ChatGPT subscription")
+        );
+
+        // 3. Project-local .codex/config.toml overrides global model without manual display-name edits.
+        std::fs::write(
+            ws.join(".codex/config.toml"),
+            "model = \"gpt-7.0-aurora\"\nmodel_reasoning_effort = \"max\"\n",
+        )
+        .unwrap();
+        let overridden =
+            resolve_agent_model_identity_with_env("codex-cli", "default", Some(&ws), &env_missing);
+        assert_eq!(overridden.resolved_id.as_deref(), Some("gpt-7.0-aurora"));
+        assert_eq!(overridden.display_model_name(), "Aurora 7.0");
+        assert_eq!(overridden.effective_effort.as_deref(), Some("max"));
+        let _ = std::fs::remove_file(ws.join(".codex/config.toml"));
+
+        // 4. Claude Code: alias `opus` without pinned env is honestly Unverified (never guessed as 5.5).
+        let env_claude_bare = |k: &str| match k {
+            "CLAUDE_CONFIG_DIR" => Some(claude_home.to_string_lossy().into_owned()),
+            "HOME" => Some(root.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let opus_unv = resolve_agent_model_identity_with_env(
+            "claude-code",
+            "opus",
+            Some(&ws),
+            &env_claude_bare,
+        );
+        assert_eq!(opus_unv.source, ModelIdentitySource::Unverified);
+        assert_eq!(opus_unv.resolved_id, None);
+        assert_eq!(opus_unv.display_model_name(), "Opus");
+
+        // 5. Claude Code: pinning ANTHROPIC_DEFAULT_OPUS_MODEL resolves alias `opus` cleanly.
+        let env_claude_pinned = |k: &str| match k {
+            "CLAUDE_CONFIG_DIR" => Some(claude_home.to_string_lossy().into_owned()),
+            "ANTHROPIC_DEFAULT_OPUS_MODEL" => Some("claude-opus-5-5-20260915".to_owned()),
+            "CLAUDE_CODE_EFFORT_LEVEL" => Some("xhigh".to_owned()),
+            "HOME" => Some(root.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let opus_cfg = resolve_agent_model_identity_with_env(
+            "claude-code",
+            "opus",
+            Some(&ws),
+            &env_claude_pinned,
+        );
+        assert_eq!(opus_cfg.source, ModelIdentitySource::ConfiguredAgent);
+        assert_eq!(
+            opus_cfg.resolved_id.as_deref(),
+            Some("claude-opus-5-5-20260915")
+        );
+        assert_eq!(opus_cfg.display_model_name(), "Opus 5.5");
+        assert_eq!(opus_cfg.effective_effort.as_deref(), Some("xhigh"));
+
+        // 6. Claude Code: settings.json concrete model resolves `default` and updates when edited.
+        std::fs::write(
+            claude_home.join("settings.json"),
+            r#"{"model": "claude-sonnet-4-6", "effortLevel": "high"}"#,
+        )
+        .unwrap();
+        let claude_def = resolve_agent_model_identity_with_env(
+            "claude-code",
+            "default",
+            Some(&ws),
+            &env_claude_bare,
+        );
+        assert_eq!(claude_def.source, ModelIdentitySource::ConfiguredAgent);
+        assert_eq!(claude_def.resolved_id.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(claude_def.display_model_name(), "Sonnet 4.6");
+
+        // 7. Muse Code: settings.json resolves `default`; explicit model stays ConfiguredExplicit.
+        let env_muse = |k: &str| match k {
+            "MUSE_HOME" => Some(muse_home.to_string_lossy().into_owned()),
+            "HOME" => Some(root.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let muse_unv =
+            resolve_agent_model_identity_with_env("muse-code", "default", Some(&ws), &env_muse);
+        assert_eq!(muse_unv.source, ModelIdentitySource::Unverified);
+        std::fs::write(
+            muse_home.join("settings.json"),
+            r#"{"modelId": "muse-wonder-full-1.0"}"#,
+        )
+        .unwrap();
+        let muse_cfg =
+            resolve_agent_model_identity_with_env("muse-code", "default", Some(&ws), &env_muse);
+        assert_eq!(muse_cfg.source, ModelIdentitySource::ConfiguredAgent);
+        assert_eq!(
+            muse_cfg.resolved_id.as_deref(),
+            Some("muse-wonder-full-1.0")
+        );
+        assert_eq!(muse_cfg.display_model_name(), "Wonder Full 1.0");
+
+        let muse_exp = resolve_agent_model_identity_with_env(
+            "muse-code",
+            "muse-ember-1.1",
+            Some(&ws),
+            &env_muse,
+        );
+        assert_eq!(muse_exp.source, ModelIdentitySource::ConfiguredExplicit);
+        assert_eq!(muse_exp.display_model_name(), "Ember 1.1");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

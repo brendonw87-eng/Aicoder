@@ -111,6 +111,35 @@ pub struct RoleUsageCounter {
     pub is_subscription_or_agent: bool,
 }
 
+/// Maximum distinct `(provider, model)` keys retained in [`BudgetSnapshot::by_model`]
+/// so long-running sessions never grow memory unboundedly.
+pub const MAX_TRACKED_BUDGET_MODELS: usize = 128;
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Accumulated metered API usage for one `(provider, model)` across all
+/// engineering roles in the active task. Subscription/coding-agent sessions are
+/// never added here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelUsageCounter {
+    pub provider: String,
+    pub model: String,
+    pub calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Known metered API expenditure in USD across all roles using this model.
+    pub metered_cost_usd: f64,
+    /// Number of metered calls to this model where reliable pricing/cost was unavailable.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub unknown_cost_calls: u32,
+    /// Engineering roles that invoked this model during the task (bounded set).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+}
+
 /// Machine-recorded usage and budget snapshot across all roles.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -122,9 +151,96 @@ pub struct BudgetSnapshot {
     pub summarizer: RoleUsageCounter,
     pub specialist: RoleUsageCounter,
     pub audits: RoleUsageCounter,
+    /// Metered expenditure broken down by canonical `provider/model` key across
+    /// all engineering roles so role changes never double-count or lose spend.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_model: BTreeMap<String, ModelUsageCounter>,
+    /// True when any metered API call in this task lacked reliable cost data.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_unknown_metered_costs: bool,
 }
 
 impl BudgetSnapshot {
+    /// Canonical key used for per-model metered aggregation.
+    pub fn model_key(provider: &str, model: &str) -> String {
+        let p = provider.trim().to_ascii_lowercase();
+        let m = model.trim();
+        let m_stripped = m.strip_prefix(&format!("{p}/")).unwrap_or(m).trim();
+        if p.is_empty() {
+            m_stripped.to_owned()
+        } else {
+            format!("{p}/{m_stripped}")
+        }
+    }
+
+    /// Records metered API usage for `(provider, model)` in `by_model` (bounded
+    /// to [`MAX_TRACKED_BUDGET_MODELS`] entries) without ever double-counting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_model_usage(
+        &mut self,
+        provider: &str,
+        model: &str,
+        role: &str,
+        calls: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+        unknown_cost_calls: u32,
+    ) {
+        let provider_norm = provider.trim().to_ascii_lowercase();
+        let model_raw = model.trim();
+        let model_norm = model_raw
+            .strip_prefix(&format!("{provider_norm}/"))
+            .unwrap_or(model_raw)
+            .trim();
+        if provider_norm.is_empty() && model_norm.is_empty() {
+            return;
+        }
+        let mut key = Self::model_key(&provider_norm, model_norm);
+        let overflow =
+            !self.by_model.contains_key(&key) && self.by_model.len() >= MAX_TRACKED_BUDGET_MODELS;
+        if overflow {
+            key = if provider_norm.is_empty() {
+                "other/overflow".to_owned()
+            } else {
+                format!("{provider_norm}/other")
+            };
+        }
+        let entry = self
+            .by_model
+            .entry(key)
+            .or_insert_with(|| ModelUsageCounter {
+                provider: if provider_norm.is_empty() {
+                    "other".to_owned()
+                } else {
+                    provider_norm.clone()
+                },
+                model: if overflow {
+                    "other".to_owned()
+                } else {
+                    model_norm.to_owned()
+                },
+                ..ModelUsageCounter::default()
+            });
+        entry.calls = entry.calls.saturating_add(calls);
+        entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+        if cost_usd.is_finite() && cost_usd > 0.0 {
+            entry.metered_cost_usd += cost_usd;
+        }
+        if unknown_cost_calls > 0 {
+            entry.unknown_cost_calls = entry.unknown_cost_calls.saturating_add(unknown_cost_calls);
+            self.has_unknown_metered_costs = true;
+        }
+        let role_trim = role.trim();
+        if !role_trim.is_empty()
+            && entry.roles.len() < 8
+            && !entry.roles.iter().any(|r| r == role_trim)
+        {
+            entry.roles.push(role_trim.to_owned());
+        }
+    }
+
     pub fn total_metered_cost_usd(&self) -> f64 {
         self.executor.metered_cost_usd
             + self.advisor.metered_cost_usd

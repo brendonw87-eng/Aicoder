@@ -1221,14 +1221,32 @@ pub struct AuditPolicy {
     pub every_n_ralph_iterations: u64,
     /// Trigger an independent audit after this many elapsed development minutes (0 = off).
     pub every_n_minutes: u64,
-    /// Trigger when at least this many verified changed files accumulate (0 = off).
+    /// Trigger when at least this many verified substantive code files changed since
+    /// the last completed audit/hardening checkpoint (0 = off).
     pub min_verified_changed_files: usize,
+    /// Minimum substantive development turns required between routine independent audits
+    /// (bypassed only by critical findings or explicit user requests).
+    #[serde(default = "default_min_development_turns_between_audits")]
+    pub min_development_turns_between_audits: u32,
+    /// Minimum elapsed development minutes required between routine independent audits
+    /// after a prior audit/hardening cycle (bypassed only by critical findings or explicit
+    /// user requests). 0 disables the time-based cooldown.
+    #[serde(default = "default_min_development_minutes_between_audits")]
+    pub min_development_minutes_between_audits: u64,
     pub on_major_milestone: bool,
     pub on_release_readiness: bool,
     pub two_stage_independent: bool,
     pub suspend_feature_development: bool,
     pub max_audits_per_task: u32,
     pub max_hardening_cycles: u32,
+}
+
+fn default_min_development_turns_between_audits() -> u32 {
+    4
+}
+
+fn default_min_development_minutes_between_audits() -> u64 {
+    30
 }
 
 impl Default for AuditPolicy {
@@ -1241,6 +1259,9 @@ impl Default for AuditPolicy {
             every_n_ralph_iterations: 10,
             every_n_minutes: 0,
             min_verified_changed_files: 6,
+            min_development_turns_between_audits: default_min_development_turns_between_audits(),
+            min_development_minutes_between_audits: default_min_development_minutes_between_audits(
+            ),
             on_major_milestone: true,
             on_release_readiness: true,
             two_stage_independent: true,
@@ -1268,8 +1289,64 @@ impl AuditPolicy {
             .as_deref()
             .map(sanitize_profile_name)
             .filter(|s| !s.is_empty());
+        self.min_development_turns_between_audits =
+            self.min_development_turns_between_audits.min(500);
+        self.min_development_minutes_between_audits =
+            self.min_development_minutes_between_audits.min(1_440);
         self.max_audits_per_task = self.max_audits_per_task.min(50);
         self.max_hardening_cycles = self.max_hardening_cycles.min(20);
+        self
+    }
+}
+
+/// Configurable provider rate-limit recovery policy with bounded backoff,
+/// `Retry-After` respect, visible countdowns, and strict billing isolation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RateLimitRecoveryPolicy {
+    pub enabled: bool,
+    /// Maximum bounded retry attempts on temporary provider rate limits / overloads.
+    pub max_retries: u32,
+    /// Initial exponential backoff delay in seconds when no `Retry-After` hint is present.
+    pub initial_backoff_seconds: u64,
+    /// Maximum delay in seconds for any single backoff wait.
+    pub max_backoff_seconds: u64,
+    /// Honor official `Retry-After` / `Retry-After-Ms` headers and provider reset hints
+    /// (clamped to `max_backoff_seconds`).
+    pub respect_retry_after: bool,
+    /// Maximum cumulative wait time in seconds across retries of a single turn.
+    pub max_total_wait_seconds: u64,
+    /// Automatically continue the interrupted turn on the same provider after waiting.
+    pub auto_continue_after_wait: bool,
+    /// Never silently fall back to a previous provider or metered API billing when rate-limited.
+    pub never_fallback_to_metered: bool,
+}
+
+impl Default for RateLimitRecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: 6,
+            initial_backoff_seconds: 5,
+            max_backoff_seconds: 300,
+            respect_retry_after: true,
+            max_total_wait_seconds: 900,
+            auto_continue_after_wait: true,
+            never_fallback_to_metered: true,
+        }
+    }
+}
+
+impl RateLimitRecoveryPolicy {
+    pub fn sanitized(mut self) -> Self {
+        self.max_retries = self.max_retries.min(20);
+        self.initial_backoff_seconds = self.initial_backoff_seconds.clamp(1, 300);
+        self.max_backoff_seconds = self
+            .max_backoff_seconds
+            .clamp(self.initial_backoff_seconds, 1_800);
+        self.max_total_wait_seconds = self
+            .max_total_wait_seconds
+            .clamp(self.max_backoff_seconds, 7_200);
         self
     }
 }
@@ -1360,6 +1437,10 @@ pub struct AutoSettings {
     pub audit: AuditPolicy,
     pub escalation: EscalationPolicy,
     pub budgets: BudgetPolicy,
+    /// Configurable provider rate-limit recovery policy (bounded backoff, Retry-After,
+    /// visible countdowns, and safe same-provider continuation).
+    #[serde(default)]
+    pub rate_limit_recovery: RateLimitRecoveryPolicy,
     /// Optional default profile name when a task starts and no specific rule matches.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
@@ -1396,6 +1477,7 @@ impl Default for AutoSettings {
             audit: AuditPolicy::default(),
             escalation: EscalationPolicy::default(),
             budgets: BudgetPolicy::default(),
+            rate_limit_recovery: RateLimitRecoveryPolicy::default(),
             default_profile: None,
             non_interactive: false,
             background_max_wait_seconds: default_background_max_wait_seconds(),
@@ -1428,6 +1510,7 @@ impl AutoSettings {
         self.audit = self.audit.sanitized();
         self.escalation = self.escalation.sanitized();
         self.budgets = self.budgets.sanitized();
+        self.rate_limit_recovery = self.rate_limit_recovery.sanitized();
         self.background_max_wait_seconds = self.background_max_wait_seconds.clamp(10, 86_400);
         self.max_hardening_continuation_turns = self.max_hardening_continuation_turns.clamp(1, 200);
         self.default_profile = self

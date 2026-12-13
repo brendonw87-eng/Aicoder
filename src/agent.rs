@@ -23,6 +23,19 @@ use crate::{llm, stream};
 
 pub type Result<T> = std::result::Result<T, AgentError>;
 
+/// Per-`(provider, model, api)` usage increment collected from assistant messages.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AssistantModelUsageDelta {
+    pub provider: String,
+    pub model: String,
+    pub api: String,
+    pub calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub unknown_cost_calls: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AgentError {
     Busy,
@@ -963,6 +976,63 @@ impl Agent {
             }
         }
         (tokens, cost, has_unknown)
+    }
+
+    /// Current transcript message count, used to advance watermarks after
+    /// in-place compaction without cloning `Vec<llm::Message>`.
+    pub fn message_count(&self) -> usize {
+        lock(&self.inner.state).messages.len()
+    }
+
+    /// Returns per-`(provider, model, api)` usage deltas across all assistant
+    /// messages at or after `start_index` without cloning the transcript.
+    pub fn assistant_model_usage_since(
+        &self,
+        start_index: usize,
+    ) -> (Vec<AssistantModelUsageDelta>, usize) {
+        let state = lock(&self.inner.state);
+        let total_msgs = state.messages.len();
+        let from = start_index.min(total_msgs);
+        let mut grouped: BTreeMap<(String, String, String), AssistantModelUsageDelta> =
+            BTreeMap::new();
+        for msg in &state.messages[from..] {
+            if let llm::Message::Assistant(a) = msg {
+                let in_tok = a
+                    .usage
+                    .input
+                    .saturating_add(a.usage.cache_read)
+                    .saturating_add(a.usage.cache_write);
+                let out_tok = a.usage.output;
+                let msg_tokens = in_tok.saturating_add(out_tok);
+                let cost = if a.usage.cost.total.is_finite() && a.usage.cost.total > 0.0 {
+                    a.usage.cost.total
+                } else {
+                    0.0
+                };
+                let unknown = u32::from(
+                    cost == 0.0 && msg_tokens > 0 && !crate::agents::is_agent_api(&a.api),
+                );
+                let key = (a.provider.clone(), a.model.clone(), a.api.clone());
+                let entry = grouped
+                    .entry(key)
+                    .or_insert_with(|| AssistantModelUsageDelta {
+                        provider: a.provider.clone(),
+                        model: a.model.clone(),
+                        api: a.api.clone(),
+                        calls: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_usd: 0.0,
+                        unknown_cost_calls: 0,
+                    });
+                entry.calls = entry.calls.saturating_add(1);
+                entry.input_tokens = entry.input_tokens.saturating_add(in_tok);
+                entry.output_tokens = entry.output_tokens.saturating_add(out_tok);
+                entry.cost_usd += cost;
+                entry.unknown_cost_calls = entry.unknown_cost_calls.saturating_add(unknown);
+            }
+        }
+        (grouped.into_values().collect(), total_msgs)
     }
 
     /// Brings `snapshot` up to date with the agent. [`Self::state`] copies

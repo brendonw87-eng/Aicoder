@@ -14,12 +14,31 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{agent, compaction, llm, session::SessionNoticeSender, stream};
 
-/// pi's `settings.retry` defaults: three attempts, 2 s doubling.
+/// Post-run retry and rate-limit recovery policy.
+///
+/// Defaults preserve pi's `settings.retry` (3 retries, 2 s doubling capped at 60 s).
+/// Auto Mode installs [`RetryPolicy::from_rate_limit_policy`] from `auto.json`'s
+/// `rateLimitRecovery` settings with `Retry-After` respect, bounded cumulative wait,
+/// visible countdowns, and strict same-provider continuation (never falling back to
+/// another provider or metered billing).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RetryPolicy {
     pub enabled: bool,
     pub max_retries: u32,
     pub base_delay: Duration,
+    /// Upper bound on any single backoff sleep.
+    pub max_delay: Duration,
+    /// Whether to honor provider `Retry-After` headers / reset hints (clamped to `max_delay`).
+    pub respect_retry_after: bool,
+    /// Optional cumulative wait cap across all retry sleeps within a single turn.
+    pub max_total_wait: Option<Duration>,
+    /// Whether to continue the turn on the same provider automatically after backoff.
+    pub auto_continue_after_wait: bool,
+    /// When true (installed by `from_rate_limit_policy`), the extended retry count,
+    /// initial backoff, and total wait cap apply specifically to rate-limit (429/RPM/TPM/overload)
+    /// errors while ordinary non-rate-limit 5xx/network errors stay on the bounded
+    /// default transient retry budget (3 retries, 2 s doubling, max 60 s).
+    pub rate_limit_only_extended: bool,
 }
 
 impl Default for RetryPolicy {
@@ -28,18 +47,47 @@ impl Default for RetryPolicy {
             enabled: true,
             max_retries: 3,
             base_delay: Duration::from_secs(2),
+            max_delay: stream::MAX_AGENT_RETRY_DELAY,
+            respect_retry_after: true,
+            max_total_wait: None,
+            auto_continue_after_wait: true,
+            rate_limit_only_extended: false,
         }
     }
 }
 
 impl RetryPolicy {
-    /// Backoff before `attempt` (1-based): 2 s, 4 s, 8 s with the defaults.
+    /// Builds a turn retry policy from Auto Mode's configurable [`crate::auto_config::RateLimitRecoveryPolicy`].
+    pub fn from_rate_limit_policy(cfg: &crate::auto_config::RateLimitRecoveryPolicy) -> Self {
+        let clean = cfg.clone().sanitized();
+        Self {
+            enabled: clean.enabled,
+            max_retries: clean.max_retries,
+            base_delay: Duration::from_secs(clean.initial_backoff_seconds),
+            max_delay: Duration::from_secs(clean.max_backoff_seconds),
+            respect_retry_after: clean.respect_retry_after,
+            max_total_wait: Some(Duration::from_secs(clean.max_total_wait_seconds)),
+            auto_continue_after_wait: clean.auto_continue_after_wait,
+            rate_limit_only_extended: true,
+        }
+    }
+
+    /// Backoff before `attempt` (1-based): doubles from `base_delay`, capped at `max_delay`.
     pub(crate) fn delay(&self, attempt: u32) -> Duration {
         let doubling = 1_u32 << attempt.saturating_sub(1).min(16);
-        // pi's `retryDelayMs` caps each backoff at `maxAgentDelayMs` (60 s).
-        self.base_delay
-            .saturating_mul(doubling)
-            .min(stream::MAX_AGENT_RETRY_DELAY)
+        self.base_delay.saturating_mul(doubling).min(self.max_delay)
+    }
+
+    /// Computes effective wait delay for `attempt`, honoring an explicit `retry_after`
+    /// hint when configured and clamping cleanly to `max_delay`.
+    pub(crate) fn delay_with_hint(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
+        let backoff = self.delay(attempt);
+        if self.respect_retry_after
+            && let Some(hint) = retry_after
+        {
+            return hint.clamp(Duration::from_millis(250), self.max_delay);
+        }
+        backoff
     }
 }
 
@@ -52,6 +100,11 @@ pub struct TurnReport {
     pub overflow_recovery: bool,
     /// Automatic compactions performed after the run.
     pub compactions: u32,
+    /// Total milliseconds spent waiting on bounded rate-limit/retry backoffs.
+    pub total_retry_wait_ms: u64,
+    /// True when rate-limit recovery exhausted retries/wait budget (or auto-continue
+    /// was disabled) without switching providers or billing identities.
+    pub rate_limit_exhausted: bool,
 }
 
 /// Runs one user prompt to completion under the policy.
@@ -203,6 +256,159 @@ fn install_turn_compaction(agent: &agent::Agent, notices: Option<&SessionNoticeS
     })));
 }
 
+/// Returns true when the assistant error reflects a temporary provider rate limit
+/// (HTTP 429 / RPM / TPM / overload) rather than a generic network/5xx error.
+pub(crate) fn is_rate_limit_error(message: &llm::AssistantMessage) -> bool {
+    let low = message.error_message.to_ascii_lowercase();
+    low.contains("429")
+        || low.contains("rate limit")
+        || low.contains("rate_limit")
+        || low.contains("too many requests")
+        || low.contains("overloaded")
+        || low.contains("retry-after")
+        || low.contains("retry after")
+}
+
+/// Parses an explicit `Retry-After` / `retry-after-ms` / `"retry in Ns"` hint from
+/// a provider error message string (bounded cleanly).
+pub(crate) fn parse_retry_after_hint_from_text(text: &str) -> Option<Duration> {
+    let low = text.to_ascii_lowercase();
+    // 1. Millisecond hint: `retry-after-ms: 1500` or `retry_after_ms=1500`
+    for needle in ["retry-after-ms", "retry_after_ms"] {
+        if let Some(idx) = low.find(needle) {
+            let rest = low[idx + needle.len()..].trim_start_matches([':', '=', ' ', '\t']);
+            let num: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(ms) = num.parse::<f64>()
+                && ms.is_finite()
+                && ms >= 0.0
+            {
+                return Some(Duration::from_millis(ms.round() as u64));
+            }
+        }
+    }
+    // 2. Seconds / duration hints: `retry-after: 45`, `retry after 30s`, `try again in 1m 20s`
+    for needle in [
+        "retry-after",
+        "retry after",
+        "try again in",
+        "wait ",
+        "resets in",
+    ] {
+        if let Some(idx) = low.find(needle) {
+            let rest = low[idx + needle.len()..].trim_start_matches([':', '=', ' ', '\t']);
+            let mut total_secs: f64 = 0.0;
+            let mut matched = false;
+            let mut cursor = rest;
+            // Parse up to two adjacent unit components (e.g. "2m 15s" or "45s" or "30").
+            for _ in 0..2 {
+                cursor = cursor.trim_start();
+                let num_len = cursor
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || *b == b'.')
+                    .count();
+                if num_len == 0 {
+                    break;
+                }
+                let Ok(val) = cursor[..num_len].parse::<f64>() else {
+                    break;
+                };
+                if !val.is_finite() || val < 0.0 {
+                    break;
+                }
+                let after = cursor[num_len..].trim_start();
+                let (mult, consumed) = if after.starts_with("ms") {
+                    (0.001, 2)
+                } else if after.starts_with("minutes") {
+                    (60.0, 7)
+                } else if after.starts_with("minute") {
+                    (60.0, 6)
+                } else if after.starts_with("mins") {
+                    (60.0, 4)
+                } else if after.starts_with("min") {
+                    (60.0, 3)
+                } else if after.starts_with('m')
+                    && after
+                        .as_bytes()
+                        .get(1)
+                        .is_none_or(|b| !b.is_ascii_alphabetic())
+                {
+                    (60.0, 1)
+                } else if after.starts_with("seconds") {
+                    (1.0, 7)
+                } else if after.starts_with("second") {
+                    (1.0, 6)
+                } else if after.starts_with("secs") {
+                    (1.0, 4)
+                } else if after.starts_with("sec") {
+                    (1.0, 3)
+                } else if after.starts_with('s')
+                    && after
+                        .as_bytes()
+                        .get(1)
+                        .is_none_or(|b| !b.is_ascii_alphabetic())
+                {
+                    (1.0, 1)
+                } else if !matched {
+                    // Bare number immediately after `retry-after:` means seconds.
+                    (1.0, 0)
+                } else {
+                    break;
+                };
+                total_secs += val * mult;
+                matched = true;
+                cursor = &after[consumed..];
+                if consumed == 0 {
+                    break;
+                }
+            }
+            if matched && total_secs > 0.0 {
+                return Some(Duration::from_millis((total_secs * 1_000.0).round() as u64));
+            }
+        }
+    }
+    None
+}
+
+/// Extracts an official `Retry-After` wait hint from either cached HTTP/provider
+/// rate-limit headers or the assistant error message text.
+///
+/// Multi-hour/multi-day subscription resets are NOT mistaken for short transient
+/// HTTP 429 retry delays.
+fn extract_retry_after_delay(
+    last: &llm::AssistantMessage,
+    max_delay: Duration,
+) -> Option<Duration> {
+    if !last.error_message.is_empty()
+        && let Some(d) = parse_retry_after_hint_from_text(&last.error_message)
+    {
+        return Some(d);
+    }
+    if !last.provider.is_empty()
+        && let Some(snap) = crate::providers::latest_rate_limits(&last.provider)
+    {
+        let now_ms = crate::activity::now_ms();
+        // Only treat fresh (< 15 s old) rate-limited header snapshots as this turn's Retry-After.
+        if now_ms.saturating_sub(snap.fetched_at_ms) <= 15_000 {
+            let ceiling_ms = (max_delay.as_millis() as i64).saturating_mul(4).max(60_000);
+            if let Some(delta_ms) = snap
+                .windows
+                .iter()
+                .filter(|w| w.rate_limited)
+                .filter_map(|w| w.resets_at_ms)
+                .map(|r| r.saturating_sub(now_ms))
+                .filter(|d| *d > 0 && *d <= ceiling_ms)
+                .min()
+            {
+                return Some(Duration::from_millis(delta_ms as u64));
+            }
+        }
+    }
+    None
+}
+
 /// The post-run loop shared by every prompt path.
 fn finish_run(
     agent: &agent::Agent,
@@ -212,6 +418,7 @@ fn finish_run(
 ) -> Result<TurnReport, String> {
     let mut report = TurnReport::default();
     let mut attempt = 0_u32;
+    let mut total_waited = Duration::ZERO;
     let mut overflow_attempted = false;
     loop {
         let state = agent.state();
@@ -221,6 +428,7 @@ fn finish_run(
         if last.stop_reason != stream::STOP_ERROR {
             // pi resets the retry counter on any successful response.
             attempt = 0;
+            total_waited = Duration::ZERO;
         }
         // An overflow error from a model with a smaller window must not
         // trigger compaction for the larger one the user just switched to.
@@ -233,69 +441,151 @@ fn finish_run(
         let overflow = same_model && is_context_overflow(last, state.model.context_window);
         let recoverable_length = same_model && is_recoverable_length(last, state.model.max_tokens);
 
-        // Case 1: a transient provider failure. Context overflow is handled
-        // by compaction, never by retrying the same request.
+        // Case 1: a transient provider failure / rate limit. Context overflow is handled
+        // by compaction, never by retrying the same request. Never silently switch
+        // providers or billing identities when rate-limited.
         if !overflow && policy.enabled && stream::is_retryable_assistant_error(last) {
-            if attempt < policy.max_retries {
-                attempt += 1;
-                let delay = policy.delay(attempt);
-                let summary = error_summary(last);
-                if let Some(tracker) = agent.activity_tracker() {
-                    let low = summary.to_ascii_lowercase();
-                    let rate_limited =
-                        low.contains("429") || low.contains("rate limit") || low.contains("quota");
-                    let retry_at_ms =
-                        crate::activity::now_ms().saturating_add(delay.as_millis() as i64);
-                    tracker.set_retry(
-                        crate::activity::RoleId::Executor,
-                        rate_limited,
-                        attempt,
-                        policy.max_retries,
-                        retry_at_ms,
+            let rate_limited = is_rate_limit_error(last);
+            let effective_policy = if !rate_limited && policy.rate_limit_only_extended {
+                let d = RetryPolicy::default();
+                RetryPolicy {
+                    enabled: policy.enabled,
+                    max_retries: policy.max_retries.min(d.max_retries),
+                    base_delay: policy.base_delay.min(d.base_delay),
+                    max_delay: policy.max_delay.min(d.max_delay),
+                    respect_retry_after: policy.respect_retry_after,
+                    max_total_wait: policy.max_total_wait,
+                    auto_continue_after_wait: true,
+                    rate_limit_only_extended: false,
+                }
+            } else {
+                *policy
+            };
+            if !effective_policy.auto_continue_after_wait && rate_limited {
+                report.rate_limit_exhausted = true;
+                notify(
+                    notices,
+                    "retry",
+                    format!(
+                        "rate-limited on {}/{}; auto-continue is disabled (will not silently switch providers): {}",
+                        last.provider,
+                        last.model,
+                        error_summary(last)
+                    ),
+                );
+            } else if attempt < effective_policy.max_retries {
+                let next_attempt = attempt + 1;
+                let retry_after = if effective_policy.respect_retry_after {
+                    extract_retry_after_delay(last, effective_policy.max_delay)
+                } else {
+                    None
+                };
+                let mut delay = effective_policy.delay_with_hint(next_attempt, retry_after);
+                let budget_exceeded = if let Some(cap) = effective_policy.max_total_wait {
+                    if total_waited >= cap {
+                        true
+                    } else {
+                        let remaining = cap.saturating_sub(total_waited);
+                        if delay > remaining {
+                            if remaining < Duration::from_secs(1) {
+                                true
+                            } else {
+                                delay = remaining;
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if budget_exceeded {
+                    if rate_limited {
+                        report.rate_limit_exhausted = true;
+                    }
+                    notify(
+                        notices,
+                        "retry",
                         format!(
-                            "Retry {attempt}/{} in {:.0}s: {summary}",
-                            policy.max_retries,
-                            delay.as_secs_f64()
+                            "rate-limit recovery wait budget exhausted ({:.0}s) after {} attempt(s) on {}/{} (preserving provider/billing identity): {}",
+                            total_waited.as_secs_f64(),
+                            attempt,
+                            last.provider,
+                            last.model,
+                            error_summary(last)
                         ),
                     );
+                } else {
+                    attempt = next_attempt;
+                    let summary = error_summary(last);
+                    let source_tag = if retry_after.is_some() {
+                        " (Retry-After)"
+                    } else {
+                        ""
+                    };
+                    if let Some(tracker) = agent.activity_tracker() {
+                        let retry_at_ms =
+                            crate::activity::now_ms().saturating_add(delay.as_millis() as i64);
+                        tracker.set_retry(
+                            crate::activity::RoleId::Executor,
+                            rate_limited,
+                            attempt,
+                            effective_policy.max_retries,
+                            retry_at_ms,
+                            format!(
+                                "Retry {attempt}/{} in {:.0}s{source_tag}: {summary}",
+                                effective_policy.max_retries,
+                                delay.as_secs_f64()
+                            ),
+                        );
+                    }
+                    notify(
+                        notices,
+                        "retry",
+                        format!(
+                            "retry {attempt} of {} in {:.0}s{source_tag}: {summary}",
+                            effective_policy.max_retries,
+                            delay.as_secs_f64(),
+                        ),
+                    );
+                    let aborts = agent.abort_count();
+                    sleep(delay);
+                    total_waited = total_waited.saturating_add(delay);
+                    report.total_retry_wait_ms = report
+                        .total_retry_wait_ms
+                        .saturating_add(delay.as_millis() as u64);
+                    if agent.abort_count() != aborts {
+                        // Esc during the wait: the error stays as the turn's
+                        // last word instead of a retry nobody wants.
+                        notify(notices, "retry", "cancelled");
+                        break;
+                    }
+                    // The failed message stays in the session file but leaves the
+                    // context the retry sees, now and after a resume.
+                    drop_last_assistant(agent);
+                    agent.continue_run().map_err(|error| error.to_string())?;
+                    report.retries = report.retries.max(attempt);
+                    continue;
+                }
+            } else {
+                if rate_limited {
+                    report.rate_limit_exhausted = true;
                 }
                 notify(
                     notices,
                     "retry",
                     format!(
-                        "retry {attempt} of {} in {:.0}s: {summary}",
-                        policy.max_retries,
-                        delay.as_secs_f64(),
+                        "giving up after {}: {}",
+                        if attempt == 1 {
+                            "one retry".to_owned()
+                        } else {
+                            format!("{attempt} retries")
+                        },
+                        error_summary(last)
                     ),
                 );
-                let aborts = agent.abort_count();
-                sleep(delay);
-                if agent.abort_count() != aborts {
-                    // Esc during the wait: the error stays as the turn's
-                    // last word instead of a retry nobody wants.
-                    notify(notices, "retry", "cancelled");
-                    break;
-                }
-                // The failed message stays in the session file but leaves the
-                // context the retry sees, now and after a resume.
-                drop_last_assistant(agent);
-                agent.continue_run().map_err(|error| error.to_string())?;
-                report.retries = report.retries.max(attempt);
-                continue;
             }
-            notify(
-                notices,
-                "retry",
-                format!(
-                    "giving up after {}: {}",
-                    if attempt == 1 {
-                        "one retry".to_owned()
-                    } else {
-                        format!("{attempt} retries")
-                    },
-                    error_summary(last)
-                ),
-            );
         }
 
         // Cases 2 and 3: the context no longer fits. A failed or truncated
@@ -1113,8 +1403,89 @@ mod tests {
             enabled: true,
             max_retries: 10,
             base_delay: Duration::from_secs(2),
+            ..RetryPolicy::default()
         };
         assert_eq!(policy.delay(3), Duration::from_secs(8));
         assert_eq!(policy.delay(9), stream::MAX_AGENT_RETRY_DELAY);
+    }
+
+    #[test]
+    fn rate_limit_recovery_respects_retry_after_and_bounded_wait_cap() {
+        assert_eq!(
+            parse_retry_after_hint_from_text("HTTP 429 rate limit exceeded; Retry-After: 45"),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            parse_retry_after_hint_from_text("429 overloaded; retry-after-ms: 2500"),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(
+            parse_retry_after_hint_from_text("Too many requests, try again in 1m 30s"),
+            Some(Duration::from_secs(90))
+        );
+
+        let cfg = crate::auto_config::RateLimitRecoveryPolicy {
+            enabled: true,
+            max_retries: 5,
+            initial_backoff_seconds: 5,
+            max_backoff_seconds: 60,
+            respect_retry_after: true,
+            max_total_wait_seconds: 120,
+            auto_continue_after_wait: true,
+            never_fallback_to_metered: true,
+        };
+        let policy = RetryPolicy::from_rate_limit_policy(&cfg);
+        assert_eq!(policy.delay(1), Duration::from_secs(5));
+        assert_eq!(policy.delay(2), Duration::from_secs(10));
+        // Retry-After is honored and clamped cleanly to max_delay.
+        assert_eq!(
+            policy.delay_with_hint(1, Some(Duration::from_secs(42))),
+            Duration::from_secs(42)
+        );
+        assert_eq!(
+            policy.delay_with_hint(1, Some(Duration::from_secs(500))),
+            Duration::from_secs(60)
+        );
+
+        // Verify live Retry-After sleep + same-provider auto-continuation.
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let sleeps_cb = Arc::clone(&sleeps);
+        let (agent, _) = scripted_agent(vec![
+            assistant(
+                "error",
+                "",
+                "provider request failed with status 429: Retry-After: 12",
+            ),
+            assistant("stop", "recovered on same provider", ""),
+        ]);
+        let report = run_prompt_with_sleep(&agent, "continue", &policy, None, move |d| {
+            sleeps_cb.lock().expect("lock").push(d);
+        })
+        .expect("run");
+        assert_eq!(report.retries, 1);
+        assert!(!report.rate_limit_exhausted);
+        assert_eq!(*sleeps.lock().expect("lock"), vec![Duration::from_secs(12)]);
+
+        // Verify exhaustion sets rate_limit_exhausted without switching provider.
+        let short_policy = RetryPolicy {
+            enabled: true,
+            max_retries: 2,
+            base_delay: Duration::from_secs(10),
+            max_delay: Duration::from_secs(10),
+            respect_retry_after: true,
+            max_total_wait: Some(Duration::from_secs(15)),
+            auto_continue_after_wait: true,
+            rate_limit_only_extended: true,
+        };
+        let (exhausted_agent, _) = scripted_agent(vec![
+            assistant("error", "", "HTTP 429 rate limit Retry-After: 10"),
+            assistant("error", "", "HTTP 429 rate limit Retry-After: 10"),
+            assistant("error", "", "HTTP 429 rate limit Retry-After: 10"),
+        ]);
+        let ex_report =
+            run_prompt_with_sleep(&exhausted_agent, "work", &short_policy, None, |_| {})
+                .expect("run");
+        assert!(ex_report.rate_limit_exhausted);
+        assert_eq!(ex_report.retries, 2);
     }
 }

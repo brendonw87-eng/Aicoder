@@ -855,7 +855,33 @@ impl SessionRuntime {
                 let s = self.agent.state();
                 Some((s.model, s.thinking_level))
             });
-            let handle = self.adopt_writer(writer, "rotated to fresh session", keep_model)?;
+            let (prev_model, prev_thinking, _, _) = self.agent.model_and_streaming_meta();
+            let handle =
+                self.adopt_writer(writer, "rotated to fresh session", keep_model.clone())?;
+            // Ensure the brand-new session file always records its initial model and
+            // thinking level even when they match the previous session's values (where
+            // Agent::set_model / set_thinking_level skip emitting a change event).
+            if let Some((ref m, ref thinking)) = keep_model {
+                if !m.provider.is_empty()
+                    && !m.id.is_empty()
+                    && m.provider == prev_model.provider
+                    && m.id == prev_model.id
+                {
+                    let _ = self.recorder.append(Entry {
+                        kind: sessionlog::TYPE_MODEL_CHANGE.to_owned(),
+                        provider: m.provider.clone(),
+                        model_id: m.id.clone(),
+                        ..Entry::default()
+                    });
+                }
+                if !thinking.is_empty() && *thinking == prev_thinking {
+                    let _ = self.recorder.append(Entry {
+                        kind: sessionlog::TYPE_THINKING_LEVEL_CHANGE.to_owned(),
+                        thinking_level: thinking.clone(),
+                        ..Entry::default()
+                    });
+                }
+            }
             if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
                 let _ = self.set_name(name);
             }
@@ -866,8 +892,14 @@ impl SessionRuntime {
                     message: serde_json::to_value(&msg).ok(),
                     ..Entry::default()
                 });
-                let _ = self.sync();
             }
+            // Mark the newly rotated session as kept so clean exits before the first
+            // assistant turn (such as CLI `goshcoder auto profile reapply`) never
+            // unlink the freshly created session file.
+            let _ = self.recorder.mutate(|writer| {
+                writer.keep();
+                writer.sync()
+            });
             Ok(Some(handle))
         } else {
             let new_id = sessionlog::new_session_id();
@@ -1037,6 +1069,24 @@ impl Drop for SessionRuntime {
         self.subscription.take();
         let _ = self.recorder.close();
     }
+}
+
+/// Reads the most recent persisted session for `cwd` (read-only, without creating
+/// or locking any session file) and returns `(provider/model_id, thinking_level)`
+/// if a model was recorded. Used by external CLI `goshcoder auto status` to detect
+/// configured-vs-persisted profile drift before a TUI session starts.
+pub fn most_recent_persisted_executor(agent_dir: &Path, cwd: &Path) -> Option<(String, String)> {
+    let store = Store::new(agent_dir.join("sessions"));
+    let info = store.most_recent(cwd).ok().flatten()?;
+    let (tree, _, _) = store.load(&info.path).ok()?;
+    let restored = restore_from_tree(&tree, tree.leaf());
+    if restored.provider.is_empty() || restored.model_id.is_empty() {
+        return None;
+    }
+    Some((
+        format!("{}/{}", restored.provider, restored.model_id),
+        restored.thinking_level,
+    ))
 }
 
 /// Folds a selected tree branch into agent-compatible context and retained

@@ -72,8 +72,10 @@ use crate::{
     agents::{
         self, Activity, AllowanceKind, AllowanceSlot, AllowanceSnapshot, AllowanceWindow, Ask,
         AskKind, Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS,
-        Driver, Event, Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Reply,
-        Role, Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
+        Driver, Event, Failure, FailureKind, Finish, LiveContext, ModelIdentitySource, Outcome,
+        Permissions, Reply, ResolvedAgentIdentity, Role, Running, Session, SessionTokens, Spec,
+        ToolEnd, ToolStart, bump_model_identity_revision, normalize_requested_model_key,
+        now_epoch_ms, resolve_agent_model_identity,
     },
     agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, RpcError, lock, text},
     llm,
@@ -826,8 +828,46 @@ struct Fold {
     pending: BTreeMap<String, Value>,
 }
 
+/// Verified runtime model and reasoning effort reported by an ACP agent's
+/// `configOptions` (`category == "model"` and `"thought_level"` / `"reasoning_effort"`).
+#[derive(Default)]
+struct AcpRuntimeIdentity {
+    /// Requested model key -> `(verified_model_id, official_display_name, effective_effort)`.
+    by_requested: BTreeMap<String, (String, Option<String>, Option<String>)>,
+}
+
+impl AcpRuntimeIdentity {
+    fn record_options(&mut self, requested_key: &str, options: &Options) -> bool {
+        let Some(model_sel) = options.select("model") else {
+            return false;
+        };
+        let cur = model_sel.current.trim();
+        if cur.is_empty() || agents::is_generic_default_id(cur) {
+            return false;
+        }
+        let display = model_sel
+            .values
+            .iter()
+            .find(|(v, _)| v == cur)
+            .map(|(_, name)| name.trim().to_owned())
+            .filter(|n| !n.is_empty());
+        let effort = options
+            .select("thought_level")
+            .or_else(|| options.select("reasoning_effort"))
+            .map(|s| s.current.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let next = (cur.to_owned(), display, effort);
+        if self.by_requested.get(requested_key) == Some(&next) {
+            return false;
+        }
+        self.by_requested.insert(requested_key.to_owned(), next);
+        true
+    }
+}
+
 struct Shared {
     session: String,
+    requested_key: String,
     cwd: PathBuf,
     profile: Profile,
     fold: Mutex<Fold>,
@@ -841,6 +881,8 @@ struct Shared {
     /// Shared allowance cache for the parent driver (populated only if the agent
     /// advertises and emits official quota updates).
     allowance: Arc<AllowanceSlot>,
+    /// Verified runtime model & reasoning effort observed from `configOptions`.
+    runtime_identity: Arc<Mutex<AcpRuntimeIdentity>>,
     /// Whether the user chose to let the agent run without asking, and it
     /// has no switch of its own in force, so its requests for permission
     /// are answered yes here.
@@ -888,6 +930,12 @@ impl Shared {
             "agent_message_chunk" => self.said(update, false),
             "agent_thought_chunk" => self.said(update, true),
             "tool_call" | "tool_call_update" => self.tool(update),
+            "config_option_update" => {
+                let options = Options::read(update);
+                if lock(&self.runtime_identity).record_options(&self.requested_key, &options) {
+                    bump_model_identity_revision();
+                }
+            }
             "usage_update" => {
                 let used = update.get("used").and_then(Value::as_u64);
                 let size = update.get("size").and_then(Value::as_u64);
@@ -1408,6 +1456,12 @@ pub(crate) fn parse_acp_quota(
                 status.as_str(),
                 "rejected" | "exhausted" | "rate_limited" | "blocked"
             );
+        let pool = ["pool", "model", "modelId", "model_id"]
+            .into_iter()
+            .find_map(|k| obj.get(k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let Some(used) = obj
             .get("usedPercent")
             .or_else(|| obj.get("used_percent"))
@@ -1416,7 +1470,8 @@ pub(crate) fn parse_acp_quota(
         {
             return Some(
                 AllowanceWindow::from_used_percent(label, used, resets_at, rate_limited)
-                    .with_resets_at_ms(resets_at_ms),
+                    .with_resets_at_ms(resets_at_ms)
+                    .with_pool(pool),
             );
         }
         if let Some(rem) = obj
@@ -1427,7 +1482,8 @@ pub(crate) fn parse_acp_quota(
         {
             return Some(
                 AllowanceWindow::from_remaining_percent(label, rem, resets_at, rate_limited)
-                    .with_resets_at_ms(resets_at_ms),
+                    .with_resets_at_ms(resets_at_ms)
+                    .with_pool(pool),
             );
         }
         if let Some(util) = obj
@@ -1438,12 +1494,14 @@ pub(crate) fn parse_acp_quota(
             let pct = if util <= 1.0 { util * 100.0 } else { util };
             return Some(
                 AllowanceWindow::from_used_percent(label, pct, resets_at, rate_limited)
-                    .with_resets_at_ms(resets_at_ms),
+                    .with_resets_at_ms(resets_at_ms)
+                    .with_pool(pool),
             );
         }
         if rate_limited || resets_at.is_some() {
             return Some(AllowanceWindow {
                 label: label.to_owned(),
+                pool,
                 used_percent: None,
                 remaining_percent: None,
                 resets_at,
@@ -1719,6 +1777,7 @@ struct Runs {
     openings: agents::Openings,
     notes: OnceLock<agents::ModelNotes>,
     allowance: Arc<AllowanceSlot>,
+    runtime_identity: Arc<Mutex<AcpRuntimeIdentity>>,
 }
 
 /// Which run of the agent serves a session.
@@ -1794,6 +1853,7 @@ impl AcpDriver {
                 openings: agents::Openings::default(),
                 notes: OnceLock::new(),
                 allowance: Arc::new(AllowanceSlot::default()),
+                runtime_identity: Arc::new(Mutex::new(AcpRuntimeIdentity::default())),
             }),
         }
     }
@@ -1976,6 +2036,7 @@ impl Runs {
             }
         };
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
+        let requested_key = normalize_requested_model_key(&spec.model);
         // The user's own servers, for work that may act; what this agent
         // cannot be given is left out, and the user told.
         let (servers, left_out) = mcp_servers(&spec.mcp_servers, agent.capabilities, &cwd);
@@ -2041,6 +2102,7 @@ impl Runs {
         }
         let shared = Arc::new(Shared {
             session: session.clone(),
+            requested_key: requested_key.clone(),
             cwd: cwd.clone(),
             profile,
             fold: Mutex::new(Fold::default()),
@@ -2048,6 +2110,7 @@ impl Runs {
             context: Mutex::new(ContextUsage::default()),
             session_tokens: Mutex::new(SessionTokens::default()),
             allowance: Arc::clone(&self.allowance),
+            runtime_identity: Arc::clone(&self.runtime_identity),
             allow_all: AtomicBool::new(false),
             allow_reads: AtomicBool::new(false),
             commands: Mutex::new(Vec::new()),
@@ -2067,6 +2130,9 @@ impl Runs {
             shared.update(&update);
         }
         let options = Options::read(&answer);
+        if lock(&self.runtime_identity).record_options(&requested_key, &options) {
+            bump_model_identity_revision();
+        }
         // The mode the agent put the session in, to go back to.
         let initial_mode = options
             .select("mode")
@@ -2195,6 +2261,30 @@ impl Driver for AcpDriver {
     fn clear_allowance(&self) {
         self.runs.allowance.clear();
     }
+
+    fn resolve_model_identity(
+        &self,
+        requested_model: &str,
+        cwd: Option<&Path>,
+    ) -> ResolvedAgentIdentity {
+        let req_key = normalize_requested_model_key(requested_model);
+        let cfg = resolve_agent_model_identity(self.runs.profile.provider, requested_model, cwd);
+        let rt = lock(&self.runs.runtime_identity);
+        if let Some((verified_id, official_display_name, eff_effort)) =
+            rt.by_requested.get(&req_key)
+        {
+            return ResolvedAgentIdentity {
+                requested_id: cfg.requested_id,
+                resolved_id: Some(verified_id.clone()),
+                official_display_name: official_display_name.clone(),
+                source: ModelIdentitySource::VerifiedRuntime,
+                billing_detail: None,
+                effective_effort: eff_effort.clone(),
+                effort_clamped_from: None,
+            };
+        }
+        cfg
+    }
 }
 
 struct AcpSession {
@@ -2253,6 +2343,11 @@ impl AcpSession {
             }
         } else {
             self.options.selects = listed.selects;
+        }
+        if lock(&self.runs.runtime_identity)
+            .record_options(&self.shared.requested_key, &self.options)
+        {
+            bump_model_identity_revision();
         }
         Ok(())
     }
