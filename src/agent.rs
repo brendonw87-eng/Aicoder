@@ -90,6 +90,10 @@ impl fmt::Debug for CancellationToken {
 }
 
 impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Release);
         // Taken out before they run, so a watcher may use the token.
@@ -664,6 +668,8 @@ struct AgentInner {
     /// Tool families run outside this process; see
     /// [`Agent::set_external_tools`].
     external_tools: Mutex<Vec<Tool>>,
+    /// Unified live activity tracker for executor & compaction states.
+    activity: Mutex<Option<crate::activity::ActivityTracker>>,
 }
 
 /// A shared, updatable session id. Listeners that outlive a session switch
@@ -819,8 +825,19 @@ impl Agent {
                 session_id: SessionId::new(options.session_id),
                 cache_retention: options.cache_retention,
                 external_tools: Mutex::new(Vec::new()),
+                activity: Mutex::new(None),
             }),
         }
+    }
+
+    /// Attaches the session's unified live [`crate::activity::ActivityTracker`].
+    pub fn set_activity_tracker(&self, tracker: crate::activity::ActivityTracker) {
+        *lock(&self.inner.activity) = Some(tracker);
+    }
+
+    /// Returns a clone of the attached [`crate::activity::ActivityTracker`], if any.
+    pub fn activity_tracker(&self) -> Option<crate::activity::ActivityTracker> {
+        lock(&self.inner.activity).clone()
     }
 
     pub fn state(&self) -> State {
@@ -840,6 +857,112 @@ impl Agent {
             pending_tool_calls: state.pending_tool_calls.iter().cloned().collect(),
             error_message: state.error_message.clone(),
         }
+    }
+
+    /// Lightweight metadata snapshot that avoids cloning the full transcript
+    /// (`Vec<llm::Message>`), preventing per-frame UI-thread stalls.
+    pub fn model_and_streaming_meta(&self) -> (llm::Model, String, bool, usize) {
+        let state = lock(&self.inner.state);
+        (
+            state.model.clone(),
+            state.thinking_level.clone(),
+            state.cancellation.is_some(),
+            state.messages.len(),
+        )
+    }
+
+    /// Sums input (including cache read/write), output, and metered USD cost
+    /// across EVERY assistant message added at or after `start_index`, along
+    /// with the latest assistant message's text, failure flag, and the new
+    /// message count watermark. Fixes multi-tool turn cost truncation.
+    pub fn assistant_usage_since(
+        &self,
+        start_index: usize,
+    ) -> (u64, u64, f64, bool, String, usize, llm::Model) {
+        let state = lock(&self.inner.state);
+        let total_msgs = state.messages.len();
+        let from = start_index.min(total_msgs);
+        let mut in_tokens = 0u64;
+        let mut out_tokens = 0u64;
+        let mut cost_usd = 0.0f64;
+        let mut last_failed = false;
+        let mut last_text = String::new();
+        for msg in &state.messages[from..] {
+            if let llm::Message::Assistant(a) = msg {
+                in_tokens = in_tokens
+                    .saturating_add(a.usage.input)
+                    .saturating_add(a.usage.cache_read)
+                    .saturating_add(a.usage.cache_write);
+                out_tokens = out_tokens.saturating_add(a.usage.output);
+                if a.usage.cost.total.is_finite() && a.usage.cost.total > 0.0 {
+                    cost_usd += a.usage.cost.total;
+                }
+                last_failed = !a.error_message.is_empty()
+                    || matches!(a.stop_reason.as_str(), "error" | "aborted");
+                let text = a
+                    .content
+                    .iter()
+                    .filter_map(llm::ContentBlock::plain_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.trim().is_empty() {
+                    last_text = text;
+                }
+            }
+        }
+        // Fallback: if no assistant message existed after `from`, still check the
+        // very last assistant message for text/failure without re-counting usage.
+        if last_text.is_empty()
+            && let Some(a) = state.messages.iter().rev().find_map(|m| match m {
+                llm::Message::Assistant(a) => Some(a),
+                _ => None,
+            })
+        {
+            last_failed = last_failed
+                || !a.error_message.is_empty()
+                || matches!(a.stop_reason.as_str(), "error" | "aborted");
+            last_text = a
+                .content
+                .iter()
+                .filter_map(llm::ContentBlock::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        (
+            in_tokens,
+            out_tokens,
+            cost_usd,
+            last_failed,
+            last_text,
+            total_msgs,
+            state.model.clone(),
+        )
+    }
+
+    /// Lightweight aggregate of current-session tokens and metered cost without
+    /// cloning `Vec<llm::Message>`. Returns `(total_tokens, cost_usd, has_unknown_cost)`.
+    pub fn session_usage_totals(&self) -> (u64, f64, bool) {
+        let state = lock(&self.inner.state);
+        let mut tokens = 0u64;
+        let mut cost = 0.0f64;
+        let mut has_unknown = false;
+        for msg in &state.messages {
+            if let llm::Message::Assistant(a) = msg {
+                let msg_tokens = a
+                    .usage
+                    .input
+                    .saturating_add(a.usage.output)
+                    .saturating_add(a.usage.cache_read)
+                    .saturating_add(a.usage.cache_write);
+                tokens = tokens.saturating_add(msg_tokens);
+                if a.usage.cost.total.is_finite() && a.usage.cost.total > 0.0 {
+                    cost += a.usage.cost.total;
+                } else if msg_tokens > 0 && !crate::agents::is_agent_api(&a.api) {
+                    has_unknown = true;
+                }
+            }
+        }
+        (tokens, cost, has_unknown)
     }
 
     /// Brings `snapshot` up to date with the agent. [`Self::state`] copies
@@ -1592,24 +1715,27 @@ impl Agent {
         let steering_agent = self.clone();
         let has_steering: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || steering_agent.has_queued_messages());
+        let activity = self.activity_tracker();
         let response = catch_unwind(AssertUnwindSafe(|| {
-            (self.inner.responder)(
-                &model,
-                &context,
-                RequestOptions {
-                    cancellation: cancellation.clone(),
-                    thinking_level,
-                    thinking_budgets: None,
-                    temperature: None,
-                    max_tokens: None,
-                    tool_choice: None,
-                    cache_retention: self.inner.cache_retention,
-                    session_id: self.inner.session_id.get(),
-                    assistant_event_listener: Some(assistant_event_listener),
-                    required_auth: None,
-                    has_steering: Some(has_steering),
-                },
-            )
+            crate::providers::with_activity_tracker(activity, || {
+                (self.inner.responder)(
+                    &model,
+                    &context,
+                    RequestOptions {
+                        cancellation: cancellation.clone(),
+                        thinking_level,
+                        thinking_budgets: None,
+                        temperature: None,
+                        max_tokens: None,
+                        tool_choice: None,
+                        cache_retention: self.inner.cache_retention,
+                        session_id: self.inner.session_id.get(),
+                        assistant_event_listener: Some(assistant_event_listener),
+                        required_auth: None,
+                        has_steering: Some(has_steering),
+                    },
+                )
+            })
         }));
         match response {
             Ok(Ok(message)) => message,

@@ -100,9 +100,82 @@ fn run_prompt_with_sleep(
     finish_run(agent, policy, notices, sleep)
 }
 
+/// RAII guard that resets an activity role to `Ready`/`Idle` when compaction exits.
+struct CompactionActivityGuard {
+    tracker: Option<crate::activity::ActivityTracker>,
+    owner: String,
+}
+
+impl CompactionActivityGuard {
+    fn enter(agent: &agent::Agent, detail: &str) -> Self {
+        let tracker = agent.activity_tracker();
+        let owner = {
+            let (model, _, _, _) = agent.model_and_streaming_meta();
+            if model.name.is_empty() {
+                model.id
+            } else {
+                model.name
+            }
+        };
+        if let Some(ref t) = tracker {
+            t.set_role(
+                crate::activity::RoleId::Summarizer,
+                crate::activity::ActivityState::SummarizingContext,
+                "Context compaction",
+                detail,
+                Some(detail.to_owned()),
+                None,
+            );
+            t.set_role(
+                crate::activity::RoleId::Executor,
+                crate::activity::ActivityState::SummarizingContext,
+                owner.clone(),
+                detail,
+                Some(detail.to_owned()),
+                None,
+            );
+        }
+        Self { tracker, owner }
+    }
+}
+
+impl Drop for CompactionActivityGuard {
+    fn drop(&mut self) {
+        if let Some(ref t) = self.tracker {
+            t.clear_role(
+                crate::activity::RoleId::Summarizer,
+                crate::activity::ActivityState::Idle,
+                "Idle",
+            );
+            let snap = t.snapshot();
+            if snap
+                .role(crate::activity::RoleId::Executor)
+                .is_some_and(|r| r.state == crate::activity::ActivityState::SummarizingContext)
+            {
+                t.set_role(
+                    crate::activity::RoleId::Executor,
+                    crate::activity::ActivityState::Ready,
+                    self.owner.clone(),
+                    "",
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+}
+
 /// Threshold compaction that reports instead of failing: a cancelled one
 /// (Esc) quietly, any other failure as a notice.
 fn auto_compact(agent: &agent::Agent, notices: Option<&SessionNoticeSender>) -> bool {
+    let _guard = if compaction::needs_auto_compact(agent) {
+        Some(CompactionActivityGuard::enter(
+            agent,
+            "Compacting session context",
+        ))
+    } else {
+        None
+    };
     match compaction::maybe_auto_compact(agent) {
         Ok(outcome) => outcome.is_some(),
         Err(compaction::CompactionError::Cancelled) => {
@@ -166,14 +239,33 @@ fn finish_run(
             if attempt < policy.max_retries {
                 attempt += 1;
                 let delay = policy.delay(attempt);
+                let summary = error_summary(last);
+                if let Some(tracker) = agent.activity_tracker() {
+                    let low = summary.to_ascii_lowercase();
+                    let rate_limited =
+                        low.contains("429") || low.contains("rate limit") || low.contains("quota");
+                    let retry_at_ms =
+                        crate::activity::now_ms().saturating_add(delay.as_millis() as i64);
+                    tracker.set_retry(
+                        crate::activity::RoleId::Executor,
+                        rate_limited,
+                        attempt,
+                        policy.max_retries,
+                        retry_at_ms,
+                        format!(
+                            "Retry {attempt}/{} in {:.0}s: {summary}",
+                            policy.max_retries,
+                            delay.as_secs_f64()
+                        ),
+                    );
+                }
                 notify(
                     notices,
                     "retry",
                     format!(
-                        "retry {attempt} of {} in {:.0}s: {}",
+                        "retry {attempt} of {} in {:.0}s: {summary}",
                         policy.max_retries,
                         delay.as_secs_f64(),
-                        error_summary(last)
                     ),
                 );
                 let aborts = agent.abort_count();
@@ -224,7 +316,12 @@ fn finish_run(
             } else if will_retry {
                 overflow_attempted = true;
                 drop_last_assistant(agent);
-                match compaction::compact(agent, "") {
+                let compact_res = {
+                    let _guard =
+                        CompactionActivityGuard::enter(agent, "Compacting context after overflow");
+                    compaction::compact(agent, "")
+                };
+                match compact_res {
                     Ok(_) => {
                         report.compactions += 1;
                         notify(
@@ -246,7 +343,14 @@ fn finish_run(
                 }
             } else if !overflow_attempted {
                 overflow_attempted = true;
-                match compaction::compact(agent, "") {
+                let compact_res = {
+                    let _guard = CompactionActivityGuard::enter(
+                        agent,
+                        "Compacting context after window limit",
+                    );
+                    compaction::compact(agent, "")
+                };
+                match compact_res {
                     Ok(_) => report.compactions += 1,
                     Err(error) => notify(
                         notices,

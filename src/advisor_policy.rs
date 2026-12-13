@@ -236,6 +236,52 @@ impl DisputeKind {
     }
 }
 
+/// Explicit 8-way classification of bounded review-cycle progress (Section 13).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewProgressClassification {
+    /// Executor made real code/check progress and advisor raised a distinct new concern.
+    SubstantiveProgressWithNewEvidence,
+    /// Advisor repeated an objection that the executor has not yet addressed.
+    UnaddressedRepeatedObjections,
+    /// Advisor repeated an objection despite workspace/evidence updates addressing it.
+    AlreadyAddressedRepeatedObjections,
+    /// Genuine technical disagreement eligible for authorized independent arbitration.
+    GenuineTechnicalDisagreement,
+    /// Required verification or concrete evidence is missing (NOT arbitrable).
+    MissingEvidence,
+    /// Advisor/provider unavailable or timed out (NOT arbitrable).
+    ProviderUnavailable,
+    /// Advisor feedback was not delivered completely to the executor (NOT arbitrable).
+    FeedbackDeliveryFailure,
+    /// Review protocol or structured format failure (NOT arbitrable).
+    ReviewProtocolFailure,
+}
+
+impl ReviewProgressClassification {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SubstantiveProgressWithNewEvidence => "substantive-progress-with-new-evidence",
+            Self::UnaddressedRepeatedObjections => "unaddressed-repeated-objections",
+            Self::AlreadyAddressedRepeatedObjections => "already-addressed-repeated-objections",
+            Self::GenuineTechnicalDisagreement => "genuine-technical-disagreement",
+            Self::MissingEvidence => "missing-evidence",
+            Self::ProviderUnavailable => "provider-unavailable",
+            Self::FeedbackDeliveryFailure => "feedback-delivery-failure",
+            Self::ReviewProtocolFailure => "review-protocol-failure",
+        }
+    }
+
+    /// True ONLY for genuine technical disagreements where an independent
+    /// arbitrator may legitimately resolve the standoff.
+    pub const fn is_arbitrable(self) -> bool {
+        matches!(
+            self,
+            Self::GenuineTechnicalDisagreement | Self::AlreadyAddressedRepeatedObjections
+        )
+    }
+}
+
 /// Why a standoff or objection cannot be submitted to the arbitrator.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NonArbitrableReason {
@@ -247,6 +293,7 @@ pub enum NonArbitrableReason {
     BudgetPerSession(u32),
     DuplicateDispute(u64),
     SubstituteAdvisorConflict(String),
+    NonTechnicalBlock(ReviewProgressClassification),
 }
 
 impl NonArbitrableReason {
@@ -264,6 +311,10 @@ impl NonArbitrableReason {
                 "a high-risk operation requires explicit approval; an arbitrator cannot waive high-risk approval requirements"
                     .to_owned()
             }
+            Self::NonTechnicalBlock(kind) => format!(
+                "standoff is caused by `{}` rather than a genuine technical deadlock; arbitration cannot bypass missing evidence, provider failures, or protocol/delivery errors",
+                kind.as_str()
+            ),
             Self::BudgetPerTask(limit) => {
                 format!("the limit of {limit} arbitrations for one task has been reached")
             }
@@ -5227,6 +5278,17 @@ impl Tracker {
     /// The advisor answered. Clears the gates a consultation satisfies,
     /// and opens an objection when the answer was not `proceed`.
     pub fn consulted(&mut self, verdict: &Verdict) -> Resolution {
+        self.consulted_with_actionable(verdict, &verdict.summary)
+    }
+
+    /// Variant of [`Self::consulted`] that compares full actionable objections
+    /// (Sections 2–6) rather than only the 240-byte opening sentence, ensuring
+    /// repeated late-body objections are accurately detected and bounded.
+    pub fn consulted_with_actionable(
+        &mut self,
+        verdict: &Verdict,
+        actionable_fingerprint: &str,
+    ) -> Resolution {
         let category = verdict.category;
         let status = verdict.status;
         let objects = matches!(status, Status::Revise | Status::Escalate);
@@ -5309,6 +5371,11 @@ impl Tracker {
         // that has to be answered, and that is bounded, is the primary
         // model's.
         if !verdict.by_user {
+            let compare_text = if actionable_fingerprint.trim().is_empty() {
+                verdict.summary.as_str()
+            } else {
+                actionable_fingerprint.trim()
+            };
             match status {
                 Status::Revise => {
                     self.task.revise_total += 1;
@@ -5329,16 +5396,16 @@ impl Tracker {
                         .last_revise_summary
                         .as_deref()
                         .is_some_and(|prev| {
-                            !verdict.summary.trim().is_empty()
+                            !compare_text.is_empty()
                                 && !prev.trim().is_empty()
-                                && token_similarity(prev, &verdict.summary) < 0.45
+                                && token_similarity(prev, compare_text) < 0.45
                         });
                     if workspace_progressed && new_defect && !rejected {
                         // Productive corrective work: the executor edited the
                         // workspace without rejecting advice and the advisor
                         // identified a materially distinct new defect. Reset
                         // consecutive disagreement rounds to 1 while keeping
-                        // `revise_total` as a hard loop ceiling.
+                        // `revise_total` as a strict monotonic ceiling.
                         self.task.rounds = 1;
                     } else {
                         self.task.rounds += 1;
@@ -5355,7 +5422,7 @@ impl Tracker {
                     self.task.last_dispute_kind = Some(dispute_kind);
                     self.task.last_revise_epoch = Some(self.task.epoch);
                     self.task.last_revise_checks = Some(self.task.check_runs);
-                    self.task.last_revise_summary = Some(verdict.summary.clone());
+                    self.task.last_revise_summary = Some(compare_text.to_owned());
                     self.task.last_response_stance = None;
                 }
                 Status::Proceed => {
@@ -5389,7 +5456,7 @@ impl Tracker {
             } else if status == Status::Proceed {
                 self.task.objection = None;
             }
-            let max_total_revises = self.limits.revision_rounds.saturating_mul(3).max(6);
+            let max_total_revises = self.limits.revision_rounds.saturating_mul(2).max(4);
             let ceiling_hit = self.task.revise_total >= max_total_revises;
             if status == Status::Revise
                 && (self.task.rounds >= self.limits.revision_rounds || ceiling_hit)
@@ -5413,6 +5480,35 @@ impl Tracker {
             }
         }
         resolution
+    }
+
+    /// Classifies the current review-cycle state across the 8 Section 13 causes
+    /// so orchestration can distinguish legitimate progress from repeated
+    /// objections, missing evidence, provider errors, or genuine technical deadlocks.
+    pub fn classify_review_progress(&self) -> ReviewProgressClassification {
+        if !self.task.pending.is_empty() || self.stale_verification().is_some() {
+            return ReviewProgressClassification::MissingEvidence;
+        }
+        match self.task.last_dispute_kind {
+            Some(DisputeKind::ExplicitRejection | DisputeKind::TechnicalDeadlock) => {
+                ReviewProgressClassification::GenuineTechnicalDisagreement
+            }
+            Some(DisputeKind::RepeatedObjection) => {
+                let progressed = self
+                    .task
+                    .last_revise_epoch
+                    .is_some_and(|prev| self.task.epoch > prev);
+                if progressed {
+                    ReviewProgressClassification::AlreadyAddressedRepeatedObjections
+                } else {
+                    ReviewProgressClassification::UnaddressedRepeatedObjections
+                }
+            }
+            Some(DisputeKind::StalledRevisions) => {
+                ReviewProgressClassification::UnaddressedRepeatedObjections
+            }
+            None => ReviewProgressClassification::SubstantiveProgressWithNewEvidence,
+        }
     }
 
     /// Evaluates whether the current standoff is eligible for independent
@@ -5577,7 +5673,7 @@ impl Tracker {
 
         // Routine technical dispute resolved within authorized scope: lift the
         // standoff pause so the executor can continue, while strictly preserving
-        // verification and review invariants.
+        // verification, review invariants, and the cumulative `revise_total` cap.
         let has_failed_checks = self.has_failed_checks();
         let has_stale_checks = self.stale_verification().is_some();
         let has_unverified_changes = self.rules.triggers.final_review
@@ -5591,7 +5687,8 @@ impl Tracker {
         self.task.standoff = false;
         self.paused = None;
         self.task.rounds = 0;
-        self.task.revise_total = 0;
+        // Preserve `self.task.revise_total` monotonically so arbitration cannot
+        // create unbounded multi-cycle review loops across one task.
         self.task.streak_advisors.clear();
         self.task.streak_substituted_by_arbitrator = false;
         self.task.blocks_in_a_row = 0;

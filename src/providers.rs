@@ -465,23 +465,28 @@ fn header_f64(headers: &HeaderMap, name: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
-fn parse_header_reset(raw: &str, now_ms: i64) -> Option<String> {
+fn parse_header_reset_with_ms(raw: &str, now_ms: i64) -> (Option<String>, Option<i64>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return (None, None);
     }
-    if let Some(formatted) = agents::AllowanceSnapshot::format_reset_value(&json!(trimmed), now_ms)
-    {
-        return Some(formatted);
-    }
-    // Duration strings such as "1s", "6m0s", "1h2m3s", "250ms".
-    if let Some(secs) = parse_short_duration_secs(trimmed) {
-        return agents::AllowanceSnapshot::format_reset_ms(
-            now_ms.saturating_add((secs * 1_000) as i64),
-            now_ms,
+    if let Some(ms) = agents::AllowanceSnapshot::parse_reset_ms(&json!(trimmed)) {
+        return (
+            agents::AllowanceSnapshot::format_reset_ms(ms, now_ms),
+            Some(ms),
         );
     }
-    None
+    if let Some(secs) = parse_short_duration_secs(trimmed) {
+        let ms = now_ms.saturating_add((secs * 1_000) as i64);
+        return (
+            agents::AllowanceSnapshot::format_reset_ms(ms, now_ms),
+            Some(ms),
+        );
+    }
+    (
+        agents::AllowanceSnapshot::format_reset_value(&json!(trimmed), now_ms),
+        None,
+    )
 }
 
 fn parse_short_duration_secs(raw: &str) -> Option<u64> {
@@ -523,7 +528,7 @@ fn parse_ratio_window(
     label: &str,
     limit: Option<f64>,
     remaining: Option<f64>,
-    reset: Option<String>,
+    reset: (Option<String>, Option<i64>),
     rate_limited: bool,
 ) -> Option<agents::AllowanceWindow> {
     let (limit, remaining) = (limit?, remaining?);
@@ -531,12 +536,15 @@ fn parse_ratio_window(
         return None;
     }
     let rem_pct = ((remaining / limit) * 100.0).clamp(0.0, 100.0);
-    Some(agents::AllowanceWindow::from_remaining_percent(
-        label,
-        rem_pct,
-        reset,
-        rate_limited || remaining == 0.0,
-    ))
+    Some(
+        agents::AllowanceWindow::from_remaining_percent(
+            label,
+            rem_pct,
+            reset.0,
+            rate_limited || remaining == 0.0,
+        )
+        .with_resets_at_ms(reset.1),
+    )
 }
 
 /// Parses official standard HTTP rate-limit response headers (`anthropic-ratelimit-*`,
@@ -549,25 +557,29 @@ pub fn parse_http_rate_limits(
     now_ms: i64,
 ) -> Option<agents::AllowanceSnapshot> {
     let is_429 = status == 429;
-    let retry_after_reset = header_f64(headers, "retry-after-ms")
-        .and_then(|ms| {
-            agents::AllowanceSnapshot::format_reset_ms(now_ms + ms.round() as i64, now_ms)
-        })
-        .or_else(|| {
-            header_str(headers, "retry-after").and_then(|v| {
-                if let Ok(secs) = v.parse::<f64>()
-                    && secs.is_finite()
-                    && secs >= 0.0
-                {
-                    agents::AllowanceSnapshot::format_reset_ms(
-                        now_ms + (secs * 1_000.0).round() as i64,
-                        now_ms,
-                    )
-                } else {
-                    parse_header_reset(v, now_ms)
-                }
-            })
-        });
+    let (retry_after_reset, retry_after_ms) =
+        if let Some(ms) = header_f64(headers, "retry-after-ms") {
+            let target = now_ms + ms.round() as i64;
+            (
+                agents::AllowanceSnapshot::format_reset_ms(target, now_ms),
+                Some(target),
+            )
+        } else if let Some(v) = header_str(headers, "retry-after") {
+            if let Ok(secs) = v.parse::<f64>()
+                && secs.is_finite()
+                && secs >= 0.0
+            {
+                let target = now_ms + (secs * 1_000.0).round() as i64;
+                (
+                    agents::AllowanceSnapshot::format_reset_ms(target, now_ms),
+                    Some(target),
+                )
+            } else {
+                parse_header_reset_with_ms(v, now_ms)
+            }
+        } else {
+            (None, None)
+        };
 
     let mut windows = Vec::new();
 
@@ -577,23 +589,25 @@ pub fn parse_http_rate_limits(
         ("anthropic-ratelimit-unified-7d", "7d"),
     ] {
         let util = header_f64(headers, &format!("{prefix}-utilization"));
-        let reset = header_str(headers, &format!("{prefix}-reset"))
-            .and_then(|v| parse_header_reset(v, now_ms));
+        let (reset, reset_ms) = header_str(headers, &format!("{prefix}-reset"))
+            .map_or((None, None), |v| parse_header_reset_with_ms(v, now_ms));
         let st = header_str(headers, &format!("{prefix}-status"))
             .unwrap_or("")
             .to_ascii_lowercase();
         let limited = matches!(st.as_str(), "rejected" | "rate_limited" | "exhausted");
         if let Some(u) = util {
             let used_pct = if u <= 1.0 { u * 100.0 } else { u };
-            windows.push(agents::AllowanceWindow::from_used_percent(
-                label, used_pct, reset, limited,
-            ));
+            windows.push(
+                agents::AllowanceWindow::from_used_percent(label, used_pct, reset, limited)
+                    .with_resets_at_ms(reset_ms),
+            );
         } else if limited || reset.is_some() {
             windows.push(agents::AllowanceWindow {
                 label: label.to_owned(),
                 used_percent: None,
                 remaining_percent: None,
                 resets_at: reset,
+                resets_at_ms: reset_ms,
                 rate_limited: limited,
             });
         }
@@ -610,7 +624,7 @@ pub fn parse_http_rate_limits(
             let limit = header_f64(headers, &format!("anthropic-ratelimit-{kind}-limit"));
             let remaining = header_f64(headers, &format!("anthropic-ratelimit-{kind}-remaining"));
             let reset = header_str(headers, &format!("anthropic-ratelimit-{kind}-reset"))
-                .and_then(|v| parse_header_reset(v, now_ms));
+                .map_or((None, None), |v| parse_header_reset_with_ms(v, now_ms));
             if let Some(win) = parse_ratio_window(label, limit, remaining, reset, is_429) {
                 windows.push(win);
             }
@@ -627,7 +641,7 @@ pub fn parse_http_rate_limits(
             let limit = header_f64(headers, &format!("x-ratelimit-limit{suffix}"));
             let remaining = header_f64(headers, &format!("x-ratelimit-remaining{suffix}"));
             let reset = header_str(headers, &format!("x-ratelimit-reset{suffix}"))
-                .and_then(|v| parse_header_reset(v, now_ms));
+                .map_or((None, None), |v| parse_header_reset_with_ms(v, now_ms));
             if let Some(win) = parse_ratio_window(label, limit, remaining, reset, is_429) {
                 windows.push(win);
             }
@@ -641,6 +655,7 @@ pub fn parse_http_rate_limits(
             used_percent: None,
             remaining_percent: None,
             resets_at: retry_after_reset,
+            resets_at_ms: retry_after_ms,
             rate_limited: true,
         });
     }
@@ -1139,6 +1154,21 @@ impl ProviderResponderFactory {
         )?;
         let response = CancellableBody::spawn(response, options.cancellation.clone());
 
+        if let Some(tracker) = current_activity_tracker() {
+            let owner = if model.name.is_empty() {
+                model.id.clone()
+            } else {
+                model.name.clone()
+            };
+            tracker.set_role(
+                crate::activity::RoleId::Executor,
+                crate::activity::ActivityState::WaitingForModel,
+                owner,
+                format!("Waiting for {} response", model.id),
+                Some(format!("Awaiting model output from {}", model.provider)),
+                None,
+            );
+        }
         emitter.start()?;
         if protocol == ProviderProtocol::AnthropicMessages && anthropic_shape.effort_messages {
             // Recorded so later requests replay this reply's effort marker.
@@ -1211,10 +1241,39 @@ impl ProviderResponderFactory {
             anthropic_beta,
         )?;
         let body = serde_json::to_vec(payload)?;
+        let owner = if model.name.is_empty() {
+            model.id.clone()
+        } else {
+            model.name.clone()
+        };
 
         let mut retry_index = 0;
         loop {
             ensure_not_cancelled(&options.cancellation)?;
+            if let Some(tracker) = current_activity_tracker() {
+                if retry_index == 0 {
+                    tracker.set_role(
+                        crate::activity::RoleId::Executor,
+                        crate::activity::ActivityState::Connecting,
+                        owner.clone(),
+                        format!("Connecting to {}", model.provider),
+                        Some(format!("Connecting to {}/{}", model.provider, model.id)),
+                        None,
+                    );
+                } else {
+                    tracker.set_role(
+                        crate::activity::RoleId::Executor,
+                        crate::activity::ActivityState::RetryingProvider,
+                        owner.clone(),
+                        format!(
+                            "Retrying {} ({}/{})",
+                            model.provider, retry_index, self.config.max_retries
+                        ),
+                        Some(format!("Retrying {}/{}", model.provider, model.id)),
+                        None,
+                    );
+                }
+            }
             // Only Mistral has a separate time-to-headers deadline; the
             // client's idle deadline bounds the wait for every protocol.
             let header_deadline = (protocol == ProviderProtocol::MistralConversations)
@@ -1254,6 +1313,7 @@ impl ProviderResponderFactory {
                     wait_for_retry(
                         &error,
                         retry_index,
+                        self.config.max_retries,
                         self.config.retry_delay_limit,
                         &options.cancellation,
                     )?;
@@ -1267,6 +1327,7 @@ impl ProviderResponderFactory {
                     wait_for_retry(
                         &error,
                         retry_index,
+                        self.config.max_retries,
                         self.config.retry_delay_limit,
                         &options.cancellation,
                     )?;
@@ -1577,10 +1638,44 @@ impl AgentSink<'_> {
     }
 }
 
+std::thread_local! {
+    static THREAD_ACTIVITY_TRACKER: std::cell::RefCell<Option<crate::activity::ActivityTracker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scopes an [`crate::activity::ActivityTracker`] onto the current worker
+/// thread while an executor provider request runs. Panic-safe via RAII drop.
+pub fn with_activity_tracker<T>(
+    tracker: Option<crate::activity::ActivityTracker>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<crate::activity::ActivityTracker>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            let _ = THREAD_ACTIVITY_TRACKER.try_with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
+    let prev =
+        THREAD_ACTIVITY_TRACKER.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), tracker));
+    let _guard = Restore(prev);
+    f()
+}
+
+fn current_activity_tracker() -> Option<crate::activity::ActivityTracker> {
+    THREAD_ACTIVITY_TRACKER
+        .try_with(|cell| cell.borrow().clone())
+        .ok()
+        .flatten()
+}
+
 impl crate::agents::Sink for AgentSink<'_> {
     fn text(&mut self, delta: &str) -> std::result::Result<(), String> {
         let write = |sink: &mut Self| -> Result<()> {
             sink.close_thinking()?;
+            let first = sink.text.is_none();
             let index = match sink.text {
                 Some(index) => index,
                 None => {
@@ -1589,6 +1684,22 @@ impl crate::agents::Sink for AgentSink<'_> {
                     index
                 }
             };
+            if !delta.is_empty()
+                && let Some(tracker) = current_activity_tracker()
+            {
+                if first {
+                    tracker.set_role(
+                        crate::activity::RoleId::Executor,
+                        crate::activity::ActivityState::ReceivingModelOutput,
+                        "",
+                        "Receiving model output",
+                        None,
+                        None,
+                    );
+                } else {
+                    tracker.touch_event(crate::activity::RoleId::Executor, None);
+                }
+            }
             sink.emitter.append_text(index, delta)
         };
         write(self).map_err(|error| error.to_string())
@@ -1597,6 +1708,7 @@ impl crate::agents::Sink for AgentSink<'_> {
     fn thinking(&mut self, delta: &str) -> std::result::Result<(), String> {
         let write = |sink: &mut Self| -> Result<()> {
             sink.close_text()?;
+            let first = sink.thinking.is_none();
             let index = match sink.thinking {
                 Some(index) => index,
                 None => {
@@ -1605,6 +1717,22 @@ impl crate::agents::Sink for AgentSink<'_> {
                     index
                 }
             };
+            if !delta.is_empty()
+                && let Some(tracker) = current_activity_tracker()
+            {
+                if first {
+                    tracker.set_role(
+                        crate::activity::RoleId::Executor,
+                        crate::activity::ActivityState::WaitingForModel,
+                        "",
+                        "Reasoning",
+                        None,
+                        None,
+                    );
+                } else {
+                    tracker.touch_event(crate::activity::RoleId::Executor, None);
+                }
+            }
             sink.emitter.append_thinking(index, delta)
         };
         write(self).map_err(|error| error.to_string())
@@ -1645,6 +1773,32 @@ fn run_driven_agent(
     let bridge = crate::agents::bridge().ok_or_else(|| {
         ProviderAdapterError::Agent("No coding agent is set up in this GoshCoder.".to_owned())
     })?;
+    if let Some(tracker) = current_activity_tracker() {
+        let owner = if model.name.is_empty() {
+            model.id.clone()
+        } else {
+            model.name.clone()
+        };
+        let (state, detail) = if bridge.has_sessions() {
+            (
+                crate::activity::ActivityState::WaitingForModel,
+                format!("Waiting for {} response", model.provider),
+            )
+        } else {
+            (
+                crate::activity::ActivityState::StartingProvider,
+                format!("Starting {} CLI", model.provider),
+            )
+        };
+        tracker.set_role(
+            crate::activity::RoleId::Executor,
+            state,
+            owner,
+            detail.clone(),
+            Some(detail),
+            None,
+        );
+    }
     emitter.start()?;
     let mut sink = AgentSink {
         emitter,
@@ -1682,11 +1836,41 @@ fn initial_assistant_message(model: &llm::Model) -> llm::AssistantMessage {
 fn wait_for_retry(
     error: &stream::ProviderError,
     retry_index: u32,
+    max_retries: u32,
     limit: stream::RetryDelayLimit,
     cancellation: &agent::CancellationToken,
 ) -> Result<()> {
     let delay = stream::retry_delay(error, retry_index, SystemTime::now(), limit)
         .map_err(|error| ProviderAdapterError::Protocol(error.to_string()))?;
+    if let Some(tracker) = current_activity_tracker() {
+        let rate_limited = error.status == 429
+            || error.message.to_ascii_lowercase().contains("rate limit")
+            || error
+                .message
+                .to_ascii_lowercase()
+                .contains("too many requests");
+        let retry_at_ms = crate::activity::now_ms().saturating_add(delay.as_millis() as i64);
+        let attempt = retry_index + 1;
+        let label = if rate_limited {
+            format!(
+                "Rate limited (retry {attempt}/{max_retries} in {:.0}s)",
+                delay.as_secs_f64()
+            )
+        } else {
+            format!(
+                "Retrying provider ({attempt}/{max_retries} in {:.0}s)",
+                delay.as_secs_f64()
+            )
+        };
+        tracker.set_retry(
+            crate::activity::RoleId::Executor,
+            rate_limited,
+            attempt,
+            max_retries,
+            retry_at_ms,
+            label,
+        );
+    }
     let deadline = Instant::now()
         .checked_add(delay)
         .unwrap_or_else(Instant::now);

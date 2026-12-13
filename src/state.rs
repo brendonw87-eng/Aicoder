@@ -197,9 +197,102 @@ pub struct App {
     /// [`Self::replace_messages`] and [`Self::replace_messages_from`],
     /// which keep this true.
     pub drawn_prefix: Cell<usize>,
+    /// Persistent Engineering Team sidebar view model (GoshCoder 2.3.3).
+    pub team_sidebar: TeamSidebarView,
+    /// Compact persistent roster vs expanded full-detail sidebar mode.
+    pub sidebar_mode: SidebarMode,
+    /// True when keyboard focus is on the sidebar for section navigation/scrolling.
+    pub sidebar_focused: bool,
+    /// True when the full-body Engineering Team overlay is open (narrow terminals or F4/Alt+T).
+    pub sidebar_overlay: bool,
+    /// Independent vertical scroll offset for the sidebar / team overlay.
+    pub sidebar_scroll: u16,
+    /// Largest valid sidebar scroll offset measured on the last draw.
+    pub sidebar_max_scroll: Cell<u16>,
+    /// Highlighted role index (`0..8`) when navigating the sidebar.
+    pub sidebar_selected: usize,
+    /// Roles collapsed by the user in Expanded detail mode.
+    pub sidebar_collapsed: std::collections::BTreeSet<crate::activity::RoleId>,
+    /// Last rendered sidebar rectangle `(x, y, width, height)` for independent mouse wheel scrolling.
+    pub last_sidebar_area: Cell<Option<(u16, u16, u16, u16)>>,
+    /// Last rendered terminal width so F3 automatically opens the overlay on `<96`-column screens.
+    pub last_terminal_width: Cell<u16>,
+    /// True when the focal activity is waiting passively on a provider/advisor/job rather than streaming tokens.
+    pub status_waiting: bool,
+    /// Compact team status hint shown on narrow terminals where the sidebar is collapsed.
+    pub team_hint: String,
     history_index: Option<usize>,
     draft: String,
     quit_armed_at: Option<Instant>,
+}
+
+/// Display density for the persistent Engineering Team sidebar.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SidebarMode {
+    #[default]
+    Compact,
+    Expanded,
+}
+
+/// One configured engineering role card in the persistent team sidebar.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TeamRoleCard {
+    pub role: crate::activity::RoleId,
+    pub role_label: String,
+    pub reasoning_badge: String,
+    pub model_short: String,
+    pub elapsed: Option<String>,
+    pub status_line: String,
+    pub active: bool,
+    pub waiting: bool,
+    pub warning: bool,
+    pub error: bool,
+    pub details: Vec<(String, String)>,
+}
+
+/// Lifecycle phase + finding/job metrics card in the Engineering Team sidebar.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LifecycleCard {
+    pub phase_label: String,
+    pub profile_label: String,
+    pub findings_open: usize,
+    pub blocking_open: usize,
+    pub jobs_running: usize,
+    pub paused: bool,
+    pub active: bool,
+    pub details: Vec<(String, String)>,
+}
+
+/// Background verification / long-running job card in the Engineering Team sidebar.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BackgroundCard {
+    pub running_count: usize,
+    pub completed_count: usize,
+    pub elapsed: Option<String>,
+    pub headline: String,
+    pub status_line: String,
+    pub active: bool,
+    pub warning: bool,
+    pub details: Vec<(String, String)>,
+}
+
+/// Structured live Engineering Team view rendered in the right-hand sidebar
+/// (and narrow-terminal Team overlay).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TeamSidebarView {
+    /// When false (e.g. minimal unit-test fixtures), falls back to legacy `app.sidebar`.
+    pub enabled: bool,
+    pub mode_badge: String,
+    pub session_title: String,
+    pub storage_note: String,
+    pub context_percent: Option<u8>,
+    pub context_summary: String,
+    pub roles: Vec<TeamRoleCard>,
+    pub lifecycle: LifecycleCard,
+    pub background: Option<BackgroundCard>,
+    pub workspace_path: String,
+    pub version: String,
+    pub plan_items: Vec<(bool, String)>,
 }
 
 /// A typed line in the responsive sidebar.
@@ -284,6 +377,18 @@ impl App {
             last_transcript_height: Cell::new(0),
             transcript_cache: RefCell::new(crate::ui::TranscriptCache::default()),
             drawn_prefix: Cell::new(0),
+            team_sidebar: TeamSidebarView::default(),
+            sidebar_mode: SidebarMode::Compact,
+            sidebar_focused: false,
+            sidebar_overlay: false,
+            sidebar_scroll: 0,
+            sidebar_max_scroll: Cell::new(0),
+            sidebar_selected: 0,
+            sidebar_collapsed: std::collections::BTreeSet::new(),
+            last_sidebar_area: Cell::new(None),
+            last_terminal_width: Cell::new(120),
+            status_waiting: false,
+            team_hint: String::new(),
             history_index: None,
             draft: String::new(),
             quit_armed_at: None,
@@ -403,6 +508,183 @@ impl App {
         self.drawn_prefix.set(self.drawn_prefix.get().min(kept));
     }
 
+    /// Scrolls the sidebar towards older/lower rows, never past its bottom.
+    pub fn sidebar_scroll_down(&mut self, rows: u16) {
+        let max = self.sidebar_max_scroll.get();
+        self.sidebar_scroll = self.sidebar_scroll.saturating_add(rows).min(max);
+    }
+
+    /// Scrolls the sidebar towards its top.
+    pub fn sidebar_scroll_up(&mut self, rows: u16) {
+        self.sidebar_scroll = self.sidebar_scroll.saturating_sub(rows);
+    }
+
+    /// Toggles Compact <-> Expanded detail mode on the Engineering Team sidebar.
+    pub fn toggle_sidebar_mode(&mut self) {
+        self.sidebar_mode = match self.sidebar_mode {
+            SidebarMode::Compact => SidebarMode::Expanded,
+            SidebarMode::Expanded => SidebarMode::Compact,
+        };
+        self.sidebar_scroll = 0;
+        self.status = match self.sidebar_mode {
+            SidebarMode::Compact => "Sidebar: compact engineering team roster".to_owned(),
+            SidebarMode::Expanded => {
+                "Sidebar: expanded role details (scroll ↑↓ / PgUp·PgDn)".to_owned()
+            }
+        };
+    }
+
+    /// Focuses/unfocuses the sidebar (or opens/closes the Team overlay on narrow `<96`-col terminals).
+    pub fn toggle_sidebar_focus(&mut self) {
+        if self.last_terminal_width.get() < 96 {
+            self.toggle_sidebar_overlay();
+            return;
+        }
+        self.sidebar_focused = !self.sidebar_focused;
+        self.status = if self.sidebar_focused {
+            "Sidebar focused (↑↓ navigate · Enter expand · F2 details · Esc return)".to_owned()
+        } else {
+            "Ready".to_owned()
+        };
+    }
+
+    /// Opens or closes the full-body Engineering Team overlay (for narrow terminals or full inspection).
+    pub fn toggle_sidebar_overlay(&mut self) {
+        self.sidebar_overlay = !self.sidebar_overlay;
+        self.sidebar_scroll = 0;
+        if !self.sidebar_overlay {
+            self.sidebar_focused = false;
+            self.status = "Ready".to_owned();
+        } else {
+            self.status =
+                "Engineering Team view (F2 compact/details · ↑↓ scroll · Enter toggle · Esc close)"
+                    .to_owned();
+        }
+    }
+
+    /// Returns true if terminal cell `(col, row)` falls within the sidebar or team overlay.
+    pub fn point_in_sidebar(&self, col: u16, row: u16) -> bool {
+        if self.sidebar_overlay {
+            return true;
+        }
+        let Some((x, y, w, h)) = self.last_sidebar_area.get() else {
+            return false;
+        };
+        col >= x && col < x.saturating_add(w) && row >= y && row < y.saturating_add(h)
+    }
+
+    fn sidebar_role_count(&self) -> usize {
+        // 6 roles + Lifecycle + optional Background = 7 or 8 navigable items.
+        self.team_sidebar.roles.len() + 1 + usize::from(self.team_sidebar.background.is_some())
+    }
+
+    fn role_at_sidebar_index(&self, idx: usize) -> Option<crate::activity::RoleId> {
+        if let Some(card) = self.team_sidebar.roles.get(idx) {
+            return Some(card.role);
+        }
+        if idx == self.team_sidebar.roles.len() {
+            return Some(crate::activity::RoleId::Lifecycle);
+        }
+        if idx == self.team_sidebar.roles.len() + 1 && self.team_sidebar.background.is_some() {
+            return Some(crate::activity::RoleId::BackgroundJobs);
+        }
+        None
+    }
+
+    fn handle_sidebar_key(&mut self, key: KeyEvent) -> Action {
+        let modifiers = key.modifiers;
+        match (key.code, modifiers) {
+            (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => self.handle_ctrl_c(),
+            (KeyCode::Esc, _) => {
+                self.sidebar_overlay = false;
+                self.sidebar_focused = false;
+                self.status = "Ready".to_owned();
+                Action::None
+            }
+            (KeyCode::Char('q'), m) if m.is_empty() && self.sidebar_overlay => {
+                self.sidebar_overlay = false;
+                self.sidebar_focused = false;
+                self.status = "Ready".to_owned();
+                Action::None
+            }
+            (KeyCode::F(2), _) | (KeyCode::Char('e'), KeyModifiers::NONE) => {
+                self.toggle_sidebar_mode();
+                Action::None
+            }
+            (KeyCode::Char('e'), m) if m.contains(KeyModifiers::ALT) => {
+                self.toggle_sidebar_mode();
+                Action::None
+            }
+            (KeyCode::F(3), _) => {
+                self.toggle_sidebar_focus();
+                Action::None
+            }
+            (KeyCode::Char('s'), m) if m.contains(KeyModifiers::ALT) => {
+                self.toggle_sidebar_focus();
+                Action::None
+            }
+            (KeyCode::F(4), _) => {
+                self.toggle_sidebar_overlay();
+                Action::None
+            }
+            (KeyCode::Char('t'), m) if m.contains(KeyModifiers::ALT) => {
+                self.toggle_sidebar_overlay();
+                Action::None
+            }
+            (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                if self.sidebar_mode == SidebarMode::Expanded && self.sidebar_scroll > 0 {
+                    self.sidebar_scroll_up(1);
+                } else {
+                    self.sidebar_selected = self.sidebar_selected.saturating_sub(1);
+                    self.sidebar_scroll_up(1);
+                }
+                Action::None
+            }
+            (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+                let count = self.sidebar_role_count().max(1);
+                if self.sidebar_selected + 1 < count {
+                    self.sidebar_selected += 1;
+                }
+                self.sidebar_scroll_down(1);
+                Action::None
+            }
+            (KeyCode::PageUp, _) => {
+                self.sidebar_scroll_up(6);
+                Action::None
+            }
+            (KeyCode::PageDown, _) => {
+                self.sidebar_scroll_down(6);
+                Action::None
+            }
+            (KeyCode::Home, _) => {
+                self.sidebar_scroll = 0;
+                self.sidebar_selected = 0;
+                Action::None
+            }
+            (KeyCode::End, _) => {
+                self.sidebar_scroll = self.sidebar_max_scroll.get();
+                let count = self.sidebar_role_count();
+                if count > 0 {
+                    self.sidebar_selected = count - 1;
+                }
+                Action::None
+            }
+            (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE) => {
+                if self.sidebar_mode == SidebarMode::Compact {
+                    self.sidebar_mode = SidebarMode::Expanded;
+                    self.sidebar_scroll = 0;
+                    self.status = "Sidebar: expanded role details".to_owned();
+                } else if let Some(role) = self.role_at_sidebar_index(self.sidebar_selected)
+                    && !self.sidebar_collapsed.remove(&role)
+                {
+                    self.sidebar_collapsed.insert(role);
+                }
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
     /// Sets whether Ctrl-C can safely exit an already-recorded session.
     pub fn set_recording_active(&mut self, recording_active: bool) {
         self.recording_active = recording_active;
@@ -455,7 +737,45 @@ impl App {
             }
         }
 
+        if self.sidebar_overlay || self.sidebar_focused {
+            return self.handle_sidebar_key(key);
+        }
+
         match (key.code, modifiers) {
+            // Persistent Engineering Team sidebar controls (compatible with existing chords).
+            (KeyCode::F(2), _) => {
+                self.toggle_sidebar_mode();
+                Action::None
+            }
+            (KeyCode::Char('e'), modifiers)
+                if modifiers.contains(KeyModifiers::ALT)
+                    && !modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.toggle_sidebar_mode();
+                Action::None
+            }
+            (KeyCode::F(3), _) => {
+                self.toggle_sidebar_focus();
+                Action::None
+            }
+            (KeyCode::Char('s'), modifiers)
+                if modifiers.contains(KeyModifiers::ALT)
+                    && !modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.toggle_sidebar_focus();
+                Action::None
+            }
+            (KeyCode::F(4), _) => {
+                self.toggle_sidebar_overlay();
+                Action::None
+            }
+            (KeyCode::Char('t'), modifiers)
+                if modifiers.contains(KeyModifiers::ALT)
+                    && !modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.toggle_sidebar_overlay();
+                Action::None
+            }
             // pi's fullscreen bindings: Ctrl-Home and Ctrl-End scroll to the
             // top and bottom without taking Home/End from the editor.
             (KeyCode::End, modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1106,7 +1426,11 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
     ("/tools", "List active tools", true),
     ("/status", "Show session information", true),
     ("/session", "Show session information", true),
-    ("/sidebar", "Show session information", true),
+    (
+        "/sidebar",
+        "Inspect or toggle Engineering Team sidebar (compact|expanded|overlay)",
+        true,
+    ),
     ("/hotkeys", "Show keyboard shortcuts", true),
     ("/messages", "Show transcript summary", true),
     ("/name", "Name this session", true),
@@ -1262,6 +1586,28 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
                 ("start", "Start a loop: <name> <task>", false),
                 ("archive", "Move an inactive loop out of the list", false),
                 ("delete", "Remove a loop and its state", false),
+            ],
+        ),
+        (
+            "/sidebar ",
+            &[
+                (
+                    "compact",
+                    "Switch sidebar to compact persistent team roster",
+                    true,
+                ),
+                (
+                    "expanded",
+                    "Switch sidebar to expanded role details view",
+                    true,
+                ),
+                ("overlay", "Toggle full-width Engineering Team view", true),
+                (
+                    "focus",
+                    "Focus sidebar for keyboard scrolling & folding",
+                    true,
+                ),
+                ("status", "Show session status summary in transcript", true),
             ],
         ),
     ];

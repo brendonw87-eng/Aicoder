@@ -22,7 +22,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     advisor_ui::{PanelView, Tone},
     markdown::{MarkdownRenderer, MarkdownRole},
-    state::{App, FileStatus, Message, MessageRole, SidebarKind, SidebarLine, TranscriptLayout},
+    state::{
+        App, BackgroundCard, FileStatus, LifecycleCard, Message, MessageRole, SidebarKind,
+        SidebarLine, SidebarMode, TeamRoleCard, TeamSidebarView, TranscriptLayout,
+    },
 };
 
 const BACKGROUND: Color = Color::Rgb(10, 10, 10);
@@ -86,17 +89,56 @@ fn strip_colors(buffer: &mut ratatui::buffer::Buffer) {
 
 fn draw_frame(frame: &mut Frame, app: &App) {
     let area = frame.area();
+    app.last_terminal_width.set(area.width);
     frame.render_widget(
         Block::default().style(Style::default().bg(BACKGROUND)),
         area,
     );
     if area.width < 20 || area.height < 8 {
+        app.last_sidebar_area.set(None);
         // Wrapped, not truncated, so the message survives a phone-width pane.
         let too_small = Paragraph::new("GoshCoder\nTerminal is too small")
             .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: true });
         frame.render_widget(too_small, area);
+        return;
+    }
+
+    if app.sidebar_overlay && app.team_sidebar.enabled {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(4),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        frame.render_widget(header(app, area.width), chunks[0]);
+        app.last_sidebar_area.set(Some((
+            chunks[1].x,
+            chunks[1].y,
+            chunks[1].width,
+            chunks[1].height,
+        )));
+        render_team_sidebar(frame, chunks[1], app, true);
+        let hint = "F2 compact/details · ↑↓ scroll · Enter fold · Esc close";
+        let status = truncate(
+            &sanitize(&app.status).replace('\n', " "),
+            usize::from(area.width.saturating_sub(hint.width() as u16 + 8)),
+        );
+        let dot = status_dot_color(app);
+        let pad = usize::from(area.width).saturating_sub(4 + status.width() + hint.width());
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("  ● ", Style::default().fg(dot)),
+                Span::styled(status, Style::default().fg(TEXT)),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(hint, Style::default().fg(MUTED)),
+            ]))
+            .style(Style::default().bg(BACKGROUND)),
+            chunks[2],
+        );
         return;
     }
 
@@ -112,14 +154,26 @@ fn draw_frame(frame: &mut Frame, app: &App) {
 
     render_main(frame, regions[0], app, sidebar_width == 0);
     if sidebar_width > 0 {
-        render_sidebar(frame, regions[2], &app.sidebar);
+        app.last_sidebar_area.set(Some((
+            regions[2].x,
+            regions[2].y,
+            regions[2].width,
+            regions[2].height,
+        )));
+        if app.team_sidebar.enabled {
+            render_team_sidebar(frame, regions[2], app, false);
+        } else {
+            render_sidebar(frame, regions[2], &app.sidebar);
+        }
+    } else {
+        app.last_sidebar_area.set(None);
     }
 }
 
 /// The sidebar appears from 96 columns, as in the previous interface.
 pub fn sidebar_width(total: u16) -> u16 {
     if total >= 96 {
-        (total / 3).clamp(32, 42)
+        (total / 3).clamp(34, 44)
     } else {
         0
     }
@@ -681,10 +735,20 @@ fn render_editor(frame: &mut Frame, area: Rect, app: &App, editor: &EditorWindow
     frame.set_cursor_position(Position::new(cursor_x, cursor_y));
 }
 
+fn status_dot_color(app: &App) -> Color {
+    if app.status_waiting {
+        AMBER
+    } else if app.streaming {
+        GREEN
+    } else {
+        CYAN
+    }
+}
+
 /// The key hints for what the keyboard does right now, longest first: the
 /// status bar shows the longest that fits beside the status, so an 80-column
 /// terminal keeps the essentials instead of losing every hint.
-fn status_hints(app: &App) -> &'static [&'static str] {
+fn status_hints(app: &App, compact: bool) -> &'static [&'static str] {
     if app
         .prompt
         .as_ref()
@@ -696,6 +760,11 @@ fn status_hints(app: &App) -> &'static [&'static str] {
         ]
     } else if app.prompt.is_some() {
         &["enter submit · esc cancel"]
+    } else if app.sidebar_focused {
+        &[
+            "↑↓ scroll · enter fold · F2 details · esc back",
+            "↑↓ scroll · F2 details · esc back",
+        ]
     } else if !app.suggestions().is_empty() {
         &[
             "↑↓ select · enter choose · esc close",
@@ -703,6 +772,21 @@ fn status_hints(app: &App) -> &'static [&'static str] {
         ]
     } else if app.streaming {
         &["esc abort  ·  type to steer", "esc abort"]
+    } else if app.team_sidebar.enabled {
+        if compact {
+            &[
+                "enter send · F4 team · / commands",
+                "F4 team · / commands",
+                "enter send · / commands",
+            ]
+        } else {
+            &[
+                "enter send · ctrl+j newline · F2 details · F3 team · / commands",
+                "enter send · F2 details · F3 team · / commands",
+                "enter send · F3 team · / commands",
+                "enter send · / commands",
+            ]
+        }
     } else {
         &[
             "enter send · ctrl+j newline · ctrl+l model · / commands",
@@ -716,13 +800,16 @@ fn status_hints(app: &App) -> &'static [&'static str] {
 /// too long to share the row wraps onto a second one instead of losing the
 /// hints.
 fn status_lines(app: &App, width: u16, compact: bool) -> Vec<Line<'static>> {
-    let (dot, text_style) = if app.streaming {
-        (ACCENT, Style::default().fg(TEXT))
+    let dot = status_dot_color(app);
+    let text_style = if app.streaming || app.status_waiting {
+        Style::default().fg(TEXT)
     } else {
-        (CYAN, Style::default().fg(MUTED))
+        Style::default().fg(MUTED)
     };
     let mut status = sanitize(&app.status).replace('\n', " ");
-    if compact && !app.context_hint.is_empty() {
+    if compact && !app.team_hint.is_empty() {
+        status = format!("{status}  ·  {}", sanitize(&app.team_hint));
+    } else if compact && !app.context_hint.is_empty() {
         status = format!("{status}  ·  {}", app.context_hint);
     }
     let width = usize::from(width);
@@ -732,7 +819,7 @@ fn status_lines(app: &App, width: u16, compact: bool) -> Vec<Line<'static>> {
     // warning does); a narrow terminal gives the row to the status instead.
     let room_beside = |hint: &str| width.saturating_sub(prefix + hint.width() + 2);
     let fits = |hint: &str| status.width() <= room_beside(hint) || room_beside(hint) >= 28;
-    let hints = status_hints(app);
+    let hints = status_hints(app, compact);
     let chosen = hints.iter().copied().find(|hint| fits(hint));
     let fits_hint = chosen.is_some();
     let hint = chosen.unwrap_or(hints[0]);
@@ -789,6 +876,772 @@ fn queued_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         )));
     }
     lines
+}
+
+/// Helper: builds a single left/right justified sidebar line within `width` cells.
+fn lr_line(
+    left: &str,
+    left_style: Style,
+    right: &str,
+    right_style: Style,
+    width: usize,
+    bg: Option<Color>,
+) -> Line<'static> {
+    let margin = 2usize;
+    let inner = width.saturating_sub(margin * 2).max(1);
+    let r_clean = sanitize(right).replace('\n', " ");
+    let r_w = r_clean.width();
+    let l_clean = sanitize(left).replace('\n', " ");
+    let (l_fit, r_fit, gap) = if r_w == 0 || inner <= r_w + 2 {
+        (truncate(&l_clean, inner), String::new(), 0)
+    } else {
+        let max_left = inner.saturating_sub(r_w + 1);
+        let l_fit = truncate(&l_clean, max_left);
+        let gap = inner.saturating_sub(l_fit.width() + r_w).max(1);
+        (l_fit, r_clean, gap)
+    };
+    let apply_bg = |s: Style| match bg {
+        Some(c) => s.bg(c),
+        None => s,
+    };
+    let mut spans = vec![
+        Span::styled("  ", apply_bg(Style::default())),
+        Span::styled(l_fit, apply_bg(left_style)),
+    ];
+    if !r_fit.is_empty() {
+        spans.push(Span::styled(" ".repeat(gap), apply_bg(Style::default())));
+        spans.push(Span::styled(r_fit, apply_bg(right_style)));
+    }
+    if bg.is_some() {
+        let used = margin + spans[1..].iter().map(|s| s.content.width()).sum::<usize>();
+        if width > used {
+            spans.push(Span::styled(
+                " ".repeat(width - used),
+                apply_bg(Style::default()),
+            ));
+        }
+    }
+    Line::from(spans)
+}
+
+fn role_status_color(card: &TeamRoleCard) -> Color {
+    if card.error {
+        RED
+    } else if card.warning || card.waiting {
+        AMBER
+    } else if card.active {
+        GREEN
+    } else {
+        MUTED
+    }
+}
+
+fn reasoning_badge_color(badge: &str) -> Color {
+    match badge.to_ascii_uppercase().as_str() {
+        "MAX" | "XHIGH" => ACCENT,
+        "HIGH" | "MEDIUM" => CYAN,
+        "LOW" | "MINIMAL" => BLUE,
+        _ => MUTED,
+    }
+}
+
+fn mode_badge_color(mode: &str) -> Color {
+    let low = mode.to_ascii_lowercase();
+    if low.contains("full") {
+        GREEN
+    } else if low.contains("assisted") {
+        AMBER
+    } else {
+        MUTED
+    }
+}
+
+fn compact_role_lines(
+    card: &TeamRoleCard,
+    width: usize,
+    dense: bool,
+    selected: bool,
+) -> Vec<Line<'static>> {
+    let bg = selected.then_some(SELECTED_BACKGROUND);
+    let label_fg = if selected { SELECTED_TEXT } else { MUTED };
+    let model_fg = if selected { SELECTED_TEXT } else { TEXT };
+    let status_fg = if selected {
+        SELECTED_TEXT
+    } else {
+        role_status_color(card)
+    };
+    let status_prefix = if card.active || card.waiting || card.warning || card.error {
+        "● "
+    } else {
+        ""
+    };
+    let status_text = format!("{status_prefix}{}", card.status_line);
+    let mut out = Vec::new();
+    if dense {
+        // 2-line persistent card: guarantees all 8 roles remain visible on 24-30 row screens
+        // without squeezing model names next to elapsed timers.
+        let left = if card.model_short.is_empty() {
+            card.role_label.clone()
+        } else {
+            format!("{}  {}", card.role_label, card.model_short)
+        };
+        out.push(lr_line(
+            &left,
+            Style::default().fg(model_fg).add_modifier(Modifier::BOLD),
+            &card.reasoning_badge,
+            Style::default()
+                .fg(reasoning_badge_color(&card.reasoning_badge))
+                .add_modifier(Modifier::BOLD),
+            width,
+            bg,
+        ));
+        let elapsed = card.elapsed.as_deref().unwrap_or("");
+        out.push(lr_line(
+            &format!("  {status_text}"),
+            Style::default().fg(status_fg),
+            elapsed,
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            width,
+            bg,
+        ));
+    } else {
+        // Full 3-line card matching the GOSHCODER — ENGINEERING TEAM design.
+        out.push(lr_line(
+            &card.role_label,
+            Style::default().fg(label_fg).add_modifier(Modifier::BOLD),
+            &card.reasoning_badge,
+            Style::default()
+                .fg(reasoning_badge_color(&card.reasoning_badge))
+                .add_modifier(Modifier::BOLD),
+            width,
+            bg,
+        ));
+        let elapsed = card.elapsed.as_deref().unwrap_or("");
+        out.push(lr_line(
+            &card.model_short,
+            Style::default().fg(model_fg).add_modifier(Modifier::BOLD),
+            elapsed,
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            width,
+            bg,
+        ));
+        out.push(lr_line(
+            &status_text,
+            Style::default().fg(status_fg),
+            "",
+            Style::default(),
+            width,
+            bg,
+        ));
+    }
+    out
+}
+
+fn compact_lifecycle_lines(
+    lc: &LifecycleCard,
+    width: usize,
+    dense: bool,
+    selected: bool,
+) -> Vec<Line<'static>> {
+    let bg = selected.then_some(SELECTED_BACKGROUND);
+    let phase_color = if lc.paused {
+        AMBER
+    } else if lc.blocking_open > 0 {
+        ACCENT
+    } else if lc.active {
+        GREEN
+    } else {
+        TEXT
+    };
+    let mut out = Vec::new();
+    out.push(lr_line(
+        "Lifecycle",
+        Style::default()
+            .fg(if selected { SELECTED_TEXT } else { MUTED })
+            .add_modifier(Modifier::BOLD),
+        &lc.phase_label,
+        Style::default()
+            .fg(phase_color)
+            .add_modifier(Modifier::BOLD),
+        width,
+        bg,
+    ));
+    let metrics = if width >= 42 && !dense {
+        format!(
+            "Findings {}  Blocking {}  Jobs running {}",
+            lc.findings_open, lc.blocking_open, lc.jobs_running
+        )
+    } else if width >= 36 {
+        format!(
+            "Findings {} · Blocking {} · Jobs {}",
+            lc.findings_open, lc.blocking_open, lc.jobs_running
+        )
+    } else {
+        format!(
+            "Find {} · Block {} · Jobs {}",
+            lc.findings_open, lc.blocking_open, lc.jobs_running
+        )
+    };
+    let metric_color = if lc.blocking_open > 0 {
+        AMBER
+    } else if lc.jobs_running > 0 {
+        CYAN
+    } else {
+        MUTED
+    };
+    out.push(lr_line(
+        if dense {
+            format!("  {metrics}")
+        } else {
+            metrics
+        }
+        .as_str(),
+        Style::default().fg(if selected {
+            SELECTED_TEXT
+        } else {
+            metric_color
+        }),
+        "",
+        Style::default(),
+        width,
+        bg,
+    ));
+    out
+}
+
+fn compact_background_lines(
+    bg_card: &BackgroundCard,
+    width: usize,
+    dense: bool,
+    selected: bool,
+) -> Vec<Line<'static>> {
+    let bg = selected.then_some(SELECTED_BACKGROUND);
+    let elapsed = bg_card.elapsed.as_deref().unwrap_or("");
+    let status_color = if bg_card.warning {
+        AMBER
+    } else if bg_card.active {
+        CYAN
+    } else {
+        MUTED
+    };
+    let mut out = Vec::new();
+    out.push(lr_line(
+        "Background verification",
+        Style::default()
+            .fg(if selected { SELECTED_TEXT } else { MUTED })
+            .add_modifier(Modifier::BOLD),
+        elapsed,
+        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        width,
+        bg,
+    ));
+    out.push(lr_line(
+        if dense {
+            format!("  {}", bg_card.headline)
+        } else {
+            bg_card.headline.clone()
+        }
+        .as_str(),
+        Style::default().fg(if selected { SELECTED_TEXT } else { TEXT }),
+        "",
+        Style::default(),
+        width,
+        bg,
+    ));
+    if !dense || !bg_card.status_line.is_empty() {
+        out.push(lr_line(
+            if dense {
+                format!("  {}", bg_card.status_line)
+            } else {
+                bg_card.status_line.clone()
+            }
+            .as_str(),
+            Style::default().fg(if selected {
+                SELECTED_TEXT
+            } else {
+                status_color
+            }),
+            "",
+            Style::default(),
+            width,
+            bg,
+        ));
+    }
+    out
+}
+
+/// One-line-per-role pinned roster strip shown above the scrollable details pane in Expanded mode.
+fn pinned_roster_strip(team: &TeamSidebarView, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for card in &team.roles {
+        let short_tag = match card.role {
+            crate::activity::RoleId::Executor => "EXEC",
+            crate::activity::RoleId::Advisor => "ADV ",
+            crate::activity::RoleId::Arbitrator => "ARB ",
+            crate::activity::RoleId::DecisionEngine => "JEV ",
+            crate::activity::RoleId::Summarizer => "SUM ",
+            crate::activity::RoleId::MissionManager => "RLPH",
+            crate::activity::RoleId::Lifecycle => "LIFE",
+            crate::activity::RoleId::BackgroundJobs => "BG  ",
+        };
+        let left = format!("{short_tag} {}", card.model_short);
+        let right = if let Some(el) = card.elapsed.as_deref().filter(|s| !s.is_empty()) {
+            el.to_owned()
+        } else {
+            truncate(&card.status_line, 16)
+        };
+        let r_color = if card.elapsed.is_some() {
+            AMBER
+        } else {
+            role_status_color(card)
+        };
+        lines.push(lr_line(
+            &left,
+            Style::default().fg(if card.active || card.waiting {
+                TEXT
+            } else {
+                MUTED
+            }),
+            &right,
+            Style::default().fg(r_color),
+            width,
+            None,
+        ));
+    }
+    lines.push(lr_line(
+        &format!("LIFE {}", team.lifecycle.phase_label),
+        Style::default().fg(if team.lifecycle.paused { AMBER } else { CYAN }),
+        &format!(
+            "{}F/{}B/{}J",
+            team.lifecycle.findings_open, team.lifecycle.blocking_open, team.lifecycle.jobs_running
+        ),
+        Style::default().fg(if team.lifecycle.blocking_open > 0 {
+            AMBER
+        } else {
+            MUTED
+        }),
+        width,
+        None,
+    ));
+    if let Some(bg_card) = team.background.as_ref() {
+        lines.push(lr_line(
+            &format!("BG   {}", truncate(&bg_card.headline, 18)),
+            Style::default().fg(if bg_card.active { CYAN } else { MUTED }),
+            bg_card.elapsed.as_deref().unwrap_or(""),
+            Style::default().fg(AMBER),
+            width,
+            None,
+        ));
+    }
+    lines
+}
+
+fn expanded_detail_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let team = &app.team_sidebar;
+    let inner = width.saturating_sub(4).max(1);
+    let mut lines = Vec::new();
+    let push_kv = |lines: &mut Vec<Line<'static>>, key: &str, val: &str| {
+        let joined = format!("{key}: {val}");
+        for (i, row) in wrap_plain(&sanitize(&joined), inner.saturating_sub(2).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            let lead = if i == 0 { "    " } else { "      " };
+            lines.push(Line::from(Span::styled(
+                format!("{lead}{row}"),
+                Style::default().fg(MUTED),
+            )));
+        }
+    };
+
+    for (idx, card) in team.roles.iter().enumerate() {
+        let selected = (app.sidebar_focused || app.sidebar_overlay) && app.sidebar_selected == idx;
+        let collapsed = app.sidebar_collapsed.contains(&card.role);
+        let chevron = if collapsed { "▸" } else { "▾" };
+        let bg = selected.then_some(SELECTED_BACKGROUND);
+        let right = match (
+            !card.reasoning_badge.is_empty(),
+            card.elapsed.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (true, Some(el)) => format!("{} · {el}", card.reasoning_badge),
+            (true, None) => card.reasoning_badge.clone(),
+            (false, Some(el)) => el.to_owned(),
+            (false, None) => String::new(),
+        };
+        lines.push(lr_line(
+            &format!("{chevron} {} · {}", card.role_label, card.model_short),
+            Style::default()
+                .fg(if selected { SELECTED_TEXT } else { TEXT })
+                .add_modifier(Modifier::BOLD),
+            &right,
+            Style::default().fg(if card.elapsed.is_some() {
+                AMBER
+            } else {
+                reasoning_badge_color(&card.reasoning_badge)
+            }),
+            width,
+            bg,
+        ));
+        if !collapsed {
+            lines.push(lr_line(
+                &format!("  ● {}", card.status_line),
+                Style::default().fg(role_status_color(card)),
+                "",
+                Style::default(),
+                width,
+                None,
+            ));
+            for (k, v) in &card.details {
+                push_kv(&mut lines, k, v);
+            }
+            lines.push(Line::from(""));
+        }
+    }
+
+    // Lifecycle expanded section
+    let lc_idx = team.roles.len();
+    let lc_sel = (app.sidebar_focused || app.sidebar_overlay) && app.sidebar_selected == lc_idx;
+    let lc_collapsed = app
+        .sidebar_collapsed
+        .contains(&crate::activity::RoleId::Lifecycle);
+    lines.push(lr_line(
+        &format!(
+            "{} Lifecycle · {}",
+            if lc_collapsed { "▸" } else { "▾" },
+            team.lifecycle.phase_label
+        ),
+        Style::default()
+            .fg(if lc_sel { SELECTED_TEXT } else { TEXT })
+            .add_modifier(Modifier::BOLD),
+        &team.lifecycle.profile_label,
+        Style::default().fg(ACCENT),
+        width,
+        lc_sel.then_some(SELECTED_BACKGROUND),
+    ));
+    if !lc_collapsed {
+        for (k, v) in &team.lifecycle.details {
+            push_kv(&mut lines, k, v);
+        }
+        lines.push(Line::from(""));
+    }
+
+    // Background jobs expanded section
+    if let Some(bg_card) = team.background.as_ref() {
+        let bg_idx = team.roles.len() + 1;
+        let bg_sel = (app.sidebar_focused || app.sidebar_overlay) && app.sidebar_selected == bg_idx;
+        let bg_collapsed = app
+            .sidebar_collapsed
+            .contains(&crate::activity::RoleId::BackgroundJobs);
+        lines.push(lr_line(
+            &format!(
+                "{} Background verification",
+                if bg_collapsed { "▸" } else { "▾" }
+            ),
+            Style::default()
+                .fg(if bg_sel { SELECTED_TEXT } else { TEXT })
+                .add_modifier(Modifier::BOLD),
+            bg_card.elapsed.as_deref().unwrap_or(""),
+            Style::default().fg(AMBER),
+            width,
+            bg_sel.then_some(SELECTED_BACKGROUND),
+        ));
+        if !bg_collapsed {
+            push_kv(&mut lines, "job", &bg_card.headline);
+            push_kv(&mut lines, "status", &bg_card.status_line);
+            for (k, v) in &bg_card.details {
+                push_kv(&mut lines, k, v);
+            }
+            lines.push(Line::from(""));
+        }
+    }
+
+    // Context, Plan, and Workspace footer
+    if !team.context_summary.is_empty() {
+        lines.push(lr_line(
+            "Context",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            team.context_percent
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "—".to_owned())
+                .as_str(),
+            Style::default().fg(ACCENT),
+            width,
+            None,
+        ));
+        if let Some(pct) = team.context_percent {
+            lines.push(sidebar_line(&SidebarLine::progress(pct), width));
+        }
+        push_kv(&mut lines, "usage", &team.context_summary);
+        lines.push(Line::from(""));
+    }
+    if !team.plan_items.is_empty() {
+        lines.push(lr_line(
+            "Plan",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            "",
+            Style::default(),
+            width,
+            None,
+        ));
+        for (done, text) in &team.plan_items {
+            lines.push(sidebar_line(
+                &SidebarLine {
+                    kind: SidebarKind::Todo { complete: *done },
+                    value: text.clone(),
+                },
+                width,
+            ));
+        }
+        lines.push(Line::from(""));
+    }
+    if !team.workspace_path.is_empty() {
+        lines.push(lr_line(
+            "Workspace",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            &team.storage_note,
+            Style::default().fg(MUTED),
+            width,
+            None,
+        ));
+        lines.push(sidebar_line(
+            &SidebarLine::path(&team.workspace_path),
+            width,
+        ));
+    }
+    if !team.version.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(sidebar_line(
+            &SidebarLine::brand(format!("● GoshCoder v{}", team.version)),
+            width,
+        ));
+    }
+    lines
+}
+
+fn render_team_sidebar(frame: &mut Frame, area: Rect, app: &App, is_overlay: bool) {
+    frame.render_widget(
+        Block::default().style(Style::default().bg(PANEL_BACKGROUND)),
+        area,
+    );
+    if area.width < 12 || area.height < 5 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let team = &app.team_sidebar;
+
+    // Pinned 3-row header: GOSHCODER — ENGINEERING TEAM + Mode badge + separator.
+    let title = if width >= 33 {
+        "GOSHCODER — ENGINEERING TEAM"
+    } else {
+        "ENGINEERING TEAM"
+    };
+    let mode_toggle_hint = if app.sidebar_focused {
+        "[FOCUSED]"
+    } else if app.sidebar_mode == SidebarMode::Expanded {
+        "[F2 compact]"
+    } else {
+        "[F2 details]"
+    };
+    let header_row_0 = lr_line(
+        title,
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        if width >= 46 || is_overlay {
+            mode_toggle_hint
+        } else {
+            ""
+        },
+        Style::default().fg(if app.sidebar_focused { ACCENT } else { MUTED }),
+        width,
+        None,
+    );
+    let short_hint = if app.sidebar_focused {
+        "FOCUS"
+    } else if app.sidebar_mode == SidebarMode::Expanded {
+        "F2 cmp"
+    } else {
+        "F2 det"
+    };
+    let ctx_badge = match team.context_percent {
+        Some(pct) => format!("{pct}% · {short_hint}"),
+        None => short_hint.to_owned(),
+    };
+    let ctx_pct_only = team
+        .context_percent
+        .map(|p| format!("{p}% ctx"))
+        .unwrap_or_default();
+    let header_row_1 = lr_line(
+        &team.mode_badge,
+        Style::default()
+            .fg(mode_badge_color(&team.mode_badge))
+            .add_modifier(Modifier::BOLD),
+        if width < 46 && !is_overlay {
+            &ctx_badge
+        } else {
+            ctx_pct_only.as_str()
+        },
+        Style::default().fg(MUTED),
+        width,
+        None,
+    );
+    let divider_color = if app.sidebar_focused { ACCENT } else { FAINT };
+    let header_row_2 = Line::from(Span::styled(
+        format!("  {}", "─".repeat(width.saturating_sub(4).max(1))),
+        Style::default().fg(divider_color),
+    ));
+
+    let header_area = Rect {
+        height: 3.min(area.height),
+        ..area
+    };
+    frame.render_widget(
+        Paragraph::new(vec![header_row_0, header_row_1, header_row_2])
+            .style(Style::default().bg(PANEL_BACKGROUND)),
+        header_area,
+    );
+
+    let body_area = Rect {
+        y: area.y.saturating_add(3),
+        height: area.height.saturating_sub(3),
+        ..area
+    };
+    if body_area.height == 0 {
+        app.sidebar_max_scroll.set(0);
+        return;
+    }
+
+    let body_h = usize::from(body_area.height);
+    let mut pinned_lines: Vec<Line<'static>> = Vec::new();
+    let scroll_lines: Vec<Line<'static>> = match app.sidebar_mode {
+        SidebarMode::Compact => {
+            // Choose full 3-line cards (matching the user's exact layout) whenever
+            // terminal height comfortably holds them; otherwise switch to the dense
+            // 2-line persistent roster so ALL 8 roles (including Jev and Haiku) stay
+            // visible on 24–35 row terminals without dropping anything!
+            let bg_extra = usize::from(team.background.is_some()) * 4;
+            let full_card_rows = team.roles.len() * 4 + 3 + bg_extra;
+            let dense = body_h < full_card_rows;
+            let spacer = !dense && body_h >= full_card_rows;
+            let mut rows = Vec::with_capacity(full_card_rows + 4);
+            for (idx, card) in team.roles.iter().enumerate() {
+                let sel = (app.sidebar_focused || is_overlay) && app.sidebar_selected == idx;
+                rows.extend(compact_role_lines(card, width, dense, sel));
+                if spacer {
+                    rows.push(Line::from(""));
+                }
+            }
+            let lc_sel =
+                (app.sidebar_focused || is_overlay) && app.sidebar_selected == team.roles.len();
+            rows.extend(compact_lifecycle_lines(
+                &team.lifecycle,
+                width,
+                dense,
+                lc_sel,
+            ));
+            if let Some(bg_card) = team.background.as_ref() {
+                if spacer {
+                    rows.push(Line::from(""));
+                }
+                let bg_sel = (app.sidebar_focused || is_overlay)
+                    && app.sidebar_selected == team.roles.len() + 1;
+                rows.extend(compact_background_lines(bg_card, width, dense, bg_sel));
+            }
+            // Add workspace/version footer if spare room remains in compact mode.
+            if rows.len() + 2 <= body_h && !team.version.is_empty() {
+                rows.push(Line::from(""));
+                rows.push(lr_line(
+                    &truncate_left(&team.workspace_path, width.saturating_sub(14).max(6)),
+                    Style::default().fg(MUTED),
+                    &format!("v{}", team.version),
+                    Style::default().fg(GREEN),
+                    width,
+                    None,
+                ));
+            }
+            rows
+        }
+        SidebarMode::Expanded => {
+            // Keep compact persistent team roster pinned at top whenever height permits,
+            // while detailed Section 18 role fields scroll independently below.
+            let strip = pinned_roster_strip(team, width);
+            if body_h >= strip.len() + 8 {
+                pinned_lines = strip;
+                pinned_lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {}",
+                        truncate(
+                            &format!(
+                                "─ DETAILS · ↑↓ scroll {}",
+                                "─".repeat(width.saturating_sub(24))
+                            ),
+                            width.saturating_sub(4).max(1)
+                        )
+                    ),
+                    Style::default().fg(FAINT),
+                )));
+            }
+            expanded_detail_lines(app, width)
+        }
+    };
+
+    let pinned_h = pinned_lines.len().min(body_h);
+    if pinned_h > 0 {
+        let pinned_area = Rect {
+            height: pinned_h as u16,
+            ..body_area
+        };
+        frame.render_widget(
+            Paragraph::new(pinned_lines[..pinned_h].to_vec())
+                .style(Style::default().bg(PANEL_BACKGROUND)),
+            pinned_area,
+        );
+    }
+
+    let scroll_area = Rect {
+        y: body_area.y.saturating_add(pinned_h as u16),
+        height: body_area.height.saturating_sub(pinned_h as u16),
+        ..body_area
+    };
+    let avail = usize::from(scroll_area.height);
+    if avail == 0 {
+        app.sidebar_max_scroll.set(0);
+        return;
+    }
+
+    let total = scroll_lines.len();
+    let max_scroll = total.saturating_sub(avail).min(usize::from(u16::MAX)) as u16;
+    app.sidebar_max_scroll.set(max_scroll);
+    let offset = usize::from(app.sidebar_scroll.min(max_scroll));
+    let mut visible: Vec<Line<'static>> =
+        scroll_lines.into_iter().skip(offset).take(avail).collect();
+
+    // Clear visual indicators when additional content exists above or below.
+    if offset > 0 && !visible.is_empty() {
+        visible[0] = lr_line(
+            &format!("↑ {offset} more above"),
+            Style::default().fg(CYAN),
+            "PgUp/↑",
+            Style::default().fg(MUTED),
+            width,
+            None,
+        );
+    }
+    let remaining_below = total.saturating_sub(offset + avail);
+    if remaining_below > 0 && visible.len() == avail && avail >= 2 {
+        let last_idx = visible.len() - 1;
+        visible[last_idx] = lr_line(
+            &format!("↓ {remaining_below} more below"),
+            Style::default().fg(CYAN),
+            "F3/wheel",
+            Style::default().fg(MUTED),
+            width,
+            None,
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(visible).style(Style::default().bg(PANEL_BACKGROUND)),
+        scroll_area,
+    );
 }
 
 fn render_sidebar(frame: &mut Frame, area: Rect, lines: &[SidebarLine]) {
@@ -2444,5 +3297,255 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(values.contains(&"Workspace"));
         assert!(values.contains(&"● GoshCoder"));
+    }
+
+    fn full_goshdos_team_view() -> crate::state::TeamSidebarView {
+        use crate::activity::RoleId;
+        use crate::state::{BackgroundCard, LifecycleCard, TeamRoleCard, TeamSidebarView};
+        TeamSidebarView {
+            enabled: true,
+            mode_badge: "Full Auto".to_owned(),
+            session_title: "Auto: Hardening · hardening".to_owned(),
+            storage_note: "recording · a1b2c3d4".to_owned(),
+            context_percent: Some(42),
+            context_summary: "42% · 84k / 200k tokens".to_owned(),
+            roles: vec![
+                TeamRoleCard {
+                    role: RoleId::Executor,
+                    role_label: "Executor".to_owned(),
+                    reasoning_badge: "HIGH".to_owned(),
+                    model_short: "Opus 5.5".to_owned(),
+                    elapsed: Some("13s".to_owned()),
+                    status_line: "Executing verification".to_owned(),
+                    active: true,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        ("Model".to_owned(), "claude-code/claude-opus-5-5".to_owned()),
+                        ("Reasoning".to_owned(), "high".to_owned()),
+                        ("Billing".to_owned(), "subscription".to_owned()),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::Advisor,
+                    role_label: "Advisor".to_owned(),
+                    reasoning_badge: "XHIGH".to_owned(),
+                    model_short: "Gemini Neon".to_owned(),
+                    elapsed: Some("2m 14s".to_owned()),
+                    status_line: "Reviewing hardening".to_owned(),
+                    active: true,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        (
+                            "Model".to_owned(),
+                            "openrouter/google/gemini-neon".to_owned(),
+                        ),
+                        (
+                            "Counts / Limits".to_owned(),
+                            "task 2/8 · sess 6/40 · rev 1/3".to_owned(),
+                        ),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::Arbitrator,
+                    role_label: "Arbitrator".to_owned(),
+                    reasoning_badge: "MAX".to_owned(),
+                    model_short: "Wonder Full".to_owned(),
+                    elapsed: None,
+                    status_line: "Standby".to_owned(),
+                    active: false,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        ("Model".to_owned(), "muse-code/muse-wonder-full".to_owned()),
+                        ("State".to_owned(), "Standby".to_owned()),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::DecisionEngine,
+                    role_label: "Decision engine".to_owned(),
+                    reasoning_badge: String::new(),
+                    model_short: "Jev 1.14".to_owned(),
+                    elapsed: None,
+                    status_line: "Retained · 57% / 70%".to_owned(),
+                    active: false,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        (
+                            "Resolved model".to_owned(),
+                            "typesafe/jev-1.14-20261014".to_owned(),
+                        ),
+                        ("Authority".to_owned(), "deterministic-policy".to_owned()),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::Summarizer,
+                    role_label: "Summarizer".to_owned(),
+                    reasoning_badge: "OFF".to_owned(),
+                    model_short: "Haiku 5.5".to_owned(),
+                    elapsed: None,
+                    status_line: "Idle".to_owned(),
+                    active: false,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        (
+                            "Model".to_owned(),
+                            "openrouter/anthropic/claude-haiku-5-5".to_owned(),
+                        ),
+                        ("Metered spend".to_owned(), "$0.0012".to_owned()),
+                    ],
+                },
+                TeamRoleCard {
+                    role: RoleId::MissionManager,
+                    role_label: "Mission manager".to_owned(),
+                    reasoning_badge: String::new(),
+                    model_short: "Ralph".to_owned(),
+                    elapsed: None,
+                    status_line: "Suspended during hardening".to_owned(),
+                    active: false,
+                    waiting: false,
+                    warning: false,
+                    error: false,
+                    details: vec![
+                        ("Mission".to_owned(), "goshdos-os".to_owned()),
+                        ("Iteration".to_owned(), "14 / 100".to_owned()),
+                    ],
+                },
+            ],
+            lifecycle: LifecycleCard {
+                phase_label: "Hardening".to_owned(),
+                profile_label: "hardening".to_owned(),
+                findings_open: 9,
+                blocking_open: 7,
+                jobs_running: 1,
+                paused: false,
+                active: true,
+                details: vec![
+                    ("Phase".to_owned(), "Hardening".to_owned()),
+                    ("Known metered task".to_owned(), "$2.4100".to_owned()),
+                ],
+            },
+            background: Some(BackgroundCard {
+                running_count: 1,
+                completed_count: 2,
+                elapsed: Some("12m 06s".to_owned()),
+                headline: "QEMU — USB 4Kn integration".to_owned(),
+                status_line: "Waiting for completion before continuing".to_owned(),
+                active: true,
+                warning: false,
+                details: vec![
+                    ("Job ID".to_owned(), "bg-3".to_owned()),
+                    ("Process".to_owned(), "pid 4219".to_owned()),
+                ],
+            }),
+            workspace_path: "~/src/GoshDOS".to_owned(),
+            version: "2.3.3".to_owned(),
+            plan_items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn engineering_team_sidebar_keeps_all_roles_accessible_across_all_terminal_sizes() {
+        let mut app = quiet_app();
+        app.team_sidebar = full_goshdos_team_view();
+        app.team_hint = "Full Auto · Hardening · 7B · 1 bg · 42% ctx".to_owned();
+
+        // Standard & wide terminals: sidebar renders directly with every configured role visible.
+        for (w, h) in [(100u16, 30u16), (120, 40), (160, 50), (200, 60)] {
+            app.sidebar_mode = crate::state::SidebarMode::Compact;
+            app.sidebar_overlay = false;
+            app.sidebar_scroll = 0;
+            let screen = rows(&render(&app, w, h)).join("\n");
+            assert!(
+                screen.contains("ENGINEERING TEAM"),
+                "{w}x{h} missing ENGINEERING TEAM header:\n{screen}"
+            );
+            assert!(
+                screen.contains("Full Auto"),
+                "{w}x{h} missing Full Auto badge"
+            );
+            // Every configured role including Jev and Haiku must be visible in the persistent roster!
+            for expected in [
+                "Opus 5.5",
+                "Gemini Neon",
+                "Wonder Full",
+                "Jev 1.14",
+                "Haiku 5.5",
+                "Ralph",
+                "Hardening",
+            ] {
+                assert!(
+                    screen.contains(expected),
+                    "{w}x{h} dropped `{expected}` from compact persistent roster:\n{screen}"
+                );
+            }
+            // Expanded mode exposes full provider/model IDs while keeping pinned roster strip.
+            app.sidebar_mode = crate::state::SidebarMode::Expanded;
+            let expanded = rows(&render(&app, w, h)).join("\n");
+            assert!(
+                expanded.contains("claude-code/claude-opus-5-5"),
+                "{w}x{h} expanded mode missing full executor identifier:\n{expanded}"
+            );
+            assert!(
+                expanded.contains("typesafe/jev-1.14-20261014") || app.sidebar_max_scroll.get() > 0,
+                "{w}x{h} expanded mode must either display Jev detail or expose scrolling"
+            );
+            // Scrolling down in expanded mode reaches Jev/Haiku/Background details.
+            app.sidebar_scroll = app.sidebar_max_scroll.get();
+            let scrolled = rows(&render(&app, w, h)).join("\n");
+            assert!(
+                scrolled.contains("bg-3") || scrolled.contains("QEMU"),
+                "{w}x{h} scrolling expanded details failed to reach background job details:\n{scrolled}"
+            );
+        }
+
+        // Narrow 80x24 terminal: shows compact team hint in status bar, and F4 overlay exposes EVERY role!
+        app.sidebar_mode = crate::state::SidebarMode::Compact;
+        app.sidebar_overlay = false;
+        app.sidebar_scroll = 0;
+        let narrow = rows(&render(&app, 80, 24)).join("\n");
+        assert!(
+            narrow.contains("Full Auto") && narrow.contains("Hardening"),
+            "80x24 must show compact team hint in status bar:\n{narrow}"
+        );
+        app.sidebar_overlay = true;
+        let overlay = rows(&render(&app, 80, 24)).join("\n");
+        for expected in [
+            "Opus 5.5",
+            "Gemini Neon",
+            "Wonder Full",
+            "Jev 1.14",
+            "Haiku 5.5",
+            "Ralph",
+        ] {
+            assert!(
+                overlay.contains(expected),
+                "80x24 Team overlay missing `{expected}`:\n{overlay}"
+            );
+        }
+    }
+
+    #[test]
+    fn engineering_team_sidebar_handles_long_model_names_and_standby_truthfully() {
+        let mut app = quiet_app();
+        let mut team = full_goshdos_team_view();
+        team.roles[0].model_short =
+            "Ultra Long Enterprise Model Name Edition 999999999999".to_owned();
+        app.team_sidebar = team;
+        let buf = render(&app, 120, 44);
+        let screen = rows(&buf).join("\n");
+        assert!(screen.contains("Standby"));
+        assert!(screen.contains("Idle"));
+        // Verify Arbitrator card (standby) does not display an active bullet.
+        assert!(!screen.contains("● Standby"));
+        assert!(!screen.contains("● Idle"));
     }
 }

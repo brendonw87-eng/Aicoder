@@ -3166,7 +3166,68 @@ impl Advice {
         // A response is asked to fit the budget; one that overshoots by a
         // wide margin is cut rather than allowed to crowd the context.
         let limit = (budget_tokens as usize * BYTES_PER_TOKEN) * 2;
-        clip_middle(&self.text, limit.max(2_000))
+        if self.text.len() <= limit.max(2_000) {
+            return self.text.clone();
+        }
+        // Preserve ALL actionable sections (Identified risks, Recommended
+        // approach, Required verification, Open questions, Recommendation status)
+        // when compressing a long response so objections near the end are NEVER lost!
+        let actionable = self.actionable_sections();
+        let target = limit.max(2_000);
+        if !actionable.is_empty() && actionable.len() <= target {
+            let head_room = target.saturating_sub(actionable.len()).saturating_sub(80);
+            if head_room >= 240 {
+                let head = utf8_prefix(self.text.trim(), head_room).trim_end();
+                return format!(
+                    "{head}\n\n[… assessment compressed; complete actionable sections preserved below …]\n\n{actionable}"
+                );
+            }
+            return actionable;
+        }
+        clip_middle(&self.text, target)
+    }
+
+    /// Extracts sections 2–6 (Identified risks, Recommended approach, Required
+    /// verification, Open questions, Recommendation status) so actionable
+    /// objections and evidence requirements are preserved verbatim even under
+    /// tight context compression and compared accurately across revision rounds.
+    pub fn actionable_sections(&self) -> String {
+        let mut capture = false;
+        let mut out = Vec::new();
+        for line in self.text.lines() {
+            let trimmed = line.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let cleaned = lower.trim_start_matches(['#', '*', ' ', '-', '•']);
+            if cleaned.starts_with("2.")
+                || cleaned.starts_with("3.")
+                || cleaned.starts_with("4.")
+                || cleaned.starts_with("5.")
+                || cleaned.starts_with("6.")
+                || cleaned.starts_with("identified risks")
+                || cleaned.starts_with("recommended approach")
+                || cleaned.starts_with("required verification")
+                || cleaned.starts_with("open questions")
+                || cleaned.starts_with("recommendation status")
+            {
+                capture = true;
+            }
+            if capture {
+                out.push(line);
+            }
+        }
+        out.join("\n").trim().to_owned()
+    }
+
+    /// Normalized actionable objection fingerprint used to distinguish repeated
+    /// objections from materially new findings across revision rounds (rather
+    /// than comparing only the 240-byte opening sentence).
+    pub fn actionable_fingerprint(&self) -> String {
+        let sections = self.actionable_sections();
+        if !sections.is_empty() {
+            clip_middle(&sections, 1_600)
+        } else {
+            clip_middle(self.text.trim(), 1_600)
+        }
     }
 
     /// A few lines that carry the decision forward: into later
@@ -4191,6 +4252,8 @@ pub struct Failure {
     pub message: String,
     /// Whether another attempt at the same advisor could succeed.
     retryable: bool,
+    /// Provider-supplied retry delay in seconds (e.g. from `Retry-After`), if any.
+    pub retry_after_secs: Option<u64>,
 }
 
 impl Failure {
@@ -4199,6 +4262,7 @@ impl Failure {
             kind,
             message: message.into(),
             retryable: false,
+            retry_after_secs: None,
         }
     }
 
@@ -4206,6 +4270,32 @@ impl Failure {
         self.retryable = true;
         self
     }
+
+    fn with_retry_after(mut self, secs: Option<u64>) -> Self {
+        self.retry_after_secs = secs;
+        self
+    }
+}
+
+fn parse_retry_after_secs(lower: &str) -> Option<u64> {
+    for marker in [
+        "retry-after:",
+        "retry-after ",
+        "retry after ",
+        "retry in ",
+        "try again in ",
+    ] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = lower[idx + marker.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>()
+                && n > 0
+            {
+                return Some(n.min(60));
+            }
+        }
+    }
+    None
 }
 
 impl fmt::Display for Failure {
@@ -4277,10 +4367,12 @@ fn classify(message: &llm::AssistantMessage, model: &llm::Model, provider: &str)
         "resource_exhausted",
     ]) || contains_status(&lower, "429")
     {
+        let retry_after = parse_retry_after_secs(&lower);
         let failure = Failure::new(
             FailureKind::RateLimited,
             format!("The advisor's provider {provider} is limiting requests: {shown}"),
-        );
+        )
+        .with_retry_after(retry_after);
         return if retryable {
             failure.retryable()
         } else {
@@ -5041,13 +5133,22 @@ impl Service {
                         && retried < request.retries =>
                 {
                     retried += 1;
-                    let delay = self
+                    let exp_delay = self
                         .backoff
                         .saturating_mul(1 << (retried - 1).min(8))
                         .min(MAX_BACKOFF);
+                    let delay = failure
+                        .retry_after_secs
+                        .map(Duration::from_secs)
+                        .map(|d| d.max(exp_delay).min(MAX_BACKOFF))
+                        .unwrap_or(exp_delay);
+                    let kind_label = if failure.kind == FailureKind::RateLimited {
+                        "rate-limited"
+                    } else {
+                        failure.kind.as_str()
+                    };
                     progress(format!(
-                        "{role_word} request failed ({}); retry {retried} of {} in {}s",
-                        failure.kind.as_str(),
+                        "{role_word} {kind_label}; retry {retried} of {} in {}s",
                         request.retries,
                         delay.as_secs_f64().ceil()
                     ));
@@ -5650,6 +5751,11 @@ fn sum_usage(first: &llm::Usage, second: &llm::Usage) -> llm::Usage {
         (None, None) => None,
         (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
     };
+    let sum_f64 = |a: f64, b: f64| {
+        let a = if a.is_finite() { a } else { 0.0 };
+        let b = if b.is_finite() { b } else { 0.0 };
+        a + b
+    };
     llm::Usage {
         input: first.input + second.input,
         output: first.output + second.output,
@@ -5658,8 +5764,14 @@ fn sum_usage(first: &llm::Usage, second: &llm::Usage) -> llm::Usage {
         cache_write_1h: both(first.cache_write_1h, second.cache_write_1h),
         reasoning: both(first.reasoning, second.reasoning),
         total_tokens: first.total_tokens + second.total_tokens,
-        // A price is the provider's to state. Nothing here derives one.
-        cost: llm::UsageCost::default(),
+        // Preserve provider-reported metered costs without fabricating prices.
+        cost: llm::UsageCost {
+            input: sum_f64(first.cost.input, second.cost.input),
+            output: sum_f64(first.cost.output, second.cost.output),
+            cache_read: sum_f64(first.cost.cache_read, second.cost.cache_read),
+            cache_write: sum_f64(first.cost.cache_write, second.cost.cache_write),
+            total: sum_f64(first.cost.total, second.cost.total),
+        },
     }
 }
 

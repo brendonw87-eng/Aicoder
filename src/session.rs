@@ -588,14 +588,12 @@ impl SessionRuntime {
     }
 
     pub fn name(&self) -> Option<String> {
-        self.with_tree(|tree| tree.name().to_owned())
-            .filter(|name| !name.is_empty())
+        self.recorder.name()
     }
 
     /// Uses the same name → first user message → ID fallback as session lists.
     pub fn title(&self) -> Option<String> {
-        let handle = self.handle()?;
-        self.with_tree(|tree| tree_title(tree).unwrap_or(handle.id))
+        self.recorder.title()
     }
 
     /// Takes startup, load, and fail-soft recording notices accumulated so far.
@@ -1492,9 +1490,47 @@ impl NoticeSink {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct RecorderMeta {
+    has_writer: bool,
+    recording: bool,
+    read_only: bool,
+    handle: Option<SessionHandle>,
+    name: Option<String>,
+    title: Option<String>,
+}
+
+impl RecorderMeta {
+    fn from_writer(writer: Option<&Writer>) -> Self {
+        let Some(writer) = writer else {
+            return Self::default();
+        };
+        let handle = SessionHandle {
+            id: writer.id().to_owned(),
+            path: writer.path().to_path_buf(),
+            read_only: writer.read_only(),
+        };
+        let tree = writer.tree();
+        let name = {
+            let n = tree.name();
+            (!n.is_empty()).then(|| n.to_owned())
+        };
+        let title = Some(tree_title(tree).unwrap_or_else(|| handle.id.clone()));
+        Self {
+            has_writer: true,
+            recording: writer.recording(),
+            read_only: writer.read_only(),
+            handle: Some(handle),
+            name,
+            title,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Recorder {
     state: Arc<Mutex<RecorderState>>,
+    meta: Arc<Mutex<RecorderMeta>>,
     notices: NoticeSink,
 }
 
@@ -1505,28 +1541,36 @@ struct RecorderState {
 
 impl Recorder {
     fn new(writer: Option<Writer>, notices: NoticeSink) -> Self {
+        let initial_meta = RecorderMeta::from_writer(writer.as_ref());
         Self {
             state: Arc::new(Mutex::new(RecorderState {
                 writer,
                 reported: false,
             })),
+            meta: Arc::new(Mutex::new(initial_meta)),
             notices,
         }
     }
 
+    fn refresh_meta_from(&self, writer: Option<&Writer>) {
+        let next = RecorderMeta::from_writer(writer);
+        *lock(&self.meta) = next;
+    }
+
     fn has_writer(&self) -> bool {
-        lock(&self.state).writer.is_some()
+        lock(&self.meta).has_writer
     }
 
     fn handle(&self) -> Option<SessionHandle> {
-        lock(&self.state)
-            .writer
-            .as_ref()
-            .map(|writer| SessionHandle {
-                id: writer.id().to_owned(),
-                path: writer.path().to_path_buf(),
-                read_only: writer.read_only(),
-            })
+        lock(&self.meta).handle.clone()
+    }
+
+    fn name(&self) -> Option<String> {
+        lock(&self.meta).name.clone()
+    }
+
+    fn title(&self) -> Option<String> {
+        lock(&self.meta).title.clone()
     }
 
     fn header(&self) -> Option<Header> {
@@ -1555,17 +1599,11 @@ impl Recorder {
     }
 
     fn read_only(&self) -> bool {
-        lock(&self.state)
-            .writer
-            .as_ref()
-            .is_some_and(Writer::read_only)
+        lock(&self.meta).read_only
     }
 
     fn recording(&self) -> bool {
-        lock(&self.state)
-            .writer
-            .as_ref()
-            .is_some_and(Writer::recording)
+        lock(&self.meta).recording
     }
 
     fn append(&self, entry: Entry) -> Result<String> {
@@ -1614,7 +1652,7 @@ impl Recorder {
     }
 
     fn mutate<T>(&self, operation: impl FnOnce(&mut Writer) -> sessionlog::Result<T>) -> Result<T> {
-        let (result, report) = {
+        let (result, report, next_meta) = {
             let mut state = lock(&self.state);
             let Some(writer) = state.writer.as_mut() else {
                 return Err(SessionRuntimeError::NotRecording);
@@ -1627,8 +1665,10 @@ impl Recorder {
             }
             let result = operation(writer);
             let report = result.as_ref().err().is_some_and(recording_failure);
-            (result, report)
+            let next_meta = RecorderMeta::from_writer(Some(writer));
+            (result, report, next_meta)
         };
+        *lock(&self.meta) = next_meta;
         match result {
             Ok(value) => Ok(value),
             Err(error) => {
@@ -1645,15 +1685,17 @@ impl Recorder {
     }
 
     fn sync(&self) -> Result<()> {
-        let (result, report) = {
+        let (result, report, next_meta) = {
             let mut state = lock(&self.state);
             let Some(writer) = state.writer.as_mut() else {
                 return Ok(());
             };
             let result = writer.sync();
             let report = result.as_ref().err().is_some_and(recording_failure);
-            (result, report)
+            let next_meta = RecorderMeta::from_writer(Some(writer));
+            (result, report, next_meta)
         };
+        *lock(&self.meta) = next_meta;
         match result {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -1670,13 +1712,19 @@ impl Recorder {
     }
 
     fn swap(&self, writer: Writer) -> Option<Writer> {
-        let mut state = lock(&self.state);
-        state.reported = false;
-        state.writer.replace(writer)
+        let (prev, next_meta) = {
+            let mut state = lock(&self.state);
+            state.reported = false;
+            let next_meta = RecorderMeta::from_writer(Some(&writer));
+            (state.writer.replace(writer), next_meta)
+        };
+        *lock(&self.meta) = next_meta;
+        prev
     }
 
     fn close(&self) -> Result<()> {
         let writer = lock(&self.state).writer.take();
+        self.refresh_meta_from(None);
         let Some(mut writer) = writer else {
             return Ok(());
         };

@@ -253,6 +253,8 @@ struct Fold {
     speaking: bool,
     /// Tool calls announced, and for an edit what it changes.
     tools: BTreeMap<String, String>,
+    /// Tool call IDs explicitly launched in the background (`run_in_background`).
+    background_tools: std::collections::BTreeSet<String>,
     pending: BTreeMap<String, Pending>,
     /// The asks' ids by the relay's number for them.
     asked: BTreeMap<u64, String>,
@@ -466,6 +468,21 @@ impl Shared {
                         if call.is_empty() || fold.tools.contains_key(&call) {
                             continue;
                         }
+                        let is_bg =
+                            block
+                                .get("input")
+                                .and_then(Value::as_object)
+                                .is_some_and(|inp| {
+                                    inp.get("run_in_background").and_then(Value::as_bool)
+                                        == Some(true)
+                                        || inp.get("runInBackground").and_then(Value::as_bool)
+                                            == Some(true)
+                                        || inp.get("background").and_then(Value::as_bool)
+                                            == Some(true)
+                                });
+                        if is_bg {
+                            fold.background_tools.insert(call.clone());
+                        }
                         let start = tool_start(&call, block);
                         fold.tools.insert(call, change_of(&start));
                         events.push(Event::ToolStarted(start));
@@ -508,16 +525,18 @@ impl Shared {
                         .join("\n"),
                     _ => String::new(),
                 };
+                let diff = if is_error {
+                    String::new()
+                } else {
+                    std::mem::take(change)
+                };
+                let background = !is_error && fold.background_tools.remove(&call);
                 events.push(Event::ToolFinished(ToolEnd {
                     id: call,
                     output,
                     is_error,
-                    background: false,
-                    diff: if is_error {
-                        String::new()
-                    } else {
-                        std::mem::take(change)
-                    },
+                    background,
+                    diff,
                 }));
             }
         }
@@ -1017,21 +1036,23 @@ fn parse_claude_rate_limit_event(line: &Value, now_ms: i64) -> Option<AllowanceS
         let label = map_type(&text(Some(entry), "rateLimitType"));
         let status = text(Some(entry), "status");
         let rate_limited = matches!(status.as_str(), "rejected" | "rate_limited" | "exhausted");
-        let resets_at = entry
-            .get("resetsAt")
-            .or_else(|| entry.get("resets_at"))
-            .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+        let reset_val = entry.get("resetsAt").or_else(|| entry.get("resets_at"));
+        let resets_at = reset_val.and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+        let resets_at_ms = reset_val.and_then(AllowanceSnapshot::parse_reset_ms);
         if let Some(util) = entry
             .get("utilization")
             .or_else(|| entry.get("usedPercent"))
             .and_then(Value::as_f64)
         {
-            return Some(AllowanceWindow::from_used_percent(
-                label,
-                normalize_pct(util),
-                resets_at,
-                rate_limited,
-            ));
+            return Some(
+                AllowanceWindow::from_used_percent(
+                    label,
+                    normalize_pct(util),
+                    resets_at,
+                    rate_limited,
+                )
+                .with_resets_at_ms(resets_at_ms),
+            );
         }
         if rate_limited || resets_at.is_some() || !status.is_empty() {
             return Some(AllowanceWindow {
@@ -1039,6 +1060,7 @@ fn parse_claude_rate_limit_event(line: &Value, now_ms: i64) -> Option<AllowanceS
                 used_percent: None,
                 remaining_percent: None,
                 resets_at,
+                resets_at_ms,
                 rate_limited,
             });
         }

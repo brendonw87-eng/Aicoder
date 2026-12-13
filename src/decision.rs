@@ -495,6 +495,14 @@ impl Answer {
     /// TypeSafe's documented exact formulas whenever the provider omits it
     /// (including `|2p - 1|` for `Noul`).
     pub fn effective_confidence(&self) -> f64 {
+        self.confidence_opt().unwrap_or(0.0)
+    }
+
+    /// Returns calibrated confidence when actually available from the provider
+    /// or derivable from a probability distribution; returns `None` when
+    /// confidence is missing/unavailable or the answer was a `Refusal` so
+    /// callers never fabricate missing confidence as `0%`.
+    pub fn confidence_opt(&self) -> Option<f64> {
         match self {
             Self::Choice {
                 probabilities,
@@ -503,7 +511,13 @@ impl Answer {
             } => confidence
                 .filter(|value| value.is_finite())
                 .map(|value| value.clamp(0.0, 1.0))
-                .unwrap_or_else(|| choice_confidence(probabilities.values().copied())),
+                .or_else(|| {
+                    let count = probabilities
+                        .values()
+                        .filter(|v| v.is_finite() && **v >= 0.0)
+                        .count();
+                    (count >= 2).then(|| choice_confidence(probabilities.values().copied()))
+                }),
             Self::Score {
                 probabilities,
                 confidence,
@@ -511,12 +525,18 @@ impl Answer {
             } => confidence
                 .filter(|value| value.is_finite())
                 .map(|value| value.clamp(0.0, 1.0))
-                .unwrap_or_else(|| score_confidence_from_map(probabilities)),
+                .or_else(|| {
+                    let valid_keys = probabilities
+                        .iter()
+                        .filter(|(k, v)| k.parse::<usize>().is_ok() && v.is_finite() && **v >= 0.0)
+                        .count();
+                    (valid_keys >= 2).then(|| score_confidence_from_map(probabilities))
+                }),
             Self::Noul { noul, confidence } => confidence
                 .filter(|value| value.is_finite())
                 .map(|value| value.clamp(0.0, 1.0))
-                .unwrap_or_else(|| noul_confidence(*noul)),
-            Self::Refusal => 0.0,
+                .or_else(|| noul.is_finite().then(|| noul_confidence(*noul))),
+            Self::Refusal => None,
         }
     }
 

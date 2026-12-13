@@ -74,10 +74,11 @@ const PREAMBLE_BUDGET: usize = 24_000;
 /// Agent sessions remembered for resuming.
 const REMEMBERED_SESSIONS: usize = 300;
 /// How long the end of a command an agent left running in the background is
-/// waited for when the agent's turn ends first. Long enough for a test
-/// suite; a command meant to keep running (a server) is given up on after
-/// it, and said to be unconfirmed.
-pub const BACKGROUND_WAIT: Duration = Duration::from_secs(30 * 60);
+/// waited for when the agent's turn ends first. Configurable via Auto Mode
+/// (`backgroundMaxWaitSeconds`); defaults to 4 hours so multi-hour QEMU,
+/// kernel, compiler, and sanitizer test suites are not abandoned at 30 minutes.
+pub const BACKGROUND_WAIT: Duration =
+    Duration::from_secs(crate::background::DEFAULT_BACKGROUND_JOB_TIMEOUT_SECS);
 
 pub fn is_agent_api(api: &str) -> bool {
     api == API
@@ -508,6 +509,9 @@ pub struct AllowanceWindow {
     pub remaining_percent: Option<f64>,
     /// Official reset time formatted for display, when reported.
     pub resets_at: Option<String>,
+    /// Absolute epoch milliseconds when this window resets, enabling live
+    /// relative countdowns that never freeze after fetch time.
+    pub resets_at_ms: Option<i64>,
     /// True when the provider explicitly reported this window as rate-limited or exhausted.
     pub rate_limited: bool,
 }
@@ -526,6 +530,7 @@ impl AllowanceWindow {
             used_percent: Some(used),
             remaining_percent: Some(remaining),
             resets_at,
+            resets_at_ms: None,
             rate_limited,
         }
     }
@@ -543,8 +548,35 @@ impl AllowanceWindow {
             used_percent: Some(used),
             remaining_percent: Some(remaining),
             resets_at,
+            resets_at_ms: None,
             rate_limited,
         }
+    }
+
+    pub fn with_resets_at_ms(mut self, resets_at_ms: Option<i64>) -> Self {
+        self.resets_at_ms = resets_at_ms;
+        self
+    }
+
+    /// Computes live countdown text from `resets_at_ms` relative to `now_ms`,
+    /// falling back to the static `resets_at` string only when no timestamp was parsed.
+    pub fn resets_display(&self, now_ms: i64) -> Option<String> {
+        if let Some(ms) = self.resets_at_ms
+            && ms > 0
+            && now_ms > 0
+        {
+            return AllowanceSnapshot::format_reset_ms(ms, now_ms);
+        }
+        self.resets_at
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// True when `resets_at_ms` has already passed relative to `now_ms`.
+    pub fn reset_has_passed(&self, now_ms: i64) -> bool {
+        self.resets_at_ms
+            .is_some_and(|ms| ms > 0 && now_ms > 0 && now_ms >= ms)
     }
 }
 
@@ -590,6 +622,13 @@ impl AllowanceSnapshot {
             fetched_at_ms: 0,
             stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
         }
+    }
+
+    pub fn age_ms(&self, now_ms: i64) -> Option<u64> {
+        if self.fetched_at_ms <= 0 || now_ms <= 0 {
+            return None;
+        }
+        Some(now_ms.saturating_sub(self.fetched_at_ms).max(0) as u64)
     }
 
     pub fn is_stale(&self, now_ms: i64) -> bool {
@@ -642,37 +681,53 @@ impl AllowanceSnapshot {
         }
     }
 
-    /// Formats an epoch seconds or milliseconds timestamp or ISO string into a
-    /// concise reset string when valid.
-    pub fn format_reset_value(value: &Value, now_ms: i64) -> Option<String> {
-        if let Some(n) = value.as_i64() {
-            let ms = if n > 10_000_000_000 { n } else { n * 1_000 };
-            return Self::format_reset_ms(ms, now_ms);
+    /// Parses an epoch seconds/milliseconds or RFC3339 timestamp into epoch milliseconds.
+    pub fn parse_reset_ms(value: &Value) -> Option<i64> {
+        if let Some(n) = value.as_i64()
+            && n > 0
+        {
+            return Some(if n > 10_000_000_000 { n } else { n * 1_000 });
         }
         if let Some(f) = value.as_f64()
             && f.is_finite()
             && f > 0.0
         {
             let n = f as i64;
-            let ms = if n > 10_000_000_000 { n } else { n * 1_000 };
-            return Self::format_reset_ms(ms, now_ms);
+            return Some(if n > 10_000_000_000 { n } else { n * 1_000 });
         }
         if let Some(s) = value.as_str() {
             let s = s.trim();
             if s.is_empty() {
                 return None;
             }
-            if let Ok(n) = s.parse::<i64>() {
-                let ms = if n > 10_000_000_000 { n } else { n * 1_000 };
-                return Self::format_reset_ms(ms, now_ms);
+            if let Ok(n) = s.parse::<i64>()
+                && n > 0
+            {
+                return Some(if n > 10_000_000_000 { n } else { n * 1_000 });
             }
             if let Ok(dt) =
                 time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
             {
                 let ms = (dt.unix_timestamp_nanos() / 1_000_000) as i64;
-                return Self::format_reset_ms(ms, now_ms);
+                if ms > 0 {
+                    return Some(ms);
+                }
             }
-            return Some(s.to_owned());
+        }
+        None
+    }
+
+    /// Formats an epoch seconds or milliseconds timestamp or ISO string into a
+    /// concise reset string when valid.
+    pub fn format_reset_value(value: &Value, now_ms: i64) -> Option<String> {
+        if let Some(ms) = Self::parse_reset_ms(value) {
+            return Self::format_reset_ms(ms, now_ms);
+        }
+        if let Some(s) = value.as_str() {
+            let s = s.trim();
+            if !s.is_empty() {
+                return Some(s.to_owned());
+            }
         }
         None
     }
@@ -2523,14 +2578,10 @@ impl Bridge {
                     let mut left = Vec::new();
                     {
                         let mut book = lock(&watching.background);
-                        let timed_out = book
-                            .iter()
-                            .filter(|(_, entry)| entry.wait)
-                            .map(|(id, _)| id.clone())
-                            .collect::<Vec<_>>();
-                        for id in timed_out {
-                            if let Some(entry) = book.remove(&id) {
-                                left.push(entry.start);
+                        for entry in book.values_mut() {
+                            if entry.wait {
+                                entry.wait = false;
+                                left.push(entry.start.clone());
                             }
                         }
                     }

@@ -28,6 +28,7 @@ use std::{
 use serde_json::json;
 
 use crate::{
+    activity::{ActivityState, ActivityTracker, RoleId},
     advisor::{self, Redactor, Scope},
     advisor_runtime::AdvisorRuntime,
     agent::{AssistantResponder, CancellationToken},
@@ -38,16 +39,21 @@ use crate::{
     },
     auto_lifecycle::{
         AUDIT_RESULT_TOOL_NAME, ArchivedSessionRecord, AuditCompletionStatus, AuditResultRecord,
-        AuditResultSubmission, CUSTOM_TYPE, ClassificationInput, DecisionAuthority,
-        DecisionHistoryEntry, DecisionTrigger, HARDENING_RESOLUTION_TOOL_NAME,
-        HardeningResolutionSubmission, LifecyclePhase, MAX_AUDIT_CLARIFICATION_ATTEMPTS,
-        OrchestrationPlan, PendingTransition, PersistedAutoState, RecoveryOutcome, TransitionStage,
-        TransitionTransaction, audit_result_tool_parameters, check_budget, check_decision_gate,
+        AuditResultSubmission, CUSTOM_TYPE, ClassificationInput, ContinuationAction,
+        DecisionAuthority, DecisionHistoryEntry, DecisionTrigger, HARDENING_RESOLUTION_TOOL_NAME,
+        HardeningResolutionSubmission, LifecyclePhase, LiveAccountingSnapshot, LiveRoleStatus,
+        LiveSessionSnapshot, MAX_AUDIT_CLARIFICATION_ATTEMPTS, OrchestrationPlan,
+        PendingTransition, PersistedAutoState, RecoveryOutcome, TransitionStage,
+        TransitionTransaction, audit_result_tool_parameters,
+        build_deterministic_hardening_complete_plan, check_budget, check_decision_gate,
         check_total_budget, classify_and_plan_checkpoint, classify_and_plan_initial,
-        explain_history_entry, extract_fenced_audit_result, extract_fenced_hardening_resolution,
-        format_active_session_label, hardening_resolution_tool_parameters, is_periodic_audit_due,
-        load_workspace_state, save_workspace_state, validate_audit_result_submission,
+        evaluate_hardening_acceptance, explain_history_entry, extract_fenced_audit_result,
+        extract_fenced_hardening_resolution, format_active_session_label,
+        hardening_resolution_tool_parameters, is_periodic_audit_due,
+        load_workspace_state_with_fallback, remove_live_session_snapshot,
+        save_live_session_snapshot, save_workspace_state, validate_audit_result_submission,
     },
+    background::BackgroundJobManager,
     catalog::Catalog,
     compaction,
     decision::{
@@ -90,11 +96,20 @@ pub enum AuditIngestionOutcome {
     },
 }
 
+/// Result of resuming Auto Mode with live session/advisor/Ralph context.
+#[derive(Clone, Debug)]
+pub struct ResumeOutcome {
+    pub message: String,
+    pub continuation: ContinuationAction,
+    pub transitioned_to_implementation: bool,
+}
+
 /// Snapshot of Auto Mode status for sidebar rendering, `/auto status`, and panels.
 #[derive(Clone, Debug)]
 pub struct AutoOverview {
     pub settings: AutoSettings,
     pub mode: OperatingMode,
+    pub mode_source: String,
     pub phase: LifecyclePhase,
     pub paused: bool,
     pub pause_reason: Option<String>,
@@ -112,16 +127,32 @@ pub struct AutoOverview {
     pub context_rotations: u32,
     pub audits_completed: u32,
     pub open_audit_findings: usize,
+    pub blocking_audit_findings: usize,
+    pub suspected_audit_findings: usize,
     pub active_audit_status: Option<String>,
     pub inconsistent_audit_notice: Option<String>,
+    pub paused_verified_hardening_notice: Option<String>,
     pub hardening_cycles: u32,
+    pub hardening_continuation_turns: u32,
+    pub hardening_resolution_submitted: bool,
+    pub hardening_advisor_reviewed: bool,
     pub escalations: u32,
     pub decisions_task: u32,
     pub decisions_session: u32,
     pub summarizations_task: u32,
     pub total_metered_cost_usd: f64,
+    pub executor_cost_usd: f64,
+    pub advisor_cost_usd: f64,
+    pub arbitrator_cost_usd: f64,
+    pub audits_cost_usd: f64,
+    pub specialist_cost_usd: f64,
     pub decision_cost_usd: f64,
     pub summarizer_cost_usd: f64,
+    pub executor_is_subscription: bool,
+    pub advisor_is_subscription: bool,
+    pub arbitrator_is_subscription: bool,
+    pub active_background_jobs: usize,
+    pub completed_background_jobs: usize,
     pub next_checkpoint: String,
     pub user_override_profile: Option<String>,
     pub user_override_phase: Option<LifecyclePhase>,
@@ -170,16 +201,19 @@ pub struct ShadowEvalItem {
 type CachedEngine = Arc<Mutex<Option<(String, Arc<DecisionEngine>)>>>;
 
 /// Tracks the last-synced AdvisorRuntime session totals so Auto Mode adds only
-/// newly incurred advisor/arbitrator calls and tokens to `PersistedAutoState.budgets`.
+/// newly incurred advisor/arbitrator calls, tokens, and metered cost to
+/// `PersistedAutoState.budgets`.
 #[derive(Clone, Debug, Default)]
 struct AdvisorSyncWatermark {
     session_id: String,
     advisor_calls: u32,
     advisor_in: u64,
     advisor_out: u64,
+    advisor_cost_usd: f64,
     arbitrator_calls: u32,
     arbitrator_in: u64,
     arbitrator_out: u64,
+    arbitrator_cost_usd: f64,
 }
 
 /// RAII guard that always clears `active_cancel` when a fallible operation returns.
@@ -202,6 +236,13 @@ pub struct AutoRuntime {
     responder: AssistantResponder,
     notices: SessionNoticeSender,
     recorder: SessionCustomRecorder,
+    activity: ActivityTracker,
+    background: BackgroundJobManager,
+    started_at_ms: i64,
+    /// Optional CLI `-auto=...` override preserved across `/trust` reloads.
+    cli_mode_override: Option<OperatingMode>,
+    /// Source of the effective mode (`cli-override`, `session-override`, `project-config`, `global-config`).
+    mode_source: Arc<Mutex<String>>,
     /// Fast-path atomic encoding of `OperatingMode` (0=Manual, 1=Assisted, 2=Full).
     mode_atomic: Arc<AtomicU8>,
     store: Arc<Mutex<AutoStore>>,
@@ -218,6 +259,8 @@ pub struct AutoRuntime {
     tx_seq: Arc<AtomicU64>,
     /// Watermark preventing duplicate accounting of AdvisorRuntime session totals.
     advisor_sync_watermark: Arc<Mutex<AdvisorSyncWatermark>>,
+    /// Short-TTL cache for `.ralph/` summary reads so 30 FPS sidebar frames avoid disk I/O.
+    ralph_summary_cache: Arc<Mutex<(i64, String)>>,
     /// Test-only fault injection point for verifying transactional rollback at every stage.
     #[cfg(test)]
     inject_tx_failure: Arc<Mutex<Option<(TransitionStage, String)>>>,
@@ -237,23 +280,88 @@ impl AutoRuntime {
         recorder: SessionCustomRecorder,
         mode_override: Option<OperatingMode>,
     ) -> Self {
+        let legacy_cwd = workspace_root.clone();
+        Self::new_with_tracking(
+            agent_dir,
+            workspace_root,
+            legacy_cwd,
+            project_trusted,
+            catalog,
+            responder,
+            notices,
+            recorder,
+            mode_override,
+            ActivityTracker::new(),
+            BackgroundJobManager::new(),
+        )
+    }
+
+    /// Creates a new `AutoRuntime` wired to the session's shared [`ActivityTracker`]
+    /// and [`BackgroundJobManager`], with legacy `cwd` fallback when upgrading from
+    /// 2.3.2 subdirectory invocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_tracking(
+        agent_dir: PathBuf,
+        workspace_root: PathBuf,
+        legacy_cwd: PathBuf,
+        project_trusted: bool,
+        catalog: Catalog,
+        responder: AssistantResponder,
+        notices: SessionNoticeSender,
+        recorder: SessionCustomRecorder,
+        mode_override: Option<OperatingMode>,
+        activity: ActivityTracker,
+        background: BackgroundJobManager,
+    ) -> Self {
         let store = AutoStore::load(&agent_dir, Some(&workspace_root), project_trusted);
         for warning in store.warnings() {
             notices.push(NOTICE_KIND, warning.clone());
         }
         let mut settings = store.settings();
-        if let Some(m) = mode_override {
+        let initial_source = if let Some(m) = mode_override {
             settings.mode = m;
-        }
-        let (mut state, load_warning) = load_workspace_state(&agent_dir, &workspace_root);
+            "cli-override".to_owned()
+        } else if project_trusted && store.project_keys().contains("mode") {
+            "project-config".to_owned()
+        } else {
+            "global-config".to_owned()
+        };
+        let (mut state, load_warning) =
+            load_workspace_state_with_fallback(&agent_dir, &workspace_root, &legacy_cwd);
         if let Some(warn) = load_warning {
             notices.push(NOTICE_KIND, warn);
         }
         let recovery = state.recover_interrupted_transition();
+        let mut dirty = false;
         if recovery != RecoveryOutcome::Clean {
             notices.push(NOTICE_KIND, format!("Recovery: {recovery}"));
+            dirty = true;
+        }
+        if !state.background_jobs.is_empty() {
+            background.restore_records(&state.background_jobs);
+            let reconciled = background.list();
+            if reconciled != state.background_jobs {
+                state.background_jobs = reconciled;
+                dirty = true;
+            }
+        }
+        if dirty {
             let _ = save_workspace_state(&agent_dir, &workspace_root, &state);
         }
+        let restored_wm = AdvisorSyncWatermark {
+            session_id: state
+                .advisor_sync_watermark_session
+                .clone()
+                .unwrap_or_default(),
+            advisor_calls: state.advisor_sync_watermark_consultations,
+            advisor_in: state.advisor_sync_watermark_in_tokens,
+            advisor_out: state.advisor_sync_watermark_out_tokens,
+            advisor_cost_usd: state.advisor_sync_watermark_cost_usd,
+            arbitrator_calls: state.advisor_sync_watermark_arbitrations,
+            arbitrator_in: state.arbitrator_sync_watermark_in_tokens,
+            arbitrator_out: state.arbitrator_sync_watermark_out_tokens,
+            arbitrator_cost_usd: state.arbitrator_sync_watermark_cost_usd,
+        };
 
         let mode_code = encode_mode(settings.mode);
         Self {
@@ -263,6 +371,11 @@ impl AutoRuntime {
             responder,
             notices,
             recorder,
+            activity,
+            background,
+            started_at_ms: now_millis(),
+            cli_mode_override: mode_override,
+            mode_source: Arc::new(Mutex::new(initial_source)),
             mode_atomic: Arc::new(AtomicU8::new(mode_code)),
             store: Arc::new(Mutex::new(store)),
             state: Arc::new(Mutex::new(state)),
@@ -271,7 +384,8 @@ impl AutoRuntime {
             transition_lock: Arc::new(Mutex::new(())),
             active_cancel: Arc::new(Mutex::new(None)),
             tx_seq: Arc::new(AtomicU64::new(1)),
-            advisor_sync_watermark: Arc::new(Mutex::new(AdvisorSyncWatermark::default())),
+            advisor_sync_watermark: Arc::new(Mutex::new(restored_wm)),
+            ralph_summary_cache: Arc::new(Mutex::new((0, String::new()))),
             #[cfg(test)]
             inject_tx_failure: Arc::new(Mutex::new(None)),
         }
@@ -319,6 +433,55 @@ impl AutoRuntime {
         &self.workspace_root
     }
 
+    pub fn activity(&self) -> &ActivityTracker {
+        &self.activity
+    }
+
+    pub fn background(&self) -> &BackgroundJobManager {
+        &self.background
+    }
+
+    pub fn mode_source(&self) -> String {
+        lock(&self.mode_source).clone()
+    }
+
+    pub fn invalidate_ralph_cache(&self) {
+        lock(&self.ralph_summary_cache).0 = 0;
+    }
+
+    /// Persists the current [`BackgroundJobManager`] records into workspace state
+    /// so surviving jobs are never lost or duplicated across restarts.
+    pub fn persist_background_jobs(&self) {
+        let jobs = self.background.list();
+        let mut st = lock(&self.state);
+        if st.background_jobs != jobs {
+            st.background_jobs = jobs;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+    }
+
+    /// Returns a recovery notice if workspace state was paused by 2.3.2 purely
+    /// on low Jev confidence after all blocking hardening findings were closed.
+    pub fn paused_verified_hardening_recovery_notice(&self) -> Option<String> {
+        lock(&self.state).detect_paused_verified_hardening_recovery()
+    }
+
+    /// Records that an independent advisor returned `proceed` for hardening
+    /// resolution in the current hardening cycle.
+    pub fn mark_hardening_advisor_reviewed(&self, consultation_id: Option<u64>) {
+        let mut st = lock(&self.state);
+        if st.phase == LifecyclePhase::Hardening
+            || st.pre_pause_phase == Some(LifecyclePhase::Hardening)
+        {
+            st.hardening_advisor_reviewed = true;
+            if consultation_id.is_some() {
+                st.hardening_advisor_consultation_id = consultation_id;
+            }
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        self.invalidate_cache();
+    }
+
     /// Injects a custom [`DecisionBackend`] (used by tests and offline simulations).
     pub fn set_decision_backend_override(&self, backend: Option<Arc<dyn DecisionBackend>>) {
         *lock(&self.backend_override) = backend;
@@ -335,12 +498,26 @@ impl AutoRuntime {
         }
     }
 
-    /// Reloads two-layer config store when project `/trust` changes.
+    /// Reloads two-layer config store when project `/trust` changes, preserving
+    /// any active CLI `-auto=...` or `/auto mode` session override.
     pub fn reload_trust(&self, project_trusted: bool) {
         let store = AutoStore::load(&self.agent_dir, Some(&self.workspace_root), project_trusted);
-        let mode = store.settings().mode;
+        let store_mode = store.settings().mode;
+        let project_sets_mode = project_trusted && store.project_keys().contains("mode");
         *lock(&self.store) = store;
-        self.mode_atomic.store(encode_mode(mode), Ordering::Release);
+        let current_source = lock(&self.mode_source).clone();
+        if let Some(cli_mode) = self.cli_mode_override {
+            self.mode_atomic
+                .store(encode_mode(cli_mode), Ordering::Release);
+        } else if current_source != "session-override" {
+            self.mode_atomic
+                .store(encode_mode(store_mode), Ordering::Release);
+            *lock(&self.mode_source) = if project_sets_mode {
+                "project-config".to_owned()
+            } else {
+                "global-config".to_owned()
+            };
+        }
         *lock(&self.engine) = None;
     }
 
@@ -376,6 +553,10 @@ impl AutoRuntime {
     /// Switches operating mode (`Manual`, `Assisted`, `Full`) and saves it in `scope`.
     pub fn set_mode(&self, scope: Scope, mode: OperatingMode) -> Result<(), String> {
         self.edit_store(|store| store.set(scope, "mode", json!(mode.as_str())))?;
+        *lock(&self.mode_source) = match scope {
+            Scope::Project => "project-config".to_owned(),
+            Scope::Global => "global-config".to_owned(),
+        };
         if mode == OperatingMode::Manual {
             self.cancel();
             let mut st = lock(&self.state);
@@ -389,6 +570,7 @@ impl AutoRuntime {
     /// Sets mode for this session only without altering saved `auto.json`.
     pub fn set_session_mode(&self, mode: OperatingMode) {
         self.mode_atomic.store(encode_mode(mode), Ordering::Release);
+        *lock(&self.mode_source) = "session-override".to_owned();
         if mode == OperatingMode::Manual {
             self.cancel();
             lock(&self.state).pending_transition = None;
@@ -540,6 +722,8 @@ impl AutoRuntime {
         let mut st = lock(&self.state);
         st.paused = false;
         st.pause_reason = None;
+        st.consecutive_no_progress_continuations = 0;
+        st.hardening_continuation_turns = 0;
         match st.phase {
             LifecyclePhase::Paused | LifecyclePhase::Blocked => {
                 st.phase = st.pre_pause_phase.take().unwrap_or_else(|| {
@@ -558,6 +742,402 @@ impl AutoRuntime {
         }
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         self.record_session_event("resumed", json!({ "phase": st.phase.as_str() }));
+    }
+
+    /// Resumes Auto Mode with live runtime handles:
+    /// 1. Recovers existing 2.3.2 sessions paused purely on low Jev confidence
+    ///    after all blocking hardening findings were verified and closed,
+    ///    deterministically transitioning to the configured return profile and
+    ///    resuming the suspended Ralph mission without repeating hardening.
+    /// 2. Resumes incomplete hardening sessions cleanly without repeating the
+    ///    completed independent audit, scheduling continuation or background wait.
+    pub fn resume_with_session(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_advisor: &dyn Fn(),
+    ) -> Result<ResumeOutcome, String> {
+        let settings = self.settings();
+        let st_snap = lock(&self.state).clone();
+        if st_snap
+            .detect_paused_verified_hardening_recovery()
+            .is_some()
+        {
+            let mut st_eval = st_snap.clone();
+            st_eval.paused = false;
+            st_eval.pause_reason = None;
+            st_eval.phase = LifecyclePhase::Hardening;
+            st_eval.pre_pause_phase = None;
+            let input = self.build_classification_input(
+                "Recover 2.3.2 paused-low-confidence verified hardening session",
+                DecisionTrigger::HardeningComplete,
+                &st_eval,
+                session,
+                advisor,
+                ralph,
+                None,
+            );
+            let acceptance =
+                evaluate_hardening_acceptance(&st_eval, &settings, &self.catalog, &input, true);
+            if acceptance.satisfied {
+                {
+                    let mut st = lock(&self.state);
+                    st.paused = false;
+                    st.pause_reason = None;
+                    st.phase = LifecyclePhase::Hardening;
+                    st.pre_pause_phase = None;
+                    st.hardening_resolution_submitted = true;
+                    st.hardening_advisor_reviewed = true;
+                    let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                }
+                let plan = build_deterministic_hardening_complete_plan(
+                    &st_eval,
+                    &settings,
+                    &input,
+                    &acceptance,
+                    None,
+                    Some("recovered 2.3.2 paused-low-confidence hardening session"),
+                    settings.decision.model.clone(),
+                    0,
+                    0,
+                    0.0,
+                );
+                let notices = self.execute_plan(&plan, session, advisor, ralph, sync_advisor)?;
+                self.invalidate_ralph_cache();
+                self.sync_live_snapshot(session, advisor, ralph);
+                let target_prof = plan
+                    .effective_profile
+                    .as_deref()
+                    .unwrap_or("configured return profile");
+                let summary = if notices.is_empty() {
+                    format!(
+                        "Recovered verified 2.3.2 hardening session deterministically: all blocking findings are resolved with evidence. Activated return profile `{target_prof}` without repeating hardening."
+                    )
+                } else {
+                    format!(
+                        "Recovered verified 2.3.2 hardening session deterministically (return profile `{target_prof}`):\n{}",
+                        notices.join("\n")
+                    )
+                };
+                return Ok(ResumeOutcome {
+                    message: summary,
+                    continuation: ContinuationAction::PhaseComplete,
+                    transitioned_to_implementation: true,
+                });
+            }
+        }
+
+        self.resume();
+        self.apply_active_profile(session, advisor, sync_advisor);
+        self.invalidate_ralph_cache();
+        let phase_now = lock(&self.state).phase;
+        let continuation = if phase_now == LifecyclePhase::Hardening {
+            self.plan_phase_continuation(session, advisor, ralph, true)
+        } else {
+            ContinuationAction::Idle
+        };
+        self.sync_live_snapshot(session, advisor, ralph);
+        let msg = match &continuation {
+            ContinuationAction::ContinuePhase { reason, .. } => {
+                format!(
+                    "Auto Mode resumed in {} ({reason}); continuing active mission without repeating completed work.",
+                    phase_now.title()
+                )
+            }
+            ContinuationAction::WaitForBackground { job_ids, reason } => {
+                format!(
+                    "Auto Mode resumed in {}; waiting for {} active background job(s) ({}): {reason}",
+                    phase_now.title(),
+                    job_ids.len(),
+                    job_ids.join(", ")
+                )
+            }
+            ContinuationAction::PauseWithReason { reason } => {
+                format!("Auto Mode paused: {reason}")
+            }
+            ContinuationAction::PhaseComplete | ContinuationAction::Idle => {
+                format!("Auto Mode resumed in {}.", phase_now.title())
+            }
+        };
+        Ok(ResumeOutcome {
+            message: msg,
+            continuation,
+            transitioned_to_implementation: false,
+        })
+    }
+
+    /// Separates lifecycle retention from execution continuation (Sections 7, 8, 9, 10).
+    ///
+    /// Called after a turn completes when `on_checkpoint` retained the current
+    /// phase (e.g., low-confidence Jev retention or active workload deferral).
+    /// Ensures incomplete Hardening or active background verification NEVER
+    /// silently returns to an ordinary idle `Ready` prompt while Ralph is
+    /// suspended.
+    pub fn plan_phase_continuation(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        last_turn_made_progress: bool,
+    ) -> ContinuationAction {
+        if !self.is_active() {
+            return ContinuationAction::Idle;
+        }
+        self.persist_background_jobs();
+        let settings = self.settings();
+        let st_snap = lock(&self.state).clone();
+        if st_snap.paused
+            || st_snap.phase.is_terminal_or_halted()
+            || st_snap.pending_transition.is_some()
+        {
+            return ContinuationAction::Idle;
+        }
+
+        // 1. Deliver completed background job results immediately if any finished.
+        let unnotified = self.background.unnotified_finished_jobs();
+        if !unnotified.is_empty()
+            && (st_snap.phase == LifecyclePhase::Hardening || st_snap.phase.is_audit())
+        {
+            let ids: Vec<String> = unnotified.iter().map(|j| j.id.clone()).collect();
+            let mut lines = Vec::new();
+            for job in &unnotified {
+                let exit_str = job
+                    .exit_code
+                    .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+                lines.push(format!(
+                    "- Job `{}` (`{}`): status={}, exit_code={}, verification={}. {}",
+                    job.id,
+                    job.display_label(),
+                    job.status.as_str(),
+                    exit_str,
+                    job.verification_status.as_str(),
+                    job.completion_result.as_deref().unwrap_or("")
+                ));
+            }
+            self.background.mark_notified(&ids);
+            self.persist_background_jobs();
+            let prompt = format!(
+                "[GoshCoder Background Verification Update]\n\
+                 The following monitored background job(s) completed during {}:\n{}\n\n\
+                 Inspect the actual results/logs above (never assume pass for unconfirmed exits), \
+                 do NOT re-run already-passing suites or duplicate still-running jobs, execute any \
+                 remaining required verification checks, and call `{}` once all blocking audit \
+                 findings are verified and resolved.",
+                st_snap.phase.title(),
+                lines.join("\n"),
+                HARDENING_RESOLUTION_TOOL_NAME
+            );
+            return ContinuationAction::ContinuePhase {
+                prompt,
+                reason: format!("background verification completed ({})", ids.join(", ")),
+            };
+        }
+
+        // 2. If monitored background jobs are still running, wait efficiently without
+        //    spawning duplicate jobs or silently dropping to Ready!
+        let monitored = self.background.monitored_running_jobs();
+        if !monitored.is_empty() {
+            let ids: Vec<String> = monitored.iter().map(|j| j.id.clone()).collect();
+            let first_label = monitored[0].display_label();
+            let reason = if monitored.len() == 1 {
+                format!("Waiting for background job `{first_label}` to finish before continuing")
+            } else {
+                format!(
+                    "Waiting for {} background jobs (`{first_label}`, …) to finish before continuing",
+                    monitored.len()
+                )
+            };
+            self.activity.set_role(
+                RoleId::BackgroundJobs,
+                ActivityState::WaitingForBackgroundProcess,
+                first_label.clone(),
+                "Waiting for completion before continuing",
+                Some(reason.clone()),
+                Some(monitored[0].timeout_seconds),
+            );
+            self.activity.set_role(
+                RoleId::Executor,
+                ActivityState::WaitingForBackgroundProcess,
+                "",
+                format!("Waiting for {first_label}"),
+                Some(reason.clone()),
+                Some(monitored[0].timeout_seconds),
+            );
+            return ContinuationAction::WaitForBackground {
+                job_ids: ids,
+                reason,
+            };
+        }
+
+        // 3. Phase-specific autonomous continuation (independent of suspended Ralph).
+        if st_snap.phase == LifecyclePhase::Hardening {
+            let input = self.build_classification_input(
+                "Evaluate hardening continuation",
+                DecisionTrigger::HardeningComplete,
+                &st_snap,
+                session,
+                advisor,
+                ralph,
+                None,
+            );
+            let acceptance =
+                evaluate_hardening_acceptance(&st_snap, &settings, &self.catalog, &input, false);
+            if acceptance.satisfied {
+                return ContinuationAction::PhaseComplete;
+            }
+            if acceptance.pause_required {
+                let reason = format!(
+                    "Hardening cannot exit automatically: {}",
+                    acceptance.missing_requirements.join("; ")
+                );
+                self.pause(Some(reason.clone()));
+                self.sync_session_label(session);
+                return ContinuationAction::PauseWithReason { reason };
+            }
+            if let Some(budget_err) =
+                check_total_budget(&st_snap.budgets, &settings.budgets.total_task)
+            {
+                let reason = format!("Hardening paused: {budget_err}");
+                self.pause(Some(reason.clone()));
+                self.sync_session_label(session);
+                return ContinuationAction::PauseWithReason { reason };
+            }
+
+            // Check unmonitored external agent background jobs explicitly (Section 10).
+            let unmonitored = self.background.unmonitored_external_jobs();
+            let (turns_now, no_progress_now) = {
+                let mut st = lock(&self.state);
+                st.hardening_continuation_turns = st.hardening_continuation_turns.saturating_add(1);
+                if last_turn_made_progress {
+                    st.consecutive_no_progress_continuations = 0;
+                } else {
+                    st.consecutive_no_progress_continuations =
+                        st.consecutive_no_progress_continuations.saturating_add(1);
+                }
+                let out = (
+                    st.hardening_continuation_turns,
+                    st.consecutive_no_progress_continuations,
+                );
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                out
+            };
+
+            if turns_now > settings.max_hardening_continuation_turns {
+                let reason = format!(
+                    "Hardening reached autonomous continuation limit ({}/{}); remaining requirements: {}",
+                    turns_now.saturating_sub(1),
+                    settings.max_hardening_continuation_turns,
+                    acceptance.missing_requirements.join("; ")
+                );
+                self.pause(Some(reason.clone()));
+                self.sync_session_label(session);
+                return ContinuationAction::PauseWithReason { reason };
+            }
+            if no_progress_now >= 3 {
+                let reason = if !unmonitored.is_empty() {
+                    let labels: Vec<String> =
+                        unmonitored.iter().map(|j| j.display_label()).collect();
+                    format!(
+                        "Hardening paused after {no_progress_now} check-ins with no observable progress while unmonitored external background job(s) ({}) remain open (external provider does not expose PID or exit notifications). Remaining requirements: {}",
+                        labels.join(", "),
+                        acceptance.missing_requirements.join("; ")
+                    )
+                } else {
+                    format!(
+                        "Hardening paused after {no_progress_now} consecutive continuation turns with no observable file, test, or finding progress. Remaining requirements: {}",
+                        acceptance.missing_requirements.join("; ")
+                    )
+                };
+                self.pause(Some(reason.clone()));
+                self.sync_session_label(session);
+                return ContinuationAction::PauseWithReason { reason };
+            }
+
+            let open_findings_list: Vec<String> = st_snap
+                .audit_findings
+                .iter()
+                .filter(|f| !f.resolved && f.blocking)
+                .take(12)
+                .map(|f| format!("- [{}] {}: {}", f.finding_id, f.severity, f.summary))
+                .collect();
+            let unmonitored_note = if unmonitored.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = unmonitored
+                    .iter()
+                    .map(|j| {
+                        format!(
+                            "- `{}` ({}): {}",
+                            j.display_label(),
+                            j.provider,
+                            j.monitoring_limitation.as_deref().unwrap_or(
+                                "provider does not expose PID or out-of-turn exit notifications"
+                            )
+                        )
+                    })
+                    .collect();
+                format!(
+                    "\nUnmonitored external background task(s):\n{}\nCheck their status/output explicitly before assuming completion.\n",
+                    items.join("\n")
+                )
+            };
+            let findings_section = if open_findings_list.is_empty() {
+                "All blocking findings are marked resolved; complete the remaining verification/review requirements below.".to_owned()
+            } else {
+                format!(
+                    "Open blocking findings ({}):\n{}",
+                    st_snap.open_blocking_findings_count(),
+                    open_findings_list.join("\n")
+                )
+            };
+            let prompt = format!(
+                "[GoshCoder Hardening Continuation {turns_now}/{}]\n\
+                 Hardening phase remains active and incomplete (Ralph is suspended until hardening exit criteria pass).\n\n\
+                 Missing exit requirements:\n- {}\n\n\
+                 {findings_section}{unmonitored_note}\n\
+                 Instructions:\n\
+                 1. Continue directly from current commits and working tree — do NOT restart already-completed passing tests or duplicate running background jobs.\n\
+                 2. Finish remaining fixes and verification checks with real command evidence.\n\
+                 3. Once all blocking findings are fixed and verified, call `{}` with concrete resolution and verification evidence.",
+                settings.max_hardening_continuation_turns,
+                acceptance.missing_requirements.join("\n- "),
+                HARDENING_RESOLUTION_TOOL_NAME
+            );
+            return ContinuationAction::ContinuePhase {
+                prompt,
+                reason: format!(
+                    "hardening incomplete ({} missing requirement(s), turn {turns_now}/{})",
+                    acceptance.missing_requirements.len(),
+                    settings.max_hardening_continuation_turns
+                ),
+            };
+        }
+
+        ContinuationAction::Idle
+    }
+
+    /// Marks any unmonitored external jobs from `session_id` resolved when the
+    /// executor has subsequently recorded fresh passing checks.
+    pub fn reconcile_unmonitored_external_jobs_if_verified(&self, advisor: &AdvisorRuntime) {
+        if !advisor.has_fresh_passing_checks() {
+            return;
+        }
+        let unmonitored = self.background.unmonitored_external_jobs();
+        if unmonitored.is_empty() {
+            return;
+        }
+        for job in unmonitored {
+            let _ = self.background.complete(
+                &job.id,
+                crate::background::BackgroundJobStatus::Completed,
+                Some(0),
+                crate::background::BackgroundVerificationStatus::Passed,
+                "Confirmed complete via subsequent fresh passing verification checks.",
+            );
+            self.background.mark_notified(std::slice::from_ref(&job.id));
+        }
+        self.persist_background_jobs();
     }
 
     /// Sets or clears explicit user profile or phase overrides (Section 7 & 21:
@@ -595,6 +1175,7 @@ impl AutoRuntime {
         *lock(&self.state) = fresh.clone();
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &fresh);
         self.invalidate_cache();
+        self.invalidate_ralph_cache();
         self.record_session_event("reset", json!({}));
     }
 
@@ -647,7 +1228,171 @@ impl AutoRuntime {
         self.edit_store(|store| store.import_bundle(scope, &bundle))
     }
 
-    /// Produces an [`AutoOverview`] for sidebar and `/auto status`.
+    /// Atomically persists a live runtime snapshot so external `goshcoder auto status`
+    /// commands inspect real active mode, models, activities, background jobs, and
+    /// accounting instead of presenting global Manual defaults.
+    pub fn sync_live_snapshot(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+    ) {
+        let ov = self.overview(session, advisor, ralph);
+        let (model, thinking, _, _) = session.agent().model_and_streaming_meta();
+        let (session_tokens, session_cost_usd, has_unknown_session_cost) =
+            session.agent().session_usage_totals();
+        let act_snap = self.activity.snapshot();
+        let adv_ov = advisor.overview();
+
+        let role_status = |role: RoleId, model_name: String, reasoning: String, billing: String| {
+            let entry = act_snap.role(role);
+            LiveRoleStatus {
+                role: role.title().to_owned(),
+                model: model_name,
+                reasoning,
+                billing,
+                state: entry
+                    .map(|e| e.state.as_str().to_owned())
+                    .unwrap_or_else(|| ActivityState::Idle.as_str().to_owned()),
+                detail: entry.map(|e| e.display_summary()).unwrap_or_default(),
+                started_at_ms: entry.and_then(|e| e.started_at_ms),
+                last_event_at_ms: entry.and_then(|e| e.last_event_at_ms),
+            }
+        };
+
+        let exec_billing = if ov.executor_is_subscription || agents::is_agent_api(&model.api) {
+            "subscription/agent".to_owned()
+        } else {
+            "metered-api".to_owned()
+        };
+        let adv_billing = if ov.advisor_is_subscription {
+            "subscription/agent".to_owned()
+        } else {
+            "metered-api".to_owned()
+        };
+        let arb_billing = if ov.arbitrator_is_subscription {
+            "subscription/agent".to_owned()
+        } else {
+            "metered-api".to_owned()
+        };
+
+        let roles = vec![
+            role_status(
+                RoleId::Executor,
+                ov.active_executor.clone(),
+                thinking,
+                exec_billing,
+            ),
+            role_status(
+                RoleId::Advisor,
+                ov.active_advisor.clone(),
+                adv_ov.settings.thinking.clone(),
+                adv_billing,
+            ),
+            role_status(
+                RoleId::Arbitrator,
+                ov.active_arbitrator.clone(),
+                adv_ov.settings.arbitrator.thinking.clone(),
+                arb_billing,
+            ),
+            role_status(
+                RoleId::DecisionEngine,
+                ov.decision_engine.clone(),
+                String::new(),
+                "metered-api".to_owned(),
+            ),
+            role_status(
+                RoleId::Summarizer,
+                ov.summarizer.clone(),
+                ov.settings.summarizer.thinking.clone(),
+                "metered-api".to_owned(),
+            ),
+            role_status(
+                RoleId::MissionManager,
+                "Ralph".to_owned(),
+                String::new(),
+                "local".to_owned(),
+            ),
+        ];
+
+        let snapshot = LiveSessionSnapshot {
+            schema_version: 1,
+            pid: std::process::id(),
+            started_at_ms: self.started_at_ms,
+            updated_at_ms: now_millis(),
+            session_id: session.agent().session_id(),
+            workspace: self.workspace_root.to_string_lossy().into_owned(),
+            effective_mode: ov.mode.as_str().to_owned(),
+            mode_source: ov.mode_source.clone(),
+            phase: ov.phase.as_str().to_owned(),
+            paused: ov.paused,
+            pause_reason: ov.pause_reason.clone(),
+            active_profile: ov.active_profile.clone(),
+            executor: ov.active_executor.clone(),
+            advisor: ov.active_advisor.clone(),
+            arbitrator: ov.active_arbitrator.clone(),
+            decision_engine: ov.decision_engine.clone(),
+            summarizer: ov.summarizer.clone(),
+            ralph_summary: ov.ralph_summary.clone(),
+            roles,
+            background_jobs: self.background.list(),
+            accounting: LiveAccountingSnapshot {
+                current_session_metered_usd: session_cost_usd,
+                executor_task_metered_usd: ov.executor_cost_usd
+                    + ov.audits_cost_usd
+                    + ov.specialist_cost_usd,
+                advisor_task_metered_usd: ov.advisor_cost_usd,
+                arbitrator_task_metered_usd: ov.arbitrator_cost_usd,
+                decision_engine_task_metered_usd: ov.decision_cost_usd,
+                summarizer_task_metered_usd: ov.summarizer_cost_usd,
+                total_known_metered_task_usd: ov.total_metered_cost_usd,
+                executor_subscription_backed: ov.executor_is_subscription
+                    || agents::is_agent_api(&model.api),
+                advisor_subscription_backed: ov.advisor_is_subscription,
+                arbitrator_subscription_backed: ov.arbitrator_is_subscription,
+                has_unknown_costs: has_unknown_session_cost,
+                session_cumulative_tokens: session_tokens,
+                active_context_percent: self.compute_active_context_percent(session),
+            },
+        };
+        let _ = save_live_session_snapshot(&self.agent_dir, &self.workspace_root, &snapshot);
+    }
+
+    /// Removes this process's live runtime snapshot cleanly on exit.
+    pub fn clear_live_snapshot(&self) {
+        remove_live_session_snapshot(&self.agent_dir, &self.workspace_root, std::process::id());
+    }
+
+    fn read_ralph_summary_cached(
+        &self,
+        ralph: Option<&RalphRuntime>,
+        suspended_name: Option<&str>,
+    ) -> String {
+        let now = now_millis();
+        {
+            let cache = lock(&self.ralph_summary_cache);
+            if cache.0 > 0 && now.saturating_sub(cache.0) < 750 {
+                return cache.1.clone();
+            }
+        }
+        let summary = ralph
+            .and_then(|r| r.current().ok().flatten())
+            .map(|loop_state| loop_state.summary())
+            .or_else(|| {
+                suspended_name.map(|name| {
+                    ralph
+                        .and_then(|r| r.store().named(name).ok())
+                        .map(|l| format!("suspended: {}", l.summary()))
+                        .unwrap_or_else(|| format!("suspended ({name})"))
+                })
+            })
+            .unwrap_or_else(|| "inactive".to_owned());
+        *lock(&self.ralph_summary_cache) = (now, summary.clone());
+        summary
+    }
+
+    /// Produces an [`AutoOverview`] for sidebar and `/auto status` without
+    /// cloning the agent's full transcript (`Vec<llm::Message>`).
     pub fn overview(
         &self,
         session: &SessionRuntime,
@@ -655,13 +1400,14 @@ impl AutoRuntime {
         ralph: Option<&RalphRuntime>,
     ) -> AutoOverview {
         let settings = self.settings();
+        let mode_source = self.mode_source();
         let st = lock(&self.state).clone();
-        let agent_state = session.agent().state();
+        let (model, _, _, _) = session.agent().model_and_streaming_meta();
         let adv_ov = advisor.overview();
-        let active_executor = if agent_state.model.provider.is_empty() {
+        let active_executor = if model.provider.is_empty() {
             "unselected".to_owned()
         } else {
-            format!("{}/{}", agent_state.model.provider, agent_state.model.id)
+            format!("{}/{}", model.provider, model.id)
         };
         let active_advisor = if adv_ov.settings.enabled && adv_ov.settings.target().is_configured()
         {
@@ -683,18 +1429,8 @@ impl AutoRuntime {
         } else {
             "off".to_owned()
         };
-        let ralph_summary = ralph
-            .and_then(|r| r.current().ok().flatten())
-            .map(|loop_state| loop_state.summary())
-            .or_else(|| {
-                st.suspended_ralph_loop.as_deref().map(|name| {
-                    ralph
-                        .and_then(|r| r.store().named(name).ok())
-                        .map(|l| format!("suspended: {}", l.summary()))
-                        .unwrap_or_else(|| format!("suspended ({name})"))
-                })
-            })
-            .unwrap_or_else(|| "inactive".to_owned());
+        let ralph_summary =
+            self.read_ralph_summary_cached(ralph, st.suspended_ralph_loop.as_deref());
         let decision_engine = format!(
             "{}/{}",
             settings.decision.provider.as_str(),
@@ -708,10 +1444,22 @@ impl AutoRuntime {
         } else {
             "disabled".to_owned()
         };
+        let jobs = self.background.list();
+        let active_background_jobs = jobs.iter().filter(|j| j.status.is_active()).count();
+        let completed_background_jobs = jobs.iter().filter(|j| j.status.is_terminal()).count();
         let next_checkpoint = if st.pending_transition.is_some() {
             "awaiting approval (/auto approve)".to_owned()
         } else if st.paused {
             "paused (/auto resume)".to_owned()
+        } else if active_background_jobs > 0 {
+            format!("waiting on {active_background_jobs} background job(s)")
+        } else if st.phase == LifecyclePhase::Hardening {
+            let open_blk = st.open_blocking_findings_count();
+            if open_blk > 0 {
+                format!("hardening ({open_blk} blocking left)")
+            } else {
+                "hardening completion gate".to_owned()
+            }
         } else if settings.audit.enabled && settings.audit.every_n_ralph_iterations > 0 {
             let next_iter = st
                 .last_audit_ralph_iteration
@@ -722,15 +1470,26 @@ impl AutoRuntime {
         };
 
         let open_audit_findings = st.open_audit_findings_count();
+        let blocking_audit_findings = st.open_blocking_findings_count().max(
+            st.active_audit
+                .as_ref()
+                .map_or(0, AuditResultRecord::open_blocking_count),
+        );
+        let suspected_audit_findings = st
+            .active_audit
+            .as_ref()
+            .map_or(0, AuditResultRecord::open_suspected_count);
         let active_audit_status = st
             .active_audit
             .as_ref()
             .map(|a| format!("{} (stage {})", a.status.as_str(), a.stage));
         let inconsistent_audit_notice = st.inconsistent_audit_notice.clone();
+        let paused_verified_hardening_notice = st.detect_paused_verified_hardening_recovery();
         let archived_sessions_count = st.archived_sessions.len();
         let last_decision = st.history.back().cloned();
         AutoOverview {
             mode: settings.mode,
+            mode_source,
             phase: st.phase,
             paused: st.paused,
             pause_reason: st.pause_reason,
@@ -748,16 +1507,33 @@ impl AutoRuntime {
             context_rotations: st.rotations_in_task,
             audits_completed: st.audits_in_task,
             open_audit_findings,
+            blocking_audit_findings,
+            suspected_audit_findings,
             active_audit_status,
             inconsistent_audit_notice,
+            paused_verified_hardening_notice,
             hardening_cycles: st.hardening_cycles_in_task,
+            hardening_continuation_turns: st.hardening_continuation_turns,
+            hardening_resolution_submitted: st.hardening_resolution_submitted,
+            hardening_advisor_reviewed: st.hardening_advisor_reviewed,
             escalations: st.escalations_in_task,
             decisions_task: st.decisions_in_task,
             decisions_session: st.decisions_in_session,
             summarizations_task: st.summarizations_in_task,
             total_metered_cost_usd: st.budgets.total_metered_cost_usd(),
+            executor_cost_usd: st.budgets.executor.metered_cost_usd,
+            advisor_cost_usd: st.budgets.advisor.metered_cost_usd,
+            arbitrator_cost_usd: st.budgets.arbitrator.metered_cost_usd,
+            audits_cost_usd: st.budgets.audits.metered_cost_usd,
+            specialist_cost_usd: st.budgets.specialist.metered_cost_usd,
             decision_cost_usd: st.budgets.decision_engine.metered_cost_usd,
             summarizer_cost_usd: st.budgets.summarizer.metered_cost_usd,
+            executor_is_subscription: st.budgets.executor.is_subscription_or_agent
+                || agents::is_agent_api(&model.api),
+            advisor_is_subscription: st.budgets.advisor.is_subscription_or_agent,
+            arbitrator_is_subscription: st.budgets.arbitrator.is_subscription_or_agent,
+            active_background_jobs,
+            completed_background_jobs,
             next_checkpoint,
             user_override_profile: st.user_override_profile,
             user_override_phase: st.user_override_phase,
@@ -1178,7 +1954,16 @@ impl AutoRuntime {
             ralph,
             None,
         );
+        let jev_label = short_model_display(&settings.decision.model);
         let plan = {
+            self.activity.set_role(
+                RoleId::DecisionEngine,
+                ActivityState::WaitingForJev,
+                jev_label.clone(),
+                format!("Classifying {}", trigger.as_str()),
+                Some("Waiting for Jev decision engine".to_owned()),
+                Some(settings.decision.timeout_seconds),
+            );
             let (cancel, _cancel_guard) = self.arm_cancellation();
             match classify_and_plan_initial(
                 &engine,
@@ -1189,9 +1974,33 @@ impl AutoRuntime {
                 trigger,
                 &cancel,
             ) {
-                Ok(p) => p,
+                Ok(p) => {
+                    self.activity.clear_role(
+                        RoleId::DecisionEngine,
+                        ActivityState::Idle,
+                        format_jev_activity_detail(&p),
+                    );
+                    p
+                }
                 Err(err) => {
+                    let was_cancelled = cancel.is_cancelled() || err.code() == "cancelled";
                     drop(_cancel_guard);
+                    if was_cancelled {
+                        self.activity.clear_role(
+                            RoleId::DecisionEngine,
+                            ActivityState::Idle,
+                            "Cancelled by user",
+                        );
+                        return PromptHookResult::Paused {
+                            reason: "Request cancelled by user.".to_owned(),
+                            plan: None,
+                        };
+                    }
+                    self.activity.clear_role(
+                        RoleId::DecisionEngine,
+                        ActivityState::Failed,
+                        format!("Unavailable: {}", err.code()),
+                    );
                     return self.handle_decision_error(
                         &settings,
                         &err.to_string(),
@@ -1215,6 +2024,11 @@ impl AutoRuntime {
                 st.summarizations_in_task = 0;
                 st.audits_in_task = 0;
                 st.hardening_cycles_in_task = 0;
+                st.hardening_continuation_turns = 0;
+                st.consecutive_no_progress_continuations = 0;
+                st.hardening_resolution_submitted = false;
+                st.hardening_advisor_reviewed = false;
+                st.hardening_advisor_consultation_id = None;
                 st.escalations_in_task = 0;
                 st.rotations_in_task = 0;
                 st.consecutive_failures = 0;
@@ -1263,9 +2077,17 @@ impl AutoRuntime {
             } else {
                 plan.rationale.clone()
             };
+            let prior_phase = lock(&self.state).phase;
+            self.record_history_with_phases(
+                &plan,
+                prior_phase,
+                LifecyclePhase::Paused,
+                false,
+                plan.canonical_policy_outcome(),
+            );
             self.pause(Some(reason.clone()));
             self.sync_session_label(session);
-            self.record_history(&plan, false, plan.canonical_policy_outcome());
+            self.sync_live_snapshot(session, advisor, ralph);
             return PromptHookResult::Paused {
                 reason,
                 plan: Some(plan),
@@ -1283,19 +2105,32 @@ impl AutoRuntime {
             let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
             drop(st);
             self.record_history(&plan, false, "awaiting-approval");
+            self.activity.set_role(
+                RoleId::Lifecycle,
+                ActivityState::WaitingForUserApproval,
+                "Auto Mode",
+                "Awaiting transition approval",
+                Some("Run /auto approve or /auto reject".to_owned()),
+                None,
+            );
+            self.sync_live_snapshot(session, advisor, ralph);
             return PromptHookResult::AwaitingApproval { plan, summary };
         }
 
         match self.execute_plan(&plan, session, advisor, ralph, sync_advisor) {
-            Ok(notices) => PromptHookResult::Proceed {
-                applied_plan: Some(plan),
-                notices,
-            },
+            Ok(notices) => {
+                self.sync_live_snapshot(session, advisor, ralph);
+                PromptHookResult::Proceed {
+                    applied_plan: Some(plan),
+                    notices,
+                }
+            }
             Err(err) => {
                 self.notices.push(
                     NOTICE_KIND,
                     format!("Transition failed (source state preserved): {err}"),
                 );
+                self.sync_live_snapshot(session, advisor, ralph);
                 PromptHookResult::Paused {
                     reason: err,
                     plan: Some(plan),
@@ -1324,6 +2159,7 @@ impl AutoRuntime {
             let st = lock(&self.state);
             let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         }
+        self.sync_live_snapshot(session, advisor, ralph);
         result
     }
 
@@ -1342,6 +2178,8 @@ impl AutoRuntime {
             risk: pending.plan.risk.as_str().to_owned(),
             selected_profile: pending.plan.effective_profile.clone().unwrap_or_default(),
             confidence: pending.plan.overall_confidence,
+            jev_confidence: pending.plan.effective_jev_confidence(),
+            jev_recommendation: pending.plan.jev_recommendation.clone(),
             confidence_kind: pending.plan.confidence_kind.clone(),
             applied_threshold: pending.plan.applied_threshold,
             decision_authority: DecisionAuthority::UserOverride,
@@ -1359,6 +2197,11 @@ impl AutoRuntime {
         };
         st.push_history(entry);
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        self.activity.clear_role(
+            RoleId::Lifecycle,
+            ActivityState::Idle,
+            "Retained current profile",
+        );
         Ok(
             "Rejected pending Auto Mode recommendation; continuing with current profile."
                 .to_owned(),
@@ -1369,7 +2212,9 @@ impl AutoRuntime {
     /// repeated failures, context pressure, audit/hardening transitions).
     ///
     /// Never invokes Jev on every token or minor edit — checks deterministic
-    /// gates first and only queries Jev at meaningful checkpoints.
+    /// gates first and only queries Jev at meaningful checkpoints. Validated
+    /// hardening completions are governed deterministically even when Jev
+    /// returns low confidence, malformed output, timeout, or is unavailable.
     #[allow(clippy::too_many_arguments)]
     pub fn on_checkpoint(
         &self,
@@ -1416,13 +2261,6 @@ impl AutoRuntime {
             trigger
         };
 
-        if let Err(_cooldown_or_budget) =
-            check_decision_gate(effective_trigger, &settings, &st_snap, now_millis())
-        {
-            return Ok(None);
-        }
-
-        let engine = self.get_or_build_engine(&settings)?;
         let checkpoint_summary = if let Some(ref due) = audit_due {
             due.clone()
         } else if effective_trigger == DecisionTrigger::AuditComplete {
@@ -1441,9 +2279,10 @@ impl AutoRuntime {
             || st_snap.phase == LifecyclePhase::Hardening
         {
             format!(
-                "Hardening checkpoint: openBlockingFindings={}, freshPassingChecks={}",
+                "Hardening checkpoint: openBlockingFindings={}, freshPassingChecks={}, activeBgJobs={}",
                 st_snap.open_blocking_findings_count(),
-                advisor.has_fresh_passing_checks()
+                advisor.has_fresh_passing_checks(),
+                self.background.active_jobs().len()
             )
         } else {
             format!(
@@ -1464,21 +2303,199 @@ impl AutoRuntime {
         input.active_context_percent = active_context_percent;
         input.changed_files_count = verified_changed_files;
 
-        let plan = {
-            let (cancel, _cancel_guard) = self.arm_cancellation();
-            match classify_and_plan_checkpoint(
-                &engine,
+        // Evaluate deterministic hardening acceptance criteria whenever in Hardening.
+        let hardening_acceptance = if effective_trigger == DecisionTrigger::HardeningComplete
+            || (st_snap.phase == LifecyclePhase::Hardening
+                && effective_trigger != DecisionTrigger::AuditTriggered)
+        {
+            Some(evaluate_hardening_acceptance(
+                &st_snap,
                 &settings,
                 &self.catalog,
-                &st_snap,
                 &input,
-                effective_trigger,
-                &cancel,
-            ) {
-                Ok(p) => p,
+                false,
+            ))
+        } else {
+            None
+        };
+        let eval_trigger = if hardening_acceptance
+            .as_ref()
+            .is_some_and(|acc| acc.satisfied)
+        {
+            DecisionTrigger::HardeningComplete
+        } else {
+            effective_trigger
+        };
+
+        let decision_gate_ok =
+            check_decision_gate(eval_trigger, &settings, &st_snap, now_millis()).is_ok();
+        if !decision_gate_ok {
+            if let Some(ref acc) = hardening_acceptance
+                && acc.satisfied
+            {
+                let plan = build_deterministic_hardening_complete_plan(
+                    &st_snap,
+                    &settings,
+                    &input,
+                    acc,
+                    None,
+                    Some("skipped due to Jev decision cooldown/budget gate"),
+                    settings.decision.model.clone(),
+                    0,
+                    0,
+                    0.0,
+                );
+                let notices = self.execute_plan(&plan, session, advisor, ralph, sync_advisor)?;
+                for n in notices {
+                    self.notices.push(NOTICE_KIND, n);
+                }
+                self.sync_live_snapshot(session, advisor, ralph);
+                return Ok(Some(plan));
+            }
+            return Ok(None);
+        }
+
+        let jev_label = short_model_display(&settings.decision.model);
+        let plan_result: Result<OrchestrationPlan, String> =
+            match self.get_or_build_engine(&settings) {
+                Ok(engine) => {
+                    self.activity.set_role(
+                        RoleId::DecisionEngine,
+                        ActivityState::WaitingForJev,
+                        jev_label.clone(),
+                        format!("Checkpoint ({})", eval_trigger.as_str()),
+                        Some("Waiting for Jev decision engine".to_owned()),
+                        Some(settings.decision.timeout_seconds),
+                    );
+                    let (cancel, _cancel_guard) = self.arm_cancellation();
+                    let res = classify_and_plan_checkpoint(
+                        &engine,
+                        &settings,
+                        &self.catalog,
+                        &st_snap,
+                        &input,
+                        eval_trigger,
+                        &cancel,
+                    );
+                    match res {
+                        Ok(p) => {
+                            self.activity.clear_role(
+                                RoleId::DecisionEngine,
+                                ActivityState::Idle,
+                                format_jev_activity_detail(&p),
+                            );
+                            Ok(p)
+                        }
+                        Err(err) => {
+                            self.activity.clear_role(
+                                RoleId::DecisionEngine,
+                                ActivityState::Failed,
+                                format!("Unavailable: {}", err.code()),
+                            );
+                            Err(err.to_string())
+                        }
+                    }
+                }
                 Err(err) => {
-                    drop(_cancel_guard);
-                    let msg = err.to_string();
+                    self.activity.clear_role(
+                        RoleId::DecisionEngine,
+                        ActivityState::Failed,
+                        "Engine config error",
+                    );
+                    Err(err)
+                }
+            };
+
+        let plan = match plan_result {
+            Ok(p) => p,
+            Err(msg) => {
+                // Deterministic hardening completion is NEVER vetoed by Jev failure,
+                // timeout, malformed output, or unavailability!
+                if let Some(ref acc) = hardening_acceptance {
+                    if acc.satisfied {
+                        build_deterministic_hardening_complete_plan(
+                            &st_snap,
+                            &settings,
+                            &input,
+                            acc,
+                            None,
+                            Some(&format!("unavailable ({msg})")),
+                            settings.decision.model.clone(),
+                            0,
+                            0,
+                            0.0,
+                        )
+                    } else if acc.pause_required {
+                        let reason = format!(
+                            "Hardening cannot exit automatically (Jev unavailable: {msg}): {}",
+                            acc.missing_requirements.join("; ")
+                        );
+                        OrchestrationPlan {
+                            trigger: eval_trigger,
+                            is_continuation: true,
+                            is_substantive: true,
+                            category: st_snap
+                                .current_category
+                                .unwrap_or(crate::auto_config::TaskCategory::ProjectContinuation),
+                            complexity: st_snap.current_complexity.unwrap_or(3),
+                            risk: st_snap
+                                .current_risk
+                                .unwrap_or(crate::auto_config::RiskLevel::High),
+                            overall_confidence: 0.0,
+                            jev_confidence: None,
+                            jev_recommendation: "unavailable".to_owned(),
+                            decision_authority: DecisionAuthority::DeterministicPolicy,
+                            jev_recommendation_status: "jev-unavailable".to_owned(),
+                            confidence_kind: "deterministic-policy".to_owned(),
+                            applied_threshold: None,
+                            effective_profile: Some(st_snap.active_profile.clone()),
+                            recommended_profile: Some(st_snap.active_profile.clone()),
+                            target_phase: st_snap.phase,
+                            context_strategy: ContextStrategy::Continue,
+                            pause_required: true,
+                            accepted_by_policy: false,
+                            rejections: acc.missing_requirements.clone(),
+                            rationale: reason,
+                            ..OrchestrationPlan::default()
+                        }
+                    } else {
+                        // Missing hardening requirements: retain Hardening deterministically
+                        // naming the exact unsatisfied criteria (never falsely complete!).
+                        OrchestrationPlan {
+                            trigger: eval_trigger,
+                            is_continuation: true,
+                            is_substantive: true,
+                            category: st_snap
+                                .current_category
+                                .unwrap_or(crate::auto_config::TaskCategory::ProjectContinuation),
+                            complexity: st_snap.current_complexity.unwrap_or(3),
+                            risk: st_snap
+                                .current_risk
+                                .unwrap_or(crate::auto_config::RiskLevel::High),
+                            overall_confidence: 0.0,
+                            jev_confidence: None,
+                            jev_recommendation: "unavailable".to_owned(),
+                            decision_authority: DecisionAuthority::DeterministicPolicy,
+                            jev_recommendation_status: "jev-unavailable".to_owned(),
+                            confidence_kind: "deterministic-policy".to_owned(),
+                            applied_threshold: None,
+                            effective_profile: Some(st_snap.active_profile.clone()),
+                            recommended_profile: Some(st_snap.active_profile.clone()),
+                            target_phase: LifecyclePhase::Hardening,
+                            context_strategy: ContextStrategy::Continue,
+                            pause_required: false,
+                            accepted_by_policy: true,
+                            warnings: vec![format!(
+                                "Jev unavailable ({msg}); deterministic hardening gate applied"
+                            )],
+                            rationale: format!(
+                                "deterministic policy: retaining hardening — missing requirement(s): {}",
+                                acc.missing_requirements.join("; ")
+                            ),
+                            ..OrchestrationPlan::default()
+                        }
+                    }
+                } else {
                     if settings.decision.on_failure
                         == crate::auto_config::DecisionFailurePolicy::Pause
                     {
@@ -1486,6 +2503,7 @@ impl AutoRuntime {
                             "Checkpoint decision engine failure ({msg}); paused per policy."
                         )));
                         self.sync_session_label(session);
+                        self.sync_live_snapshot(session, advisor, ralph);
                     }
                     return Err(msg);
                 }
@@ -1495,7 +2513,11 @@ impl AutoRuntime {
         // Update decision counters & budgets.
         {
             let mut st = lock(&self.state);
-            if !plan.jev_cached {
+            if !plan.jev_cached
+                && plan.jev_recommendation_status != "jev-unavailable"
+                && plan.jev_recommendation_status
+                    != "deterministic-hardening-complete-jev-unavailable"
+            {
                 st.decisions_in_task = st.decisions_in_task.saturating_add(1);
                 st.decisions_in_session = st.decisions_in_session.saturating_add(1);
                 st.budgets.decision_engine.calls =
@@ -1520,9 +2542,18 @@ impl AutoRuntime {
             } else {
                 plan.rationale.clone()
             };
+            // Record history BEFORE self.pause() so from_phase is the actual
+            // pre-pause phase (e.g. `hardening -> paused`), never `paused -> hardening`!
+            self.record_history_with_phases(
+                &plan,
+                st_snap.phase,
+                LifecyclePhase::Paused,
+                false,
+                plan.canonical_policy_outcome(),
+            );
             self.pause(Some(reason.clone()));
             self.sync_session_label(session);
-            self.record_history(&plan, false, plan.canonical_policy_outcome());
+            self.sync_live_snapshot(session, advisor, ralph);
             self.notices
                 .push(NOTICE_KIND, format!("Auto Mode paused: {reason}"));
             return Ok(Some(plan));
@@ -1537,6 +2568,7 @@ impl AutoRuntime {
                     plan.rejections.join("; ")
                 ),
             );
+            self.sync_live_snapshot(session, advisor, ralph);
             return Ok(Some(plan));
         }
 
@@ -1557,6 +2589,7 @@ impl AutoRuntime {
                 plan.decision_authority != DecisionAuthority::DeterministicFallback,
                 outcome,
             );
+            self.sync_live_snapshot(session, advisor, ralph);
             return Ok(Some(plan));
         }
 
@@ -1566,12 +2599,13 @@ impl AutoRuntime {
             st.pending_transition = Some(PendingTransition {
                 created_at_ms: now_millis(),
                 plan: plan.clone(),
-                prompt_summary: effective_trigger.as_str().to_owned(),
+                prompt_summary: eval_trigger.as_str().to_owned(),
             });
             let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
             drop(st);
             self.record_history(&plan, false, "awaiting-approval");
             self.notices.push(NOTICE_KIND, summary);
+            self.sync_live_snapshot(session, advisor, ralph);
             return Ok(Some(plan));
         }
 
@@ -1579,12 +2613,13 @@ impl AutoRuntime {
         for n in notices {
             self.notices.push(NOTICE_KIND, n);
         }
+        self.sync_live_snapshot(session, advisor, ralph);
         Ok(Some(plan))
     }
 
-    /// Synchronizes newly incurred advisor and arbitrator usage from
-    /// [`AdvisorRuntime`] into `PersistedAutoState.budgets` without double-counting
-    /// across rotations or restarts.
+    /// Synchronizes newly incurred advisor and arbitrator usage (calls, tokens,
+    /// and metered USD cost) from [`AdvisorRuntime`] into `PersistedAutoState.budgets`,
+    /// persisting watermarks so restarts never double-count.
     pub fn sync_advisor_usage(&self, advisor: &AdvisorRuntime, session_id: &str) {
         if !self.is_active() {
             return;
@@ -1592,20 +2627,20 @@ impl AutoRuntime {
         let ov = advisor.overview();
         let mut wm = lock(&self.advisor_sync_watermark);
         if wm.session_id != session_id {
-            // New session (or freshly attached runtime): anchor baseline on restored
-            // session totals if this is the very first sync on a resumed session, or
-            // zero if totals are already fresh for a rotated session.
             wm.session_id = session_id.to_owned();
             wm.advisor_calls = 0;
             wm.advisor_in = 0;
             wm.advisor_out = 0;
+            wm.advisor_cost_usd = 0.0;
             wm.arbitrator_calls = 0;
             wm.arbitrator_in = 0;
             wm.arbitrator_out = 0;
+            wm.arbitrator_cost_usd = 0.0;
         }
         let d_adv_calls = ov.totals.consultations.saturating_sub(wm.advisor_calls);
         let d_adv_in = ov.totals.input_tokens.saturating_sub(wm.advisor_in);
         let d_adv_out = ov.totals.output_tokens.saturating_sub(wm.advisor_out);
+        let d_adv_cost = (ov.totals.metered_cost_usd - wm.advisor_cost_usd).max(0.0);
         let d_arb_calls = ov
             .arbitration_totals
             .arbitrations
@@ -1618,22 +2653,28 @@ impl AutoRuntime {
             .arbitration_totals
             .output_tokens
             .saturating_sub(wm.arbitrator_out);
+        let d_arb_cost = (ov.arbitration_totals.metered_cost_usd - wm.arbitrator_cost_usd).max(0.0);
 
         if d_adv_calls == 0
             && d_adv_in == 0
             && d_adv_out == 0
+            && d_adv_cost == 0.0
             && d_arb_calls == 0
             && d_arb_in == 0
             && d_arb_out == 0
+            && d_arb_cost == 0.0
         {
             return;
         }
         wm.advisor_calls = ov.totals.consultations;
         wm.advisor_in = ov.totals.input_tokens;
         wm.advisor_out = ov.totals.output_tokens;
+        wm.advisor_cost_usd = ov.totals.metered_cost_usd;
         wm.arbitrator_calls = ov.arbitration_totals.arbitrations;
         wm.arbitrator_in = ov.arbitration_totals.input_tokens;
         wm.arbitrator_out = ov.arbitration_totals.output_tokens;
+        wm.arbitrator_cost_usd = ov.arbitration_totals.metered_cost_usd;
+        let wm_snap = wm.clone();
         drop(wm);
 
         let adv_sub = ov.target.as_ref().is_some_and(|t| {
@@ -1650,15 +2691,18 @@ impl AutoRuntime {
         });
 
         let mut st = lock(&self.state);
-        if d_adv_calls > 0 || d_adv_in > 0 || d_adv_out > 0 {
+        if d_adv_calls > 0 || d_adv_in > 0 || d_adv_out > 0 || d_adv_cost > 0.0 {
             st.budgets.advisor.calls = st.budgets.advisor.calls.saturating_add(d_adv_calls);
             st.budgets.advisor.input_tokens =
                 st.budgets.advisor.input_tokens.saturating_add(d_adv_in);
             st.budgets.advisor.output_tokens =
                 st.budgets.advisor.output_tokens.saturating_add(d_adv_out);
             st.budgets.advisor.is_subscription_or_agent = adv_sub;
+            if !adv_sub && d_adv_cost.is_finite() && d_adv_cost > 0.0 {
+                st.budgets.advisor.metered_cost_usd += d_adv_cost;
+            }
         }
-        if d_arb_calls > 0 || d_arb_in > 0 || d_arb_out > 0 {
+        if d_arb_calls > 0 || d_arb_in > 0 || d_arb_out > 0 || d_arb_cost > 0.0 {
             st.budgets.arbitrator.calls = st.budgets.arbitrator.calls.saturating_add(d_arb_calls);
             st.budgets.arbitrator.input_tokens =
                 st.budgets.arbitrator.input_tokens.saturating_add(d_arb_in);
@@ -1668,8 +2712,68 @@ impl AutoRuntime {
                 .output_tokens
                 .saturating_add(d_arb_out);
             st.budgets.arbitrator.is_subscription_or_agent = arb_sub;
+            if !arb_sub && d_arb_cost.is_finite() && d_arb_cost > 0.0 {
+                st.budgets.arbitrator.metered_cost_usd += d_arb_cost;
+            }
         }
+        st.advisor_sync_watermark_session = Some(wm_snap.session_id);
+        st.advisor_sync_watermark_consultations = wm_snap.advisor_calls;
+        st.advisor_sync_watermark_in_tokens = wm_snap.advisor_in;
+        st.advisor_sync_watermark_out_tokens = wm_snap.advisor_out;
+        st.advisor_sync_watermark_cost_usd = wm_snap.advisor_cost_usd;
+        st.advisor_sync_watermark_arbitrations = wm_snap.arbitrator_calls;
+        st.arbitrator_sync_watermark_in_tokens = wm_snap.arbitrator_in;
+        st.arbitrator_sync_watermark_out_tokens = wm_snap.arbitrator_out;
+        st.arbitrator_sync_watermark_cost_usd = wm_snap.arbitrator_cost_usd;
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    /// Sums EVERY assistant message produced during the latest multi-tool turn
+    /// (including cache tokens and intermediate tool-round costs) using a
+    /// persisted per-session watermark so costs are never dropped or double-counted.
+    /// Returns `(failed, last_assistant_text)`.
+    pub fn observe_turn_usage_from_agent(
+        &self,
+        session: &SessionRuntime,
+        made_file_or_test_progress: bool,
+    ) -> (bool, String) {
+        let session_id = session.agent().session_id();
+        let start_idx = {
+            let st = lock(&self.state);
+            if st.executor_msg_watermark_session.as_deref() == Some(session_id.as_str()) {
+                st.executor_msg_watermark_count
+            } else {
+                0
+            }
+        };
+        let (in_tokens, out_tokens, cost_usd, failed, last_text, new_count, model) =
+            session.agent().assistant_usage_since(start_idx);
+        let is_agent_or_sub = agents::is_agent_api(&model.api)
+            || self
+                .catalog
+                .auth_overview(&model.provider)
+                .active
+                .is_some_and(|m| {
+                    let ov = self.catalog.auth_overview(&model.provider);
+                    advisor::billing(&model.provider, m, &ov.environment).kind
+                        == advisor::BillingKind::Subscription
+                });
+        if self.is_active() {
+            {
+                let mut st = lock(&self.state);
+                st.executor_msg_watermark_session = Some(session_id);
+                st.executor_msg_watermark_count = new_count;
+            }
+            self.observe_turn_outcome(
+                failed,
+                made_file_or_test_progress,
+                in_tokens,
+                out_tokens,
+                cost_usd,
+                is_agent_or_sub,
+            );
+        }
+        (failed, last_text)
     }
 
     /// Records failure / productivity progress and routes token/cost usage into
@@ -1843,7 +2947,10 @@ impl AutoRuntime {
         };
 
         let mut st = lock(&self.state);
-        if !st.phase.is_audit() && via != "cli-recovery" && st.inconsistent_audit_notice.is_none() {
+        if !st.phase.is_audit()
+            && !matches!(via, "cli-recovery" | "slash-recovery")
+            && st.inconsistent_audit_notice.is_none()
+        {
             return Err(format!(
                 "submit_audit_result is only valid during an independent audit phase or 2.3.1 recovery (current phase: {})",
                 st.phase.as_str()
@@ -1881,6 +2988,7 @@ impl AutoRuntime {
                     json!({
                         "auditId": record.audit_id,
                         "stage": record.stage,
+                        "revision": record.revision_number,
                         "status": record.status.as_str(),
                         "confirmedFindings": record.confirmed_findings.len(),
                         "blockingFindings": record.open_blocking_count(),
@@ -2011,6 +3119,9 @@ impl AutoRuntime {
             st.last_audit_result = Some(audit.clone());
         }
         let remaining = st.open_blocking_findings_count();
+        if resolved_now > 0 || remaining == 0 {
+            st.hardening_resolution_submitted = true;
+        }
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         drop(st);
         self.invalidate_cache();
@@ -2047,7 +3158,10 @@ impl AutoRuntime {
             let rec = st.active_audit.get_or_insert_with(|| {
                 AuditResultRecord::new_in_progress(default_id, stage, git_commit.clone())
             });
-            if rec.raw_narrative_excerpt.is_empty() && !excerpt.is_empty() {
+            // Refresh the narrative excerpt on each substantive audit turn so
+            // mandatory advisor re-reviews receive the latest revision rather
+            // than stale Turn-1 prose.
+            if !excerpt.is_empty() {
                 rec.raw_narrative_excerpt = excerpt.clone();
             }
             let valid = rec.stage == stage
@@ -2332,7 +3446,9 @@ impl AutoRuntime {
                 complexity: st.current_complexity.unwrap_or(5),
                 risk: st.current_risk.map_or("high", |r| r.as_str()).to_owned(),
                 selected_profile: audit_profile_name.clone(),
-                confidence: 1.0,
+                confidence: 0.0,
+                jev_confidence: None,
+                jev_recommendation: String::new(),
                 confidence_kind: "deterministic-recovery".to_owned(),
                 applied_threshold: None,
                 decision_authority: DecisionAuthority::DeterministicPolicy,
@@ -2453,7 +3569,9 @@ impl AutoRuntime {
                 complexity: st.current_complexity.unwrap_or(4),
                 risk: st.current_risk.map_or("high", |r| r.as_str()).to_owned(),
                 selected_profile: profile_name.clone(),
-                confidence: 1.0,
+                confidence: 0.0,
+                jev_confidence: None,
+                jev_recommendation: String::new(),
                 confidence_kind: "deterministic-stage-progression".to_owned(),
                 applied_threshold: None,
                 decision_authority: DecisionAuthority::DeterministicPolicy,
@@ -2644,6 +3762,15 @@ impl AutoRuntime {
                         && !source_messages.is_empty()
                         && self.check_summarizer_budgets(&settings).is_ok()
                     {
+                        let sum_label = short_model_display(&settings.summarizer.model);
+                        self.activity.set_role(
+                            RoleId::Summarizer,
+                            ActivityState::SummarizingContext,
+                            sum_label,
+                            "Generating pre-audit handover",
+                            Some("Summarizing context for Stage 2 audit".to_owned()),
+                            Some(settings.summarizer.timeout_seconds),
+                        );
                         let svc = SummarizerService::new(
                             self.catalog.clone(),
                             Arc::clone(&self.responder),
@@ -2658,17 +3785,29 @@ impl AutoRuntime {
                         ) {
                             Ok(out) => {
                                 self.record_summarizer_usage(&out);
+                                self.activity.clear_role(
+                                    RoleId::Summarizer,
+                                    ActivityState::Idle,
+                                    format!("Last summary: {}ms", out.duration_ms),
+                                );
                                 out.handover
                             }
-                            Err(_) => existing_prior.unwrap_or_else(|| {
-                                HandoverV1::new(
-                                    format!("ho-preaudit-{tx_id}"),
-                                    "authoritative-only",
-                                    authoritative.clone(),
-                                    None,
-                                    Vec::new(),
-                                )
-                            }),
+                            Err(_) => {
+                                self.activity.clear_role(
+                                    RoleId::Summarizer,
+                                    ActivityState::Idle,
+                                    "Fallback authoritative-only",
+                                );
+                                existing_prior.unwrap_or_else(|| {
+                                    HandoverV1::new(
+                                        format!("ho-preaudit-{tx_id}"),
+                                        "authoritative-only",
+                                        authoritative.clone(),
+                                        None,
+                                        Vec::new(),
+                                    )
+                                })
+                            }
                         }
                     } else {
                         existing_prior.unwrap_or_else(|| {
@@ -2705,6 +3844,15 @@ impl AutoRuntime {
                     // Enforce all 5 summarizer budget gates before invoking summarizer.
                     match self.check_summarizer_budgets(&settings) {
                         Ok(()) => {
+                            let sum_label = short_model_display(&settings.summarizer.model);
+                            self.activity.set_role(
+                                RoleId::Summarizer,
+                                ActivityState::SummarizingContext,
+                                sum_label,
+                                format!("Summarizing for {}", to_phase.title()),
+                                Some("Generating structured handover summary".to_owned()),
+                                Some(settings.summarizer.timeout_seconds),
+                            );
                             let svc = SummarizerService::new(
                                 self.catalog.clone(),
                                 Arc::clone(&self.responder),
@@ -2719,9 +3867,19 @@ impl AutoRuntime {
                             ) {
                                 Ok(out) => {
                                     self.record_summarizer_usage(&out);
+                                    self.activity.clear_role(
+                                        RoleId::Summarizer,
+                                        ActivityState::Idle,
+                                        format!("Last summary: {}ms", out.duration_ms),
+                                    );
                                     handover_opt = Some(out.handover);
                                 }
                                 Err(err) => {
+                                    self.activity.clear_role(
+                                        RoleId::Summarizer,
+                                        ActivityState::Failed,
+                                        "Summarization failed",
+                                    );
                                     if settings.summarizer.on_failure
                                         == crate::auto_config::SummarizerFailurePolicy::Pause
                                     {
@@ -2820,6 +3978,16 @@ impl AutoRuntime {
 
             // Stage 5 & 6: Apply context strategy & switch session/models atomically.
             let mut pending_archive_record: Option<ArchivedSessionRecord> = None;
+            if plan.context_strategy != ContextStrategy::Continue {
+                self.activity.set_role(
+                    RoleId::Lifecycle,
+                    ActivityState::RotatingContext,
+                    "Auto Mode",
+                    format!("{} -> {}", from_phase.title(), to_phase.title()),
+                    Some("Rotating context with structured handover".to_owned()),
+                    None,
+                );
+            }
             match plan.context_strategy {
                 ContextStrategy::Continue => {
                     if let Some((model, thinking)) = resolved_executor.clone() {
@@ -2913,6 +4081,10 @@ impl AutoRuntime {
                     ));
                 }
             }
+            if plan.context_strategy != ContextStrategy::Continue {
+                self.activity
+                    .clear_role(RoleId::Lifecycle, ActivityState::Idle, to_phase.title());
+            }
 
             // Apply Advisor & Arbitrator overrides for destination profile WITHOUT losing counters/objections!
             if let Some(ref prof) = target_profile {
@@ -2979,6 +4151,8 @@ impl AutoRuntime {
                     && (from_phase.is_audit() || from_phase == LifecyclePhase::Hardening)
                 {
                     st.return_profile = None;
+                    st.hardening_continuation_turns = 0;
+                    st.consecutive_no_progress_continuations = 0;
                     if let Some(rec) = st.active_audit.take() {
                         st.last_audit_result = Some(rec);
                     }
@@ -3003,6 +4177,11 @@ impl AutoRuntime {
                 if to_phase == LifecyclePhase::Hardening && from_phase != LifecyclePhase::Hardening
                 {
                     st.hardening_cycles_in_task = st.hardening_cycles_in_task.saturating_add(1);
+                    st.hardening_continuation_turns = 0;
+                    st.consecutive_no_progress_continuations = 0;
+                    st.hardening_resolution_submitted = false;
+                    st.hardening_advisor_reviewed = false;
+                    st.hardening_advisor_consultation_id = None;
                 }
                 if let Some(ref loop_name) = suspended_ralph_loop {
                     st.suspended_ralph_loop = Some(loop_name.clone());
@@ -3054,6 +4233,8 @@ impl AutoRuntime {
                     risk: plan.risk.as_str().to_owned(),
                     selected_profile: to_profile_name.clone(),
                     confidence: plan.overall_confidence,
+                    jev_confidence: plan.effective_jev_confidence(),
+                    jev_recommendation: plan.jev_recommendation.clone(),
                     confidence_kind: plan.confidence_kind.clone(),
                     applied_threshold: plan.applied_threshold,
                     decision_authority: plan.decision_authority,
@@ -3081,6 +4262,7 @@ impl AutoRuntime {
             // Keep live session title, advisor tools, and Auto Mode audit/hardening tools
             // strictly synchronized with the committed phase and profile!
             self.sync_session_label_for_state(session, &st_committed);
+            self.invalidate_ralph_cache();
             sync_advisor();
 
             self.record_session_event(
@@ -3093,14 +4275,19 @@ impl AutoRuntime {
                     "toProfile": to_profile_name,
                     "contextStrategy": plan.context_strategy.as_str(),
                     "confidence": plan.overall_confidence,
+                    "jevConfidence": plan.effective_jev_confidence(),
                     "decisionAuthority": plan.decision_authority.as_str(),
                     "policyOutcome": plan.canonical_policy_outcome(),
                     "rationale": plan.rationale
                 }),
             );
 
+            let conf_str = match plan.effective_jev_confidence() {
+                Some(c) => format!("{:.0}%", c * 100.0),
+                None => "deterministic".to_owned(),
+            };
             notices.push(format!(
-                "Auto Mode: {} -> {} | profile {} | context {} | {} ({:.0}%)",
+                "Auto Mode: {} -> {} | profile {} | context {} | {} ({conf_str})",
                 from_phase.title(),
                 to_phase.title(),
                 if to_profile_name.is_empty() {
@@ -3110,12 +4297,16 @@ impl AutoRuntime {
                 },
                 plan.context_strategy.title(),
                 plan.canonical_policy_outcome(),
-                plan.overall_confidence * 100.0
             ));
             Ok(notices)
         })();
 
         if let Err(ref err) = run_result {
+            self.activity.clear_role(
+                RoleId::Lifecycle,
+                ActivityState::Failed,
+                "Transition rolled back",
+            );
             // Complete deterministic rollback across session, context, model, advisor, and Ralph!
             if rotated_session {
                 if was_recording {
@@ -3174,6 +4365,8 @@ impl AutoRuntime {
                     risk: plan.risk.as_str().to_owned(),
                     selected_profile: plan.effective_profile.clone().unwrap_or_default(),
                     confidence: plan.overall_confidence,
+                    jev_confidence: plan.effective_jev_confidence(),
+                    jev_recommendation: plan.jev_recommendation.clone(),
                     confidence_kind: plan.confidence_kind.clone(),
                     applied_threshold: plan.applied_threshold,
                     decision_authority: plan.decision_authority,
@@ -3193,6 +4386,7 @@ impl AutoRuntime {
                 st.clone()
             };
             self.sync_session_label_for_state(session, &st_rolled);
+            self.invalidate_ralph_cache();
             sync_advisor();
         }
         run_result
@@ -3611,8 +4805,10 @@ impl AutoRuntime {
         } else {
             0
         };
-        let agent_state = session.agent().state();
+        let (model, _, _, _) = session.agent().model_and_streaming_meta();
         let active_ctx_pct = self.compute_active_context_percent(session);
+        let active_bg_jobs = self.background.active_jobs().len();
+        let bg_busy = bg_pending || active_bg_jobs > 0;
         let audit_rec = st.active_audit.as_ref();
         let open_audit_findings_count = st.open_audit_findings_count();
         let blocking_audit_findings_count = st
@@ -3624,6 +4820,7 @@ impl AutoRuntime {
         let audit_requires_hardening =
             blocking_audit_findings_count > 0 || audit_rec.is_some_and(|a| a.requires_hardening);
         let audit_advisor_review_completed = audit_rec.is_some_and(|a| a.advisor_review_completed);
+        let hardening_advisor_reviewed = st.hardening_advisor_reviewed;
         let audit_summary = audit_rec
             .map(AuditResultRecord::compact_summary)
             .unwrap_or_default();
@@ -3646,8 +4843,8 @@ impl AutoRuntime {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default(),
-                agent_state.model.provider,
-                agent_state.model.id
+                model.provider,
+                model.id
             ),
             changed_files_count,
             ralph_active: ralph_cur
@@ -3663,8 +4860,8 @@ impl AutoRuntime {
             advisor_paused: adv_ov.snapshot.paused.is_some(),
             has_failed_checks,
             has_fresh_passing_checks,
-            has_pending_background_checks: bg_pending,
-            waiting_on_external_process: bg_pending,
+            has_pending_background_checks: bg_busy,
+            waiting_on_external_process: bg_busy,
             provider_unavailable: false,
             elapsed_minutes,
             audit_status: audit_status.clone(),
@@ -3673,17 +4870,21 @@ impl AutoRuntime {
             suspected_audit_findings_count,
             audit_requires_hardening,
             audit_advisor_review_completed,
+            hardening_advisor_reviewed,
+            active_background_jobs_count: active_bg_jobs,
             audit_summary,
             explicit_user_constraints: st.explicit_constraints.clone(),
             state_version: format!(
-                "t{}:p{}:r{}:f{}:u{}:a{}:b{}",
+                "t{}:p{}:r{}:f{}:u{}:a{}:b{}:bg{}:ha{}",
                 st.task_id,
                 st.phase.as_str(),
                 ralph_cur.as_ref().map_or(0, |r| r.iteration),
                 st.consecutive_failures,
                 st.unproductive_turns,
                 audit_status.as_deref().unwrap_or("none"),
-                blocking_audit_findings_count
+                blocking_audit_findings_count,
+                active_bg_jobs,
+                u8::from(hardening_advisor_reviewed),
             ),
         }
     }
@@ -3751,6 +4952,7 @@ impl AutoRuntime {
                             target_phase: safe_phase,
                             context_strategy: ContextStrategy::Continue,
                             overall_confidence: 0.0,
+                            jev_confidence: None,
                             decision_authority: DecisionAuthority::DeterministicFallback,
                             jev_recommendation_status: "decision-engine-error".to_owned(),
                             confidence_kind: "deterministic-fallback".to_owned(),
@@ -3799,6 +5001,18 @@ impl AutoRuntime {
     }
 
     fn record_history(&self, plan: &OrchestrationPlan, succeeded: bool, outcome: &str) {
+        let from_phase = lock(&self.state).phase;
+        self.record_history_with_phases(plan, from_phase, plan.target_phase, succeeded, outcome);
+    }
+
+    fn record_history_with_phases(
+        &self,
+        plan: &OrchestrationPlan,
+        from_phase: LifecyclePhase,
+        to_phase: LifecyclePhase,
+        succeeded: bool,
+        outcome: &str,
+    ) {
         let mut st = lock(&self.state);
         let entry = DecisionHistoryEntry {
             id: 0,
@@ -3809,13 +5023,15 @@ impl AutoRuntime {
             risk: plan.risk.as_str().to_owned(),
             selected_profile: plan.effective_profile.clone().unwrap_or_default(),
             confidence: plan.overall_confidence,
+            jev_confidence: plan.effective_jev_confidence(),
+            jev_recommendation: plan.jev_recommendation.clone(),
             confidence_kind: plan.confidence_kind.clone(),
             applied_threshold: plan.applied_threshold,
             decision_authority: plan.decision_authority,
             jev_recommendation_status: plan.jev_recommendation_status.clone(),
             policy_outcome: outcome.to_owned(),
-            from_phase: st.phase.as_str().to_owned(),
-            to_phase: plan.target_phase.as_str().to_owned(),
+            from_phase: from_phase.as_str().to_owned(),
+            to_phase: to_phase.as_str().to_owned(),
             from_profile: st.active_profile.clone(),
             to_profile: plan
                 .effective_profile
@@ -3852,6 +5068,41 @@ impl AutoRuntime {
                 slot: &self.active_cancel,
             },
         )
+    }
+}
+
+/// Formats a compact readable model label for live activity displays (e.g.
+/// `typesafe/jev-1.14-20261014` -> `Jev 1.14`).
+pub fn short_model_display(raw: &str) -> String {
+    let tail = raw.rsplit('/').next().unwrap_or(raw).trim();
+    if tail.is_empty() {
+        return "Unselected".to_owned();
+    }
+    let lower = tail.to_ascii_lowercase();
+    if lower.starts_with("jev-") {
+        let ver: Vec<&str> = tail.split('-').take(2).collect();
+        if ver.len() == 2 {
+            return format!("Jev {}", ver[1]);
+        }
+        return "Jev".to_owned();
+    }
+    tail.to_owned()
+}
+
+fn format_jev_activity_detail(plan: &OrchestrationPlan) -> String {
+    let outcome = match plan.canonical_policy_outcome() {
+        "accepted" => "Accepted",
+        "deterministic-policy" => "Policy",
+        "paused-low-confidence" => "Paused (low conf)",
+        "fallback-low-confidence" => "Fallback",
+        "paused" => "Paused",
+        "rejected" => "Rejected",
+        other => other,
+    };
+    match (plan.effective_jev_confidence(), plan.applied_threshold) {
+        (Some(c), Some(t)) => format!("{outcome} · {:.0}% / {:.0}%", c * 100.0, t * 100.0),
+        (Some(c), None) => format!("{outcome} · {:.0}%", c * 100.0),
+        (None, _) => format!("{outcome} · deterministic"),
     }
 }
 

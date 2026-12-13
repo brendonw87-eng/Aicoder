@@ -622,6 +622,10 @@ pub struct AuditResultRecord {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw_narrative_excerpt: String,
     pub clarification_attempts: u32,
+    /// Monotonic submission revision counter for linking mandatory advisor
+    /// reviews and objections to the exact audit revision reviewed.
+    #[serde(default)]
+    pub revision_number: u32,
     pub submitted_at_ms: i64,
 }
 
@@ -1055,12 +1059,22 @@ pub fn validate_audit_result_submission(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect(),
-        outstanding_review_requirements: submission
-            .outstanding_review_requirements
-            .iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        outstanding_review_requirements: {
+            let mut reqs: Vec<String> = submission
+                .outstanding_review_requirements
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(prior) = prior_record {
+                for prev in &prior.outstanding_review_requirements {
+                    if !reqs.iter().any(|r| r == prev) {
+                        reqs.push(prev.clone());
+                    }
+                }
+            }
+            reqs
+        },
         requires_hardening: effective_requires_hardening,
         status: effective_status,
         submitted_via: submitted_via.to_owned(),
@@ -1071,6 +1085,7 @@ pub fn validate_audit_result_submission(
             .map(|p| p.raw_narrative_excerpt.clone())
             .unwrap_or_default(),
         clarification_attempts: prior_record.map_or(0, |p| p.clarification_attempts),
+        revision_number: prior_record.map_or(1, |p| p.revision_number.saturating_add(1)),
         submitted_at_ms: now_millis(),
     })
 }
@@ -1263,6 +1278,10 @@ pub struct ClassificationInput {
     pub audit_requires_hardening: bool,
     #[serde(default)]
     pub audit_advisor_review_completed: bool,
+    #[serde(default)]
+    pub hardening_advisor_reviewed: bool,
+    #[serde(default)]
+    pub active_background_jobs_count: usize,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub audit_summary: String,
     pub explicit_user_constraints: Vec<String>,
@@ -1300,6 +1319,7 @@ impl ClassificationInput {
                 "suspectedFindingsCount": self.suspected_audit_findings_count,
                 "requiresHardening": self.audit_requires_hardening,
                 "advisorReviewCompleted": self.audit_advisor_review_completed,
+                "hardeningAdvisorReviewed": self.hardening_advisor_reviewed,
                 "summary": audit_sum
             },
             "runtimeHealth": {
@@ -1312,6 +1332,7 @@ impl ClassificationInput {
                 "hasFailedChecks": self.has_failed_checks,
                 "hasFreshPassingChecks": self.has_fresh_passing_checks,
                 "hasPendingBackgroundChecks": self.has_pending_background_checks,
+                "activeBackgroundJobsCount": self.active_background_jobs_count,
                 "waitingOnExternalProcess": self.waiting_on_external_process,
                 "providerUnavailable": self.provider_unavailable
             },
@@ -1331,6 +1352,13 @@ pub struct OrchestrationPlan {
     pub complexity: u8,
     pub risk: RiskLevel,
     pub overall_confidence: f64,
+    /// Truthful Jev confidence (`None` when confidence is unavailable or Jev
+    /// was not consulted / refused / failed). Never fabricated as `0.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jev_confidence: Option<f64>,
+    /// Advisory recommendation produced by Jev (separate from effective policy outcome).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jev_recommendation: String,
     pub category_confidence: f64,
     pub complexity_confidence: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1376,6 +1404,8 @@ impl Default for OrchestrationPlan {
             complexity: 2,
             risk: RiskLevel::Low,
             overall_confidence: 1.0,
+            jev_confidence: None,
+            jev_recommendation: String::new(),
             category_confidence: 1.0,
             complexity_confidence: 1.0,
             profile_confidence: None,
@@ -1408,6 +1438,27 @@ impl Default for OrchestrationPlan {
 }
 
 impl OrchestrationPlan {
+    /// Returns the truthful Jev confidence if available (`None` when unavailable
+    /// or when Jev was not consulted).
+    pub fn effective_jev_confidence(&self) -> Option<f64> {
+        self.jev_confidence.or(
+            if matches!(
+                self.jev_recommendation_status.as_str(),
+                "confidence-unavailable"
+                    | "decision-engine-error"
+                    | "jev-unavailable"
+                    | "deterministic-hardening-complete-jev-unavailable"
+            ) || matches!(
+                self.confidence_kind.as_str(),
+                "deterministic-policy" | "deterministic-fallback" | "unavailable"
+            ) {
+                None
+            } else {
+                Some(self.overall_confidence)
+            },
+        )
+    }
+
     /// Returns the canonical policy outcome label recorded in decision history,
     /// accurately distinguishing accepted Jev decisions from deterministic policy
     /// actions and rejected low-confidence fallbacks.
@@ -1448,7 +1499,17 @@ pub struct DecisionHistoryEntry {
     pub complexity: u8,
     pub risk: String,
     pub selected_profile: String,
+    /// Legacy numeric confidence field retained for 2.3.1/2.3.2 JSON compatibility.
+    /// Prefer [`Self::effective_confidence`] which returns `None` when confidence
+    /// is unavailable rather than fabricating `0%`.
     pub confidence: f64,
+    /// Explicit Jev confidence when available (`None` when Jev was unavailable,
+    /// refused, or not invoked for a deterministic policy action).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jev_confidence: Option<f64>,
+    /// Advisory Jev recommendation string (distinct from effective policy action).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jev_recommendation: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub confidence_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1468,6 +1529,51 @@ pub struct DecisionHistoryEntry {
     pub budget_note: String,
 }
 
+impl DecisionHistoryEntry {
+    /// Returns calibrated Jev confidence when genuinely available, or `None`
+    /// when missing/unavailable/deterministic-only (never fabricating `0%`).
+    pub fn effective_confidence(&self) -> Option<f64> {
+        if let Some(c) = self.jev_confidence {
+            return c.is_finite().then(|| c.clamp(0.0, 1.0));
+        }
+        if matches!(
+            self.jev_recommendation_status.as_str(),
+            "confidence-unavailable"
+                | "decision-engine-error"
+                | "jev-unavailable"
+                | "deterministic-hardening-complete-jev-unavailable"
+                | "recovered-231-session"
+                | "recovered-232-hardening"
+                | "stage-1-completed"
+        ) || matches!(
+            self.confidence_kind.as_str(),
+            "deterministic-policy" | "deterministic-fallback" | "unavailable"
+        ) || matches!(
+            self.trigger.as_str(),
+            "crash-recovery" | "audit-recovery" | "audit-stage-1-complete"
+        ) {
+            return None;
+        }
+        if self.confidence == 0.0
+            && (self.applied_threshold.is_none()
+                || self.decision_authority != DecisionAuthority::JevValidated)
+        {
+            return None;
+        }
+        self.confidence
+            .is_finite()
+            .then(|| self.confidence.clamp(0.0, 1.0))
+    }
+
+    /// Formats confidence truthfully for UI/CLI: `"57%"` or `"unavailable"`.
+    pub fn format_confidence(&self) -> String {
+        match self.effective_confidence() {
+            Some(c) => format!("{:.0}%", c * 100.0),
+            None => "unavailable".to_owned(),
+        }
+    }
+}
+
 impl Default for DecisionHistoryEntry {
     fn default() -> Self {
         Self {
@@ -1479,9 +1585,11 @@ impl Default for DecisionHistoryEntry {
             risk: "low".to_owned(),
             selected_profile: String::new(),
             confidence: 0.0,
-            confidence_kind: String::new(),
+            jev_confidence: None,
+            jev_recommendation: String::new(),
+            confidence_kind: "deterministic-policy".to_owned(),
             applied_threshold: None,
-            decision_authority: DecisionAuthority::JevValidated,
+            decision_authority: DecisionAuthority::DeterministicPolicy,
             jev_recommendation_status: String::new(),
             policy_outcome: String::new(),
             from_phase: String::new(),
@@ -1558,9 +1666,10 @@ impl Default for AuditFinding {
 // Transactional Switch Journal & Crash Recovery (Section 17)
 
 /// Transactional stages for safe model/session switching.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransitionStage {
+    #[default]
     Prepared,
     StateCaptured,
     HandoverValidated,
@@ -1572,8 +1681,8 @@ pub enum TransitionStage {
 }
 
 /// Write-ahead journal persisted atomically before mutating live session/models.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct TransitionTransaction {
     pub tx_id: String,
     pub started_at_ms: i64,
@@ -1593,12 +1702,49 @@ pub struct TransitionTransaction {
 }
 
 /// Pending transition awaiting user approval in Assisted Auto mode.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct PendingTransition {
     pub created_at_ms: i64,
     pub plan: OrchestrationPlan,
     pub prompt_summary: String,
+}
+
+/// Explicit autonomous continuation action separating lifecycle retention from
+/// execution continuation, waiting on background jobs, explicit pauses, and
+/// genuine phase/task completion.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContinuationAction {
+    /// Continue the current active lifecycle phase with a targeted prompt.
+    ContinuePhase { prompt: String, reason: String },
+    /// Wait non-blockingly for monitored background job(s) to exit, then resume.
+    WaitForBackground {
+        job_ids: Vec<String>,
+        reason: String,
+    },
+    /// Cannot safely proceed autonomously; pause explicitly with actionable reason.
+    PauseWithReason { reason: String },
+    /// Current phase or task is genuinely complete; safe to return to Ready.
+    PhaseComplete,
+    /// Idle or waiting for ordinary user input.
+    Idle,
+}
+
+/// Deterministic acceptance evaluation for exiting Hardening back to Implementation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HardeningAcceptance {
+    /// True iff EVERY mandatory hardening acceptance criterion is satisfied.
+    pub satisfied: bool,
+    /// Configured return profile resolved through authorization & budget checks.
+    pub target_return_profile: Option<String>,
+    /// True when the only blocker is return-profile unavailability/budget/billing
+    /// (requires explicit Pause rather than continuing Hardening).
+    pub pause_required: bool,
+    /// Exact unsatisfied mandatory requirement(s) when `!satisfied`.
+    pub missing_requirements: Vec<String>,
+    /// Warnings (e.g. non-blocking findings still open or fallback profile used).
+    pub warnings: Vec<String>,
 }
 
 /// Deterministic recovery outcome when reopening a workspace after termination.
@@ -1696,6 +1842,49 @@ pub struct PersistedAutoState {
     /// `audit-complete -> implementation` transition with no structured audit result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inconsistent_audit_notice: Option<String>,
+    /// Authoritative persisted background job records (survive restarts without duplicating jobs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_jobs: Vec<crate::background::BackgroundJobRecord>,
+    /// Bounded continuation turn counter within the current hardening cycle.
+    #[serde(default)]
+    pub hardening_continuation_turns: u32,
+    /// Consecutive hardening continuation turns with no observable progress.
+    #[serde(default)]
+    pub consecutive_no_progress_continuations: u32,
+    /// Whether structured hardening resolutions have been submitted via `resolve_audit_findings`.
+    #[serde(default)]
+    pub hardening_resolution_submitted: bool,
+    /// Whether an independent advisor returned `proceed` during this hardening cycle.
+    #[serde(default)]
+    pub hardening_advisor_reviewed: bool,
+    /// Consultation ID of the advisor `proceed` review during hardening, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardening_advisor_consultation_id: Option<u64>,
+    /// Persisted watermark for advisor/arbitrator usage sync so restarts never double-count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_sync_watermark_session: Option<String>,
+    #[serde(default)]
+    pub advisor_sync_watermark_consultations: u32,
+    #[serde(default)]
+    pub advisor_sync_watermark_arbitrations: u32,
+    #[serde(default)]
+    pub advisor_sync_watermark_in_tokens: u64,
+    #[serde(default)]
+    pub advisor_sync_watermark_out_tokens: u64,
+    #[serde(default)]
+    pub advisor_sync_watermark_cost_usd: f64,
+    #[serde(default)]
+    pub arbitrator_sync_watermark_in_tokens: u64,
+    #[serde(default)]
+    pub arbitrator_sync_watermark_out_tokens: u64,
+    #[serde(default)]
+    pub arbitrator_sync_watermark_cost_usd: f64,
+    /// Persisted watermark of counted assistant messages per session so multi-tool
+    /// turns record every assistant round's cost/tokens without double-counting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_msg_watermark_session: Option<String>,
+    #[serde(default)]
+    pub executor_msg_watermark_count: usize,
     pub audit_findings: Vec<AuditFinding>,
     pub archived_sessions: VecDeque<ArchivedSessionRecord>,
     pub history: VecDeque<DecisionHistoryEntry>,
@@ -1753,6 +1942,23 @@ impl Default for PersistedAutoState {
             suspended_ralph_loop: None,
             ralph_mission_authorized: false,
             inconsistent_audit_notice: None,
+            background_jobs: Vec::new(),
+            hardening_continuation_turns: 0,
+            consecutive_no_progress_continuations: 0,
+            hardening_resolution_submitted: false,
+            hardening_advisor_reviewed: false,
+            hardening_advisor_consultation_id: None,
+            advisor_sync_watermark_session: None,
+            advisor_sync_watermark_consultations: 0,
+            advisor_sync_watermark_arbitrations: 0,
+            advisor_sync_watermark_in_tokens: 0,
+            advisor_sync_watermark_out_tokens: 0,
+            advisor_sync_watermark_cost_usd: 0.0,
+            arbitrator_sync_watermark_in_tokens: 0,
+            arbitrator_sync_watermark_out_tokens: 0,
+            arbitrator_sync_watermark_cost_usd: 0.0,
+            executor_msg_watermark_session: None,
+            executor_msg_watermark_count: 0,
             audit_findings: Vec::new(),
             archived_sessions: VecDeque::new(),
             history: VecDeque::new(),
@@ -1889,6 +2095,60 @@ impl PersistedAutoState {
         ))
     }
 
+    /// Detects an existing 2.3.2 session that was paused strictly due to Jev
+    /// low confidence (`paused-low-confidence`) after all blocking findings were
+    /// already resolved with verification evidence and advisor approval.
+    pub fn detect_paused_verified_hardening_recovery(&self) -> Option<String> {
+        if !self.paused || self.phase != LifecyclePhase::Paused {
+            return None;
+        }
+        let was_hardening = self.pre_pause_phase == Some(LifecyclePhase::Hardening)
+            || self.active_profile.eq_ignore_ascii_case("hardening");
+        if !was_hardening {
+            return None;
+        }
+        let open_blocking = self.open_blocking_findings_count().max(
+            self.active_audit
+                .as_ref()
+                .map_or(0, AuditResultRecord::open_blocking_count),
+        );
+        if open_blocking > 0 {
+            return None;
+        }
+        let has_resolved_evidence = self.hardening_resolution_submitted
+            || self
+                .audit_findings
+                .iter()
+                .any(|f| f.blocking && f.resolved && !f.evidence.trim().is_empty())
+            || self.active_audit.as_ref().is_some_and(|a| {
+                a.confirmed_findings
+                    .iter()
+                    .any(|f| f.blocking && f.resolved && !f.resolution_evidence.trim().is_empty())
+            });
+        if !has_resolved_evidence {
+            return None;
+        }
+        let paused_for_low_conf = self.history.back().is_some_and(|last| {
+            last.policy_outcome == "paused-low-confidence"
+                || last.jev_recommendation_status == "rejected-low-confidence"
+        }) || self.pause_reason.as_deref().is_some_and(|r| {
+            let lower = r.to_ascii_lowercase();
+            lower.contains("insufficient confidence") || lower.contains("high-impact threshold")
+        });
+        if !paused_for_low_conf {
+            return None;
+        }
+        let non_blocking_open = self.active_audit.as_ref().map_or(0, |a| {
+            a.confirmed_findings
+                .iter()
+                .filter(|f| f.confirmed && !f.blocking && !f.resolved)
+                .count()
+        });
+        Some(format!(
+            "Detected 2.3.2 hardening session paused solely on low Jev confidence with 0 open blocking findings ({non_blocking_open} non-blocking open) and recorded resolution evidence. Run `/auto resume` to complete hardening deterministically and resume the configured return profile without repeating completed work."
+        ))
+    }
+
     /// Deterministically recovers any interrupted transactional switch on restart.
     pub fn recover_interrupted_transition(&mut self) -> RecoveryOutcome {
         let Some(tx) = self.in_flight_tx.take() else {
@@ -1906,6 +2166,11 @@ impl PersistedAutoState {
                 self.push_history(DecisionHistoryEntry {
                     timestamp_ms: now_millis(),
                     trigger: "crash-recovery".to_owned(),
+                    confidence: 0.0,
+                    jev_confidence: None,
+                    confidence_kind: "deterministic-policy".to_owned(),
+                    decision_authority: DecisionAuthority::DeterministicPolicy,
+                    jev_recommendation_status: "crash-recovery".to_owned(),
                     from_phase: tx.from_phase.as_str().to_owned(),
                     to_phase: tx.from_phase.as_str().to_owned(),
                     from_profile: tx.from_profile.clone(),
@@ -1938,6 +2203,11 @@ impl PersistedAutoState {
                 self.push_history(DecisionHistoryEntry {
                     timestamp_ms: now_millis(),
                     trigger: "crash-recovery".to_owned(),
+                    confidence: 0.0,
+                    jev_confidence: None,
+                    confidence_kind: "deterministic-policy".to_owned(),
+                    decision_authority: DecisionAuthority::DeterministicPolicy,
+                    jev_recommendation_status: "crash-recovery".to_owned(),
                     from_phase: tx.from_phase.as_str().to_owned(),
                     to_phase: tx.to_phase.as_str().to_owned(),
                     from_profile: tx.from_profile,
@@ -1963,6 +2233,87 @@ impl PersistedAutoState {
     }
 }
 
+/// Live role state mirrored into [`LiveSessionSnapshot`] for truthful external
+/// CLI inspection (`goshcoder auto status`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LiveRoleStatus {
+    pub role: String,
+    pub model: String,
+    pub reasoning: String,
+    pub billing: String,
+    pub state: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_event_at_ms: Option<i64>,
+}
+
+/// Distinct accounting scopes recorded in [`LiveSessionSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LiveAccountingSnapshot {
+    pub current_session_metered_usd: f64,
+    pub executor_task_metered_usd: f64,
+    pub advisor_task_metered_usd: f64,
+    pub arbitrator_task_metered_usd: f64,
+    pub decision_engine_task_metered_usd: f64,
+    pub summarizer_task_metered_usd: f64,
+    pub total_known_metered_task_usd: f64,
+    pub executor_subscription_backed: bool,
+    pub advisor_subscription_backed: bool,
+    pub arbitrator_subscription_backed: bool,
+    pub has_unknown_costs: bool,
+    pub session_cumulative_tokens: u64,
+    pub active_context_percent: Option<u8>,
+}
+
+/// Lightweight atomic runtime snapshot written by a live interactive/Auto
+/// session so an external `goshcoder auto status` invocation can inspect live
+/// runtime state truthfully instead of presenting global Manual defaults.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LiveSessionSnapshot {
+    pub schema_version: u32,
+    pub pid: u32,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub session_id: String,
+    pub workspace: String,
+    pub effective_mode: String,
+    /// `"cli-override"`, `"session-override"`, `"project-config"`, or `"global-config"`.
+    pub mode_source: String,
+    pub phase: String,
+    pub paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    pub active_profile: String,
+    pub executor: String,
+    pub advisor: String,
+    pub arbitrator: String,
+    pub decision_engine: String,
+    pub summarizer: String,
+    pub ralph_summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<LiveRoleStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_jobs: Vec<crate::background::BackgroundJobRecord>,
+    pub accounting: LiveAccountingSnapshot,
+}
+
+impl LiveSessionSnapshot {
+    /// Returns true if the owning PID is still alive and its heartbeat is fresh
+    /// (<= 120 seconds old).
+    pub fn is_live(&self, now_ms: i64) -> bool {
+        if self.pid == 0 {
+            return false;
+        }
+        let age_ms = now_ms.saturating_sub(self.updated_at_ms);
+        age_ms <= 120_000 && crate::background::is_process_alive(self.pid)
+    }
+}
+
 /// Computes the canonical persisted Auto Mode state path for a workspace.
 pub fn workspace_state_path(agent_dir: &Path, workspace_root: &Path) -> PathBuf {
     let canonical =
@@ -1972,6 +2323,75 @@ pub fn workspace_state_path(agent_dir: &Path, workspace_root: &Path) -> PathBuf 
     agent_dir
         .join(AUTO_STATE_DIR)
         .join(format!("state-{hex}.json"))
+}
+
+/// Computes the atomic live runtime snapshot path for a workspace.
+pub fn live_session_path(agent_dir: &Path, workspace_root: &Path) -> PathBuf {
+    let canonical =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    agent_dir
+        .join(AUTO_STATE_DIR)
+        .join(format!("live-{hex}.json"))
+}
+
+/// Atomically writes the live runtime snapshot (`0o600` on Unix).
+pub fn save_live_session_snapshot(
+    agent_dir: &Path,
+    workspace_root: &Path,
+    snapshot: &LiveSessionSnapshot,
+) -> Result<(), String> {
+    let path = live_session_path(agent_dir, workspace_root);
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let bytes =
+        serde_json::to_vec_pretty(snapshot).map_err(|e| format!("serialize live snapshot: {e}"))?;
+    config::atomic_write(&path, &bytes, 0o600)
+        .map_err(|e| format!("persist live snapshot {}: {e}", path.display()))
+}
+
+/// Loads the live runtime snapshot for a workspace if present and valid JSON.
+pub fn load_live_session_snapshot(
+    agent_dir: &Path,
+    workspace_root: &Path,
+) -> Option<LiveSessionSnapshot> {
+    let path = live_session_path(agent_dir, workspace_root);
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    serde_json::from_slice::<LiveSessionSnapshot>(&bytes).ok()
+}
+
+/// Removes the live runtime snapshot only if it belongs to `owner_pid`.
+pub fn remove_live_session_snapshot(agent_dir: &Path, workspace_root: &Path, owner_pid: u32) {
+    let path = live_session_path(agent_dir, workspace_root);
+    if let Some(snap) = load_live_session_snapshot(agent_dir, workspace_root)
+        && snap.pid == owner_pid
+    {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+/// Loads persisted Auto Mode state for `workspace_root`, falling back cleanly
+/// to a legacy `cwd`-keyed state file when migrating from 2.3.2 subdirectory runs.
+pub fn load_workspace_state_with_fallback(
+    agent_dir: &Path,
+    workspace_root: &Path,
+    legacy_cwd: &Path,
+) -> (PersistedAutoState, Option<String>) {
+    let primary = workspace_state_path(agent_dir, workspace_root);
+    if primary.exists() || workspace_root == legacy_cwd {
+        return load_workspace_state(agent_dir, workspace_root);
+    }
+    let legacy = workspace_state_path(agent_dir, legacy_cwd);
+    if legacy.exists() {
+        return load_workspace_state(agent_dir, legacy_cwd);
+    }
+    (PersistedAutoState::default(), None)
 }
 
 /// Loads persisted Auto Mode state for a workspace, returning clean default + warning on corruption.
@@ -2722,11 +3142,11 @@ pub fn validate_initial_response(
     let mut rationale_parts = Vec::new();
 
     // 1. Continuity check: do not reclassify routine follow-ups as brand-new projects.
-    let is_continuation = response
-        .answers
-        .get("is_continuation")
+    let continuation_answer = response.answers.get("is_continuation");
+    let is_continuation = continuation_answer
         .and_then(Answer::as_noul)
         .is_some_and(|p| p >= settings.decision.noul_yes_threshold && input.has_active_task);
+    let continuation_conf = continuation_answer.and_then(Answer::confidence_opt);
 
     let is_substantive_p = response
         .answers
@@ -2736,15 +3156,16 @@ pub fn validate_initial_response(
     let is_substantive = is_substantive_p >= settings.decision.noul_yes_threshold;
 
     // 2. Category + companion Noul check.
-    let (category, category_conf, category_refused) = match response.answers.get("task_category") {
-        Some(Answer::Choice { choice, .. }) => {
-            let cat = TaskCategory::parse(choice).unwrap_or(TaskCategory::GeneralQuestion);
-            let conf = response.answers["task_category"].effective_confidence();
-            (cat, conf, false)
-        }
-        Some(Answer::Refusal) => (TaskCategory::GeneralQuestion, 0.0, true),
-        _ => (TaskCategory::GeneralQuestion, 0.0, false),
-    };
+    let (category, category_conf_opt, category_refused) =
+        match response.answers.get("task_category") {
+            Some(ans @ Answer::Choice { choice, .. }) => {
+                let cat = TaskCategory::parse(choice).unwrap_or(TaskCategory::GeneralQuestion);
+                (cat, ans.confidence_opt(), false)
+            }
+            Some(Answer::Refusal) => (TaskCategory::GeneralQuestion, None, true),
+            _ => (TaskCategory::GeneralQuestion, None, false),
+        };
+    let category_conf = category_conf_opt.unwrap_or(0.0);
     let category_fits_p = response
         .answers
         .get("category_fits")
@@ -2752,28 +3173,34 @@ pub fn validate_initial_response(
         .unwrap_or(1.0);
 
     // 3. Complexity (Score 0..4 -> Level 1..5) and Risk (Score 0..3).
-    let (complexity, complexity_conf) = match response.answers.get("complexity") {
+    let (complexity, complexity_conf_opt) = match response.answers.get("complexity") {
         Some(ans @ Answer::Score { score, .. }) => {
             let lvl = (score.round() as i64 + 1).clamp(1, 5) as u8;
-            (lvl, ans.effective_confidence())
+            (lvl, ans.confidence_opt())
         }
-        _ => (2, 0.0),
+        _ => (2, None),
     };
+    let complexity_conf = complexity_conf_opt.unwrap_or(0.0);
     let risk = match response.answers.get("risk") {
         Some(Answer::Score { score, .. }) => RiskLevel::from_score(*score),
         _ => RiskLevel::Moderate,
     };
 
-    let overall_confidence = category_conf.min(complexity_conf);
+    let overall_confidence_opt = match (category_conf_opt, complexity_conf_opt) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => None,
+    };
+    let overall_confidence = overall_confidence_opt.unwrap_or(0.0);
     let profile_confidence = response
         .answers
         .get("recommended_profile")
-        .map(Answer::effective_confidence);
+        .and_then(Answer::confidence_opt);
     let context_confidence = response
         .answers
         .get("context_strategy")
-        .map(Answer::effective_confidence);
+        .and_then(Answer::confidence_opt);
     let mut low_confidence = category_refused
+        || overall_confidence_opt.is_none()
         || category_fits_p < settings.decision.noul_no_threshold
         || overall_confidence < settings.decision.confidence_threshold;
 
@@ -2787,10 +3214,51 @@ pub fn validate_initial_response(
         ));
     }
 
-    // 4. Continuity fast-path: retain active profile and phase.
+    // 4. Continuity fast-path: retain active profile and phase using
+    //    `is_continuation`'s own calibrated confidence (NEVER reporting unrelated
+    //    missing/zero `task_category`/`complexity` confidence as `accepted (0%)`!).
     if is_continuation && !matches!(trigger, DecisionTrigger::ExplicitUserRequest) {
         let current_profile =
             (!state.active_profile.is_empty()).then(|| state.active_profile.clone());
+        let thresh = settings.decision.confidence_threshold;
+        let in_protected_phase = state.phase.is_audit() || state.phase == LifecyclePhase::Hardening;
+        let (authority, jev_status, rationale) = match continuation_conf {
+            Some(c) if c >= thresh => (
+                DecisionAuthority::JevValidated,
+                "accepted".to_owned(),
+                format!(
+                    "Recognized as continuation of active task (conf {:.0}% >= {:.0}% threshold); retaining current engineering profile and phase.",
+                    c * 100.0,
+                    thresh * 100.0
+                ),
+            ),
+            Some(c) => (
+                if in_protected_phase {
+                    DecisionAuthority::DeterministicPolicy
+                } else {
+                    DecisionAuthority::DeterministicFallback
+                },
+                "rejected-low-confidence".to_owned(),
+                format!(
+                    "Continuation confidence ({:.0}% < {:.0}% threshold); deterministic policy retaining active phase ({}) and profile.",
+                    c * 100.0,
+                    thresh * 100.0,
+                    state.phase.as_str()
+                ),
+            ),
+            None => (
+                if in_protected_phase {
+                    DecisionAuthority::DeterministicPolicy
+                } else {
+                    DecisionAuthority::DeterministicFallback
+                },
+                "confidence-unavailable".to_owned(),
+                format!(
+                    "Continuation confidence unavailable from decision engine; deterministic policy retaining active phase ({}) and profile.",
+                    state.phase.as_str()
+                ),
+            ),
+        };
         return OrchestrationPlan {
             trigger,
             is_continuation: true,
@@ -2798,15 +3266,17 @@ pub fn validate_initial_response(
             category: state.current_category.unwrap_or(category),
             complexity: state.current_complexity.unwrap_or(complexity),
             risk: state.current_risk.unwrap_or(risk),
-            overall_confidence,
+            overall_confidence: continuation_conf.unwrap_or(0.0),
+            jev_confidence: continuation_conf,
+            jev_recommendation: "continue_active_task".to_owned(),
             category_confidence: category_conf,
             complexity_confidence: complexity_conf,
             profile_confidence,
             context_confidence,
-            decision_authority: DecisionAuthority::JevValidated,
-            jev_recommendation_status: "accepted".to_owned(),
-            confidence_kind: "initial-classification".to_owned(),
-            applied_threshold: Some(settings.decision.confidence_threshold),
+            decision_authority: authority,
+            jev_recommendation_status: jev_status,
+            confidence_kind: "task-continuation".to_owned(),
+            applied_threshold: Some(thresh),
             recommended_profile: current_profile.clone(),
             effective_profile: current_profile,
             target_phase: if state.phase == LifecyclePhase::Idle {
@@ -2821,10 +3291,10 @@ pub fn validate_initial_response(
             escalate_specialist: false,
             requires_user_approval: false,
             pause_required: false,
-            accepted_by_policy: true,
+            accepted_by_policy: authority != DecisionAuthority::DeterministicFallback,
             warnings,
             rejections,
-            rationale: "Recognized as continuation of active task; retaining current engineering profile and session.".to_owned(),
+            rationale,
             jev_model: response.model.clone(),
             jev_cached: response.cached,
             jev_duration_ms: response.duration_ms,
@@ -3226,6 +3696,10 @@ pub fn validate_initial_response(
         complexity,
         risk,
         overall_confidence,
+        jev_confidence: overall_confidence_opt,
+        jev_recommendation: recommended_profile
+            .clone()
+            .unwrap_or_else(|| category.as_str().to_owned()),
         category_confidence: category_conf,
         complexity_confidence: complexity_conf,
         profile_confidence,
@@ -3255,6 +3729,261 @@ pub fn validate_initial_response(
         jev_duration_ms: response.duration_ms,
         jev_input_tokens: response.usage.input_tokens,
         jev_cost_usd: response.usage.effective_cost_usd(),
+    }
+}
+
+/// Deterministically evaluates whether EVERY mandatory hardening acceptance
+/// criterion is satisfied so that a validated return to the configured
+/// sustained/return profile does NOT depend on probabilistic Jev approval.
+///
+/// Mandatory criteria checked:
+/// 1. Zero open blocking audit findings (and structured resolution evidence
+///    recorded whenever blocking findings originally existed).
+/// 2. Zero active background verification jobs or pending external checks.
+/// 3. Zero failed verification checks.
+/// 4. Fresh reliable passing verification checks (when profile requires verification).
+/// 5. Independent advisor review satisfied (no pending/failed/paused/revise
+///    objections, and advisor approval recorded when hardening profile enables advisor).
+/// 6. Configured return profile exists, is enabled, passes billing/auth policy,
+///    and passes budget constraints.
+pub fn evaluate_hardening_acceptance(
+    state: &PersistedAutoState,
+    settings: &AutoSettings,
+    catalog: &Catalog,
+    input: &ClassificationInput,
+    allow_persisted_evidence_recovery: bool,
+) -> HardeningAcceptance {
+    let mut missing = Vec::new();
+    let mut warnings = Vec::new();
+    let mut pause_required = false;
+
+    let open_blocking = state.open_blocking_findings_count().max(
+        state
+            .active_audit
+            .as_ref()
+            .map_or(0, AuditResultRecord::open_blocking_count),
+    );
+    if open_blocking > 0 {
+        missing.push(format!(
+            "{open_blocking} open blocking audit finding(s) remain unresolved"
+        ));
+    }
+
+    let had_any_blocking = state.audit_findings.iter().any(|f| f.blocking)
+        || state.active_audit.as_ref().is_some_and(|a| {
+            a.confirmed_findings
+                .iter()
+                .any(|f| f.confirmed && f.blocking)
+        });
+    let has_resolution_record = state.hardening_resolution_submitted
+        || state
+            .audit_findings
+            .iter()
+            .any(|f| f.blocking && f.resolved && !f.evidence.trim().is_empty())
+        || state.active_audit.as_ref().is_some_and(|a| {
+            a.confirmed_findings
+                .iter()
+                .any(|f| f.blocking && f.resolved && !f.resolution_evidence.trim().is_empty())
+        });
+    if had_any_blocking && open_blocking == 0 && !has_resolution_record {
+        missing.push(
+            "structured hardening resolution via `resolve_audit_findings` with verification evidence is required"
+                .to_owned(),
+        );
+    }
+
+    if input.has_pending_background_checks
+        || input.waiting_on_external_process
+        || input.active_background_jobs_count > 0
+    {
+        let count = input.active_background_jobs_count.max(1);
+        missing.push(format!(
+            "{count} active background verification job(s) still running"
+        ));
+    }
+
+    if input.has_failed_checks {
+        missing.push("failing verification checks must be fixed and re-verified".to_owned());
+    }
+
+    let hardening_prof = settings.profiles.get(&state.active_profile);
+    let verification_required = hardening_prof.is_none_or(|p| p.verification_required);
+    let verification_satisfied = input.has_fresh_passing_checks
+        || (allow_persisted_evidence_recovery && has_resolution_record);
+    if verification_required && !verification_satisfied {
+        missing.push("fresh passing verification checks must be recorded".to_owned());
+    }
+
+    let advisor_gate_blocking =
+        input.has_unresolved_objections || input.advisor_review_pending || input.advisor_paused;
+    if advisor_gate_blocking {
+        if input.advisor_paused {
+            pause_required = true;
+        }
+        missing.push("mandatory advisor objections/reviews remain unresolved".to_owned());
+    }
+
+    let hardening_advisor_required = hardening_prof.is_some_and(|p| p.advisor_enabled);
+    let advisor_approved = input.hardening_advisor_reviewed
+        || state.hardening_advisor_reviewed
+        || (allow_persisted_evidence_recovery
+            && state
+                .active_audit
+                .as_ref()
+                .is_some_and(|a| a.advisor_review_completed));
+    if hardening_advisor_required && !advisor_approved {
+        missing.push(
+            "mandatory independent advisor `proceed` verdict for hardening resolution is required"
+                .to_owned(),
+        );
+    }
+
+    // Validate return profile availability, billing boundaries, and budget constraints.
+    let candidate_return = state
+        .return_profile
+        .clone()
+        .or_else(|| settings.resolved_return_profile().map(str::to_owned))
+        .or_else(|| settings.default_profile.clone());
+    let mut profile_rejections = Vec::new();
+    let target_return_profile = if let Some(ref cand) = candidate_return {
+        resolve_authorized_profile_with_fallback(
+            cand,
+            settings,
+            catalog,
+            state,
+            &mut warnings,
+            &mut profile_rejections,
+        )
+    } else {
+        None
+    };
+
+    if missing.is_empty() && target_return_profile.is_none() {
+        pause_required = true;
+        if profile_rejections.is_empty() {
+            missing.push(
+                "configured return profile is unavailable or not configured; configure/authorize a return profile before exiting hardening"
+                    .to_owned(),
+            );
+        } else {
+            missing.extend(profile_rejections);
+        }
+    } else if !profile_rejections.is_empty() {
+        warnings.extend(profile_rejections);
+    }
+
+    HardeningAcceptance {
+        satisfied: missing.is_empty() && target_return_profile.is_some(),
+        target_return_profile,
+        pause_required,
+        missing_requirements: missing,
+        warnings,
+    }
+}
+
+/// Builds a deterministic `Hardening -> Implementation` [`OrchestrationPlan`]
+/// when [`evaluate_hardening_acceptance`] confirms all mandatory gates passed,
+/// even if Jev returned low confidence, malformed output, timeout, or was
+/// unavailable.
+#[allow(clippy::too_many_arguments)]
+pub fn build_deterministic_hardening_complete_plan(
+    state: &PersistedAutoState,
+    settings: &AutoSettings,
+    input: &ClassificationInput,
+    acceptance: &HardeningAcceptance,
+    advisory_jev_conf: Option<f64>,
+    advisory_jev_note: Option<&str>,
+    jev_model: String,
+    jev_duration_ms: u64,
+    jev_input_tokens: u64,
+    jev_cost_usd: f64,
+) -> OrchestrationPlan {
+    let target_profile = acceptance.target_return_profile.clone();
+    let resolved_prof = target_profile
+        .as_deref()
+        .and_then(|name| settings.profiles.get(name));
+    let enable_advisor = resolved_prof.is_some_and(|p| p.advisor_enabled);
+    let dest_ralph_enabled = resolved_prof.is_some_and(|p| p.ralph_enabled);
+    let activate_ralph = dest_ralph_enabled
+        && (input.ralph_active
+            || state.suspended_ralph_loop.is_some()
+            || state.ralph_mission_authorized);
+    let (context_strategy, rot_reason) = evaluate_context_rotation(
+        ContextRotationInputs {
+            active_occupancy_pct: input.active_context_percent,
+            cumulative_session_tokens: state.budgets.total_tokens(),
+            current_turn: state.turn_counter,
+            now_ms: now_millis(),
+            phase_changed: true,
+            profile_changed: target_profile
+                .as_deref()
+                .is_some_and(|p| p != state.active_profile),
+            entering_audit: false,
+            stale_debugging_turns: 0,
+            jev_recommendation: None,
+        },
+        state,
+        &settings.rotation,
+    );
+    let mut rationale_parts = vec![
+        "deterministic policy: all mandatory hardening acceptance criteria satisfied (0 open blocking findings, verified resolution, independent advisor approval, authorized return profile); resuming configured sustained profile".to_owned(),
+    ];
+    if let Some(note) = advisory_jev_note {
+        rationale_parts.push(format!("advisory Jev: {note}"));
+    }
+    if context_strategy != ContextStrategy::Continue {
+        rationale_parts.push(rot_reason);
+    }
+    let jev_status = if advisory_jev_conf.is_some() {
+        "deterministic-hardening-complete".to_owned()
+    } else {
+        "deterministic-hardening-complete-jev-unavailable".to_owned()
+    };
+    let consequential = true;
+    let requires_user_approval = settings.mode == OperatingMode::Assisted && consequential;
+    OrchestrationPlan {
+        trigger: DecisionTrigger::HardeningComplete,
+        is_continuation: true,
+        is_substantive: true,
+        category: state
+            .current_category
+            .unwrap_or(TaskCategory::ProjectContinuation),
+        complexity: state.current_complexity.unwrap_or(3),
+        risk: state.current_risk.unwrap_or(RiskLevel::Moderate),
+        overall_confidence: advisory_jev_conf.unwrap_or(0.0),
+        jev_confidence: advisory_jev_conf,
+        jev_recommendation: advisory_jev_note.unwrap_or("unavailable").to_owned(),
+        category_confidence: advisory_jev_conf.unwrap_or(0.0),
+        complexity_confidence: advisory_jev_conf.unwrap_or(0.0),
+        profile_confidence: None,
+        context_confidence: None,
+        decision_authority: DecisionAuthority::DeterministicPolicy,
+        jev_recommendation_status: jev_status,
+        confidence_kind: if advisory_jev_conf.is_some() {
+            "checkpoint-situation".to_owned()
+        } else {
+            "deterministic-policy".to_owned()
+        },
+        applied_threshold: None,
+        recommended_profile: target_profile.clone(),
+        effective_profile: target_profile,
+        target_phase: LifecyclePhase::Implementation,
+        activate_ralph,
+        enable_advisor,
+        context_strategy,
+        trigger_audit: false,
+        escalate_specialist: false,
+        requires_user_approval,
+        pause_required: false,
+        accepted_by_policy: true,
+        warnings: acceptance.warnings.clone(),
+        rejections: Vec::new(),
+        rationale: rationale_parts.join("; "),
+        jev_model,
+        jev_cached: false,
+        jev_duration_ms,
+        jev_input_tokens,
+        jev_cost_usd,
     }
 }
 
@@ -3292,10 +4021,11 @@ pub fn validate_checkpoint_response(
     let mut rejections = Vec::new();
     let mut rationale_parts = Vec::new();
 
-    let (situation, sit_conf) = match response.answers.get("situation") {
-        Some(ans @ Answer::Choice { choice, .. }) => (choice.as_str(), ans.effective_confidence()),
-        _ => ("productive_work", 0.0),
+    let (situation, sit_conf_opt) = match response.answers.get("situation") {
+        Some(ans @ Answer::Choice { choice, .. }) => (choice.as_str(), ans.confidence_opt()),
+        _ => ("productive_work", None),
     };
+    let sit_conf = sit_conf_opt.unwrap_or(0.0);
     let needs_specialist_p = response
         .answers
         .get("needs_specialist")
@@ -3309,15 +4039,13 @@ pub fn validate_checkpoint_response(
     let context_confidence = response
         .answers
         .get("context_strategy")
-        .map(Answer::effective_confidence);
+        .and_then(Answer::confidence_opt);
     let mut jev_ctx = response
         .answers
         .get("context_strategy")
         .and_then(Answer::as_choice)
         .and_then(ContextStrategy::parse);
-    if let Some(cc) = context_confidence
-        && cc < settings.decision.confidence_threshold
-    {
+    if context_confidence.is_none_or(|cc| cc < settings.decision.confidence_threshold) {
         jev_ctx = None;
     }
 
@@ -3348,6 +4076,8 @@ pub fn validate_checkpoint_response(
             complexity: state.current_complexity.unwrap_or(3),
             risk: state.current_risk.unwrap_or(RiskLevel::Moderate),
             overall_confidence: sit_conf,
+            jev_confidence: sit_conf_opt,
+            jev_recommendation: situation.to_owned(),
             category_confidence: sit_conf,
             complexity_confidence: sit_conf,
             profile_confidence: None,
@@ -3704,64 +4434,62 @@ pub fn validate_checkpoint_response(
     } else if trigger == DecisionTrigger::HardeningComplete
         || (state.phase == LifecyclePhase::Hardening && situation == "hardening_verified")
     {
-        let hi_thresh = settings.decision.high_impact_confidence_threshold;
-        applied_threshold = Some(hi_thresh);
-        let verification_required = settings
-            .profiles
-            .get(&state.active_profile)
-            .is_none_or(|p| p.verification_required);
-        let open_blocking = state.open_blocking_findings_count().max(
-            state
-                .active_audit
-                .as_ref()
-                .map_or(0, AuditResultRecord::open_blocking_count),
-        );
-        if open_blocking > 0 {
+        let acceptance = evaluate_hardening_acceptance(state, settings, catalog, input, false);
+        warnings.extend(acceptance.warnings.clone());
+        if acceptance.satisfied {
+            // Deterministic acceptance policy governs validated hardening completion:
+            // Jev provides advisory classification only and CANNOT veto a fully
+            // verified transition back to the configured sustained return profile.
             decision_authority = DecisionAuthority::DeterministicPolicy;
-            jev_recommendation_status = "rejected-unresolved-findings".to_owned();
-            rejections.push(format!(
-                "hardening cannot conclude while {open_blocking} open blocking audit finding(s) remain unresolved"
-            ));
-        } else if input.has_failed_checks || advisor_gate_blocking {
-            decision_authority = DecisionAuthority::DeterministicPolicy;
-            jev_recommendation_status = "rejected-unresolved-gates".to_owned();
-            pause_required = input.advisor_paused;
-            rejections.push(
-                "hardening cannot conclude while verification checks fail or mandatory advisory objections/reviews remain unresolved"
-                    .to_owned(),
-            );
-        } else if verification_required && !input.has_fresh_passing_checks {
-            decision_authority = DecisionAuthority::DeterministicPolicy;
-            jev_recommendation_status = "rejected-unverified".to_owned();
-            rejections.push(
-                "hardening cannot conclude until fresh passing verification checks are recorded"
-                    .to_owned(),
-            );
-        } else if sit_conf < hi_thresh {
-            decision_authority = DecisionAuthority::DeterministicFallback;
-            jev_recommendation_status = "rejected-low-confidence".to_owned();
-            pause_required = true;
+            applied_threshold = None;
+            jev_recommendation_status = "deterministic-hardening-complete".to_owned();
+            target_phase = LifecyclePhase::Implementation;
+            target_profile = acceptance.target_return_profile.or(target_profile);
+            let jev_note = match sit_conf_opt {
+                Some(c) => format!("advisory Jev={situation} ({:.0}%)", c * 100.0),
+                None => format!("advisory Jev={situation} (confidence unavailable)"),
+            };
             rationale_parts.push(format!(
-                "Jev recommendation rejected: insufficient confidence ({:.0}% < {:.0}% high-impact threshold); retaining hardening phase for confirmation",
-                sit_conf * 100.0,
-                hi_thresh * 100.0
+                "deterministic policy: all mandatory hardening acceptance criteria satisfied (0 open blocking findings, fresh verification passed, independent advisor approved, authorized return profile); resuming configured sustained development ({jev_note})"
             ));
         } else {
-            decision_authority = DecisionAuthority::JevValidated;
-            jev_recommendation_status = "accepted".to_owned();
-            target_phase = LifecyclePhase::Implementation;
-            target_profile = state
-                .return_profile
-                .clone()
-                .or_else(|| settings.resolved_return_profile().map(str::to_owned))
-                .or(target_profile);
-            rationale_parts.push(
-                "hardening verified; resuming ordinary development from new baseline".to_owned(),
-            );
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            applied_threshold = None;
+            pause_required = acceptance.pause_required;
+            jev_recommendation_status = if state.open_blocking_findings_count().max(
+                state
+                    .active_audit
+                    .as_ref()
+                    .map_or(0, AuditResultRecord::open_blocking_count),
+            ) > 0
+            {
+                "rejected-unresolved-findings".to_owned()
+            } else if input.has_failed_checks || advisor_gate_blocking {
+                "rejected-unresolved-gates".to_owned()
+            } else if input.has_pending_background_checks
+                || input.waiting_on_external_process
+                || input.active_background_jobs_count > 0
+            {
+                "deferred-active-workload".to_owned()
+            } else if !input.has_fresh_passing_checks {
+                "rejected-unverified".to_owned()
+            } else if acceptance.pause_required {
+                "rejected-return-profile-unavailable".to_owned()
+            } else {
+                "rejected-hardening-criteria".to_owned()
+            };
+            for req in acceptance.missing_requirements {
+                rejections.push(format!("hardening cannot conclude: {req}"));
+            }
+            rationale_parts.push(format!(
+                "deterministic policy: retaining hardening phase until mandatory requirements pass ({})",
+                rejections.join("; ")
+            ));
         }
     } else if (trigger == DecisionTrigger::AuditTriggered
         || (needs_audit_p >= settings.decision.noul_yes_threshold
-            && sit_conf >= settings.decision.high_impact_confidence_threshold))
+            && sit_conf_opt
+                .is_some_and(|c| c >= settings.decision.high_impact_confidence_threshold)))
         && settings.audit.enabled
         && state.audits_in_task < settings.audit.max_audits_per_task
         && !advisor_gate_blocking
@@ -3787,7 +4515,7 @@ pub fn validate_checkpoint_response(
         && settings.escalation.enabled
         && (situation == "stalled_difficulty"
             || needs_specialist_p >= settings.decision.noul_yes_threshold)
-        && sit_conf >= settings.decision.high_impact_confidence_threshold
+        && sit_conf_opt.is_some_and(|c| c >= settings.decision.high_impact_confidence_threshold)
         && (input.consecutive_failures >= settings.escalation.consecutive_failures_threshold
             || input.unproductive_turns >= settings.escalation.unproductive_turns_threshold)
     {
@@ -3812,13 +4540,23 @@ pub fn validate_checkpoint_response(
                 input.consecutive_failures, input.unproductive_turns
             ));
         }
-    } else if sit_conf < settings.decision.confidence_threshold {
+    } else if sit_conf_opt.is_none_or(|c| c < settings.decision.confidence_threshold) {
         decision_authority = DecisionAuthority::DeterministicFallback;
-        jev_recommendation_status = "rejected-low-confidence".to_owned();
+        jev_recommendation_status = if sit_conf_opt.is_none() {
+            "confidence-unavailable".to_owned()
+        } else {
+            "rejected-low-confidence".to_owned()
+        };
+        let detail = match sit_conf_opt {
+            Some(c) => format!(
+                "insufficient confidence ({:.0}% < {:.0}% threshold)",
+                c * 100.0,
+                settings.decision.confidence_threshold * 100.0
+            ),
+            None => "confidence unavailable".to_owned(),
+        };
         rationale_parts.push(format!(
-            "Jev recommendation ({situation}) rejected: insufficient confidence ({:.0}% < {:.0}% threshold); deterministic fallback: retaining active profile and phase",
-            sit_conf * 100.0,
-            settings.decision.confidence_threshold * 100.0
+            "Jev recommendation ({situation}) rejected: {detail}; deterministic fallback: retaining active profile and phase"
         ));
     } else {
         if situation == "stalled_difficulty"
@@ -3988,6 +4726,8 @@ pub fn validate_checkpoint_response(
         complexity: state.current_complexity.unwrap_or(3),
         risk: state.current_risk.unwrap_or(RiskLevel::Moderate),
         overall_confidence: sit_conf,
+        jev_confidence: sit_conf_opt,
+        jev_recommendation: situation.to_owned(),
         category_confidence: sit_conf,
         complexity_confidence: sit_conf,
         profile_confidence: None,

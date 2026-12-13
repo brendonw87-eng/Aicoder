@@ -1365,6 +1365,22 @@ pub struct AutoSettings {
     pub default_profile: Option<String>,
     /// Allow Auto Mode to operate in non-interactive `goshcoder run` when enabled.
     pub non_interactive: bool,
+    /// Maximum wait duration (in seconds) for long-running background jobs /
+    /// QEMU / sanitizer suites before recording an unconfirmed timeout (default 4h).
+    #[serde(default = "default_background_max_wait_seconds")]
+    pub background_max_wait_seconds: u64,
+    /// Bounded autonomous continuation turns allowed within a single hardening
+    /// cycle before explicitly pausing (default 32).
+    #[serde(default = "default_max_hardening_continuation_turns")]
+    pub max_hardening_continuation_turns: u32,
+}
+
+fn default_background_max_wait_seconds() -> u64 {
+    crate::background::DEFAULT_BACKGROUND_JOB_TIMEOUT_SECS
+}
+
+fn default_max_hardening_continuation_turns() -> u32 {
+    32
 }
 
 impl Default for AutoSettings {
@@ -1382,6 +1398,8 @@ impl Default for AutoSettings {
             budgets: BudgetPolicy::default(),
             default_profile: None,
             non_interactive: false,
+            background_max_wait_seconds: default_background_max_wait_seconds(),
+            max_hardening_continuation_turns: default_max_hardening_continuation_turns(),
         }
     }
 }
@@ -1410,6 +1428,8 @@ impl AutoSettings {
         self.audit = self.audit.sanitized();
         self.escalation = self.escalation.sanitized();
         self.budgets = self.budgets.sanitized();
+        self.background_max_wait_seconds = self.background_max_wait_seconds.clamp(10, 86_400);
+        self.max_hardening_continuation_turns = self.max_hardening_continuation_turns.clamp(1, 200);
         self.default_profile = self
             .default_profile
             .as_deref()

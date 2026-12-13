@@ -474,8 +474,7 @@ impl Workspace {
             }),
             move |cancellation, _, parameters, _| {
                 workspace
-                    .run_bash(&cancellation, &parameters)
-                    .map(agent::ToolResult::text)
+                    .run_bash_result(&cancellation, &parameters)
                     .map_err(|error| error.to_string())
             },
         )
@@ -893,11 +892,11 @@ impl Workspace {
     /// unfiltered, as in pi: provider keys in the environment are visible to
     /// the command (handbook finding F-61), which is what a shell the user
     /// opened would see too.
-    fn run_bash(
+    fn run_bash_result(
         &self,
         cancellation: &CancellationToken,
         parameters: &BTreeMap<String, Value>,
-    ) -> Result<String> {
+    ) -> Result<agent::ToolResult> {
         check_cancelled(cancellation)?;
         let source = required_string(parameters, "command")?;
         if source.trim().is_empty() {
@@ -962,18 +961,40 @@ impl Workspace {
                 &format!("Command exited with code {}", exit_code(&result.status)),
             )));
         }
-        if result.output_open {
-            if output.trim().is_empty() {
-                return Ok("(no output; a background process is still running)".to_owned());
-            }
-            return Ok(format!(
-                "{output}\n\n[a background process started by this command is still running]"
-            ));
+        if result.output_open || result.background_group_alive {
+            let text = if result.output_open {
+                if output.trim().is_empty() {
+                    "(no output; a background process is still running)".to_owned()
+                } else {
+                    format!(
+                        "{output}\n\n[a background process started by this command is still running]"
+                    )
+                }
+            } else if output.trim().is_empty() {
+                format!(
+                    "(no output; a background process (pgid {}) is still running)",
+                    result.child_pid
+                )
+            } else {
+                format!(
+                    "{output}\n\n[a background process (pgid {}) started by this command is still running]",
+                    result.child_pid
+                )
+            };
+            let mut tr = agent::ToolResult::text(text);
+            tr.details = Some(json!({
+                "background": true,
+                "backgroundPid": result.child_pid,
+                "backgroundPgid": result.child_pid,
+                "command": source,
+                "outputOpen": result.output_open,
+            }));
+            return Ok(tr);
         }
         if output.trim().is_empty() {
-            Ok("(no output)".to_owned())
+            Ok(agent::ToolResult::text("(no output)"))
         } else {
-            Ok(output)
+            Ok(agent::ToolResult::text(output))
         }
     }
 
@@ -3227,12 +3248,18 @@ fn await_reader(mut reader: Reader, deadline: Instant) -> (bool, Option<String>)
 
 struct ProcessResult<S> {
     status: ExitStatus,
+    /// PID of the spawned shell (also its process-group ID on Unix).
+    child_pid: u32,
     /// The sink stdout (and, without a separate one, stderr) went to. A
     /// reader detached after the drain grace may still be writing to it.
     output: Arc<Mutex<S>>,
     timed_out: bool,
     cancelled: bool,
     output_open: bool,
+    /// True on Unix when a backgrounded descendant in the shell's process group
+    /// is still running after the shell itself exited (even when stdout/stderr
+    /// were redirected to `/dev/null`).
+    background_group_alive: bool,
     reader_error: Option<String>,
 }
 
@@ -3282,6 +3309,7 @@ fn run_process<S: OutputSink>(
         command.creation_flags(CREATE_NEW_PROCESS_GROUP | crate::process::CREATE_NO_WINDOW);
     }
     let mut child = command.spawn()?;
+    let child_pid = child.id();
     let stdout = child
         .stdout
         .take()
@@ -3329,15 +3357,46 @@ fn run_process<S: OutputSink>(
     let drain_deadline = Instant::now() + drain_grace;
     let (stdout_open, stdout_error) = await_reader(stdout_reader, drain_deadline);
     let (stderr_open, stderr_error) = await_reader(stderr_reader, drain_deadline);
+    let background_group_alive = if !timed_out && !cancelled && status.success() {
+        process_group_has_survivor(child_pid)
+    } else {
+        false
+    };
 
     Ok(ProcessResult {
         status,
+        child_pid,
         output,
         timed_out,
         cancelled,
         output_open: stdout_open || stderr_open,
+        background_group_alive,
         reader_error: stdout_error.or(stderr_error),
     })
+}
+
+fn process_group_has_survivor(pgid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let Ok(g) = i32::try_from(pgid) else {
+            return false;
+        };
+        if g <= 1 {
+            return false;
+        }
+        // SAFETY: kill(-pgid, 0) checks whether any member of the shell's
+        // process group is still running without sending a signal.
+        let rc = unsafe { kill(-g, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
 }
 
 /// A compiled glob with pi-style basename fallback and Unicode-safe matching.

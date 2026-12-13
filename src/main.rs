@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod advisor;
 pub mod advisor_policy;
 pub mod advisor_runtime;
@@ -19,6 +20,7 @@ pub mod auto_config;
 pub mod auto_lifecycle;
 pub mod auto_runtime;
 pub mod auto_ui;
+pub mod background;
 pub mod bedrock;
 pub mod btw;
 pub mod btw_runtime;
@@ -742,6 +744,11 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     if auto_enabled_for_run {
         let auto_yield = prepared.auto.clone();
         agent.set_yield_before_follow_up(Some(Arc::new(move |_| auto_yield.is_active())));
+        prepared.auto.sync_live_snapshot(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+        );
         let sync = || {
             prepared.sync_auto_runtime();
         };
@@ -773,6 +780,7 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
 
     prepared.sync_extensions()?;
+    let run_cancel = agent::CancellationToken::new();
     // Pictures named with `@` in the prompt go with it, as in the chat.
     let images = pictures_for(&prompt, &prepared)?;
     let mut next_message = Some(attachments::user_message(prompt, images, now_millis()));
@@ -786,7 +794,11 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         let turn_failed = turn_result.is_err();
         let mut post_outcome = AutoPostTurnOutcome::default();
         if auto_enabled_for_run {
-            post_outcome = run_auto_post_turn(&prepared, catalog.as_ref(), turn_failed);
+            if termination::requested().is_some() {
+                run_cancel.cancel();
+            }
+            post_outcome =
+                run_auto_post_turn(&prepared, catalog.as_ref(), turn_failed, &run_cancel);
             if !quiet {
                 for notice in post_outcome.notices {
                     eprintln!("{}", dim(&format!("auto: {notice}"), color));
@@ -812,6 +824,64 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 prompt_text,
                 now_millis(),
             )));
+        } else if post_outcome.waiting_for_background {
+            if !quiet {
+                eprintln!(
+                    "{}",
+                    dim(
+                        "auto: waiting for active background verification job(s) to finish…",
+                        color
+                    )
+                );
+            }
+            while prepared.background.has_running() {
+                if termination::requested().is_some() {
+                    break;
+                }
+                if let Some(ev) = prepared
+                    .background
+                    .wait_next_event(Duration::from_millis(500))
+                {
+                    prepared.auto.persist_background_jobs();
+                    if !quiet {
+                        eprintln!(
+                            "{}",
+                            dim(
+                                &format!("background: {}", format_background_event(&prepared, &ev)),
+                                color,
+                            )
+                        );
+                    }
+                    break;
+                }
+            }
+            if termination::requested().is_some() {
+                break;
+            }
+            match prepared.auto.plan_phase_continuation(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                true,
+            ) {
+                auto_lifecycle::ContinuationAction::ContinuePhase { prompt, reason } => {
+                    if !quiet {
+                        eprintln!("{}", dim(&format!("auto: {reason}"), color));
+                    }
+                    prepared.sync_extensions()?;
+                    next_message = Some(llm::Message::User(llm::UserMessage::text(
+                        prompt,
+                        now_millis(),
+                    )));
+                }
+                auto_lifecycle::ContinuationAction::PauseWithReason { reason } => {
+                    prepared.auto.pause(Some(reason.clone()));
+                    prepared.auto.sync_session_label(&prepared.runtime);
+                    eprintln!("auto: paused — {reason}");
+                    break;
+                }
+                _ => {}
+            }
         } else if !st_after.phase.is_audit()
             && let Some(first) = agent.pop_next_follow_up()
         {
@@ -1117,17 +1187,22 @@ fn run_interactive(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         Arc::clone(&catalog),
         providers::ProviderConfig::default(),
     )?;
-    let mut prepared = runtime::prepare_session(
+    let prepared = Arc::new(runtime::prepare_session(
         catalog.as_ref(),
         invocation.config,
         Some(responder),
         Vec::new(),
-    )?;
+    )?);
     let agent = prepared.runtime.agent().clone();
     {
         let auto_yield = prepared.auto.clone();
         agent.set_yield_before_follow_up(Some(Arc::new(move |_| auto_yield.is_active())));
     }
+    prepared.auto.sync_live_snapshot(
+        &prepared.runtime,
+        &prepared.advisor,
+        prepared.ralph.as_ref(),
+    );
     // Unbounded on purpose: `emit` never runs under the agent's state lock,
     // and dropping the last events of a burst (a tool's end, the turn's end)
     // would leave the status line stuck on stale activity.
@@ -1154,8 +1229,12 @@ fn run_interactive(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
     termination::install();
     termination::on_request({
-        let agent = agent.clone();
-        move || agent.abort()
+        let prepared = Arc::clone(&prepared);
+        move || {
+            prepared.advisor.cancel();
+            prepared.auto.cancel();
+            prepared.runtime.agent().abort();
+        }
     });
     if let Err(error) = enter_terminal_modes() {
         restore_terminal_modes();
@@ -1194,7 +1273,11 @@ fn run_interactive(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             .messages
             .iter()
             .any(|message| matches!(message, llm::Message::Assistant(_)));
-    let session_cleanup = prepared.runtime.close();
+    prepared.auto.clear_live_snapshot();
+    let session_cleanup = match Arc::try_unwrap(prepared) {
+        Ok(mut prepared) => prepared.runtime.close(),
+        Err(prepared) => prepared.runtime.sync(),
+    };
     // After a hangup the terminal is gone: writing to it would fail, so
     // nothing more is said once the session is safely closed.
     termination::exit_if_requested();
@@ -1397,17 +1480,22 @@ fn run_line_interactive(invocation: runtime::Invocation) -> Result<(), Box<dyn E
         Arc::clone(&catalog),
         providers::ProviderConfig::default(),
     )?;
-    let mut prepared = runtime::prepare_session(
+    let prepared = Arc::new(runtime::prepare_session(
         catalog.as_ref(),
         invocation.config,
         Some(responder),
         Vec::new(),
-    )?;
+    )?);
     let agent = prepared.runtime.agent().clone();
     {
         let auto_yield = prepared.auto.clone();
         agent.set_yield_before_follow_up(Some(Arc::new(move |_| auto_yield.is_active())));
     }
+    prepared.auto.sync_live_snapshot(
+        &prepared.runtime,
+        &prepared.advisor,
+        prepared.ralph.as_ref(),
+    );
     let render_lock = Arc::new(Mutex::new(()));
     let color = color_enabled();
     let sanitize_stdout = io::stdout().is_terminal();
@@ -1424,7 +1512,11 @@ fn run_line_interactive(invocation: runtime::Invocation) -> Result<(), Box<dyn E
     });
 
     let result = line_interactive_loop(&prepared, catalog.as_ref(), quiet);
-    let close_result = prepared.runtime.close();
+    prepared.auto.clear_live_snapshot();
+    let close_result = match Arc::try_unwrap(prepared) {
+        Ok(mut prepared) => prepared.runtime.close(),
+        Err(prepared) => prepared.runtime.sync(),
+    };
     termination::exit_if_requested();
     result?;
     close_result?;
@@ -1432,7 +1524,7 @@ fn run_line_interactive(invocation: runtime::Invocation) -> Result<(), Box<dyn E
 }
 
 fn line_interactive_loop(
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
     catalog: &catalog::Catalog,
     quiet: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -1445,6 +1537,9 @@ fn line_interactive_loop(
     if !quiet {
         for notice in runtime::drain_session_notices(&prepared.runtime) {
             eprintln!("{}", dim(&format!("session: {notice}"), color_enabled()));
+        }
+        if let Some(notice) = prepared.auto.paused_verified_hardening_recovery_notice() {
+            eprintln!("{}", dim(&format!("auto: {notice}"), color_enabled()));
         }
         if let Some(banner) = runtime::session_banner(&prepared.runtime) {
             eprintln!("{}", dim(&banner, color_enabled()));
@@ -1561,7 +1656,7 @@ fn line_interactive_loop(
                 &mut view,
                 prepared,
                 catalog,
-                turn_sender,
+                turn_sender.clone(),
                 &input,
                 false,
             );
@@ -1590,7 +1685,17 @@ fn line_interactive_loop(
             }
             if let Some(job) = view.auto_job.take() {
                 match job.receiver.recv() {
-                    Ok(result) => finish_auto_job(&mut app, &mut view, prepared, result),
+                    Ok(result) => {
+                        let cancelled = job.cancellation.is_cancelled();
+                        finish_auto_job(
+                            &mut app,
+                            &mut view,
+                            prepared,
+                            &turn_sender,
+                            result,
+                            cancelled,
+                        );
+                    }
                     Err(_) => append_view_message(
                         &mut view,
                         MessageRole::Error,
@@ -1683,6 +1788,7 @@ fn line_interactive_loop(
                     continue;
                 }
             };
+            let line_cancel = agent::CancellationToken::new();
             let mut next_message = Some(attachments::user_message(input, images, now_millis()));
             while let Some(message) = next_message.take() {
                 let turn_failed = match turns::run_message(
@@ -1700,7 +1806,10 @@ fn line_interactive_loop(
                 if !prepared.auto.is_active() {
                     break;
                 }
-                let post_outcome = run_auto_post_turn(prepared, catalog, turn_failed);
+                if termination::requested().is_some() {
+                    line_cancel.cancel();
+                }
+                let post_outcome = run_auto_post_turn(prepared, catalog, turn_failed, &line_cancel);
                 for n in post_outcome.notices {
                     eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
                 }
@@ -1720,6 +1829,54 @@ fn line_interactive_loop(
                         prompt_text,
                         now_millis(),
                     )));
+                } else if post_outcome.waiting_for_background {
+                    eprintln!(
+                        "{}",
+                        dim(
+                            "auto: waiting for active background verification job(s) to finish…",
+                            color_enabled()
+                        )
+                    );
+                    while prepared.background.has_running() {
+                        if termination::requested().is_some() {
+                            break;
+                        }
+                        if let Some(ev) = prepared
+                            .background
+                            .wait_next_event(Duration::from_millis(500))
+                        {
+                            prepared.auto.persist_background_jobs();
+                            eprintln!(
+                                "{}",
+                                dim(
+                                    &format!(
+                                        "background: {}",
+                                        format_background_event(prepared, &ev)
+                                    ),
+                                    color_enabled()
+                                )
+                            );
+                            break;
+                        }
+                    }
+                    if termination::requested().is_some() {
+                        break;
+                    }
+                    if let auto_lifecycle::ContinuationAction::ContinuePhase { prompt, reason } =
+                        prepared.auto.plan_phase_continuation(
+                            &prepared.runtime,
+                            &prepared.advisor,
+                            prepared.ralph.as_ref(),
+                            true,
+                        )
+                    {
+                        eprintln!("{}", dim(&format!("auto: {reason}"), color_enabled()));
+                        let _ = prepared.sync_extensions();
+                        next_message = Some(llm::Message::User(llm::UserMessage::text(
+                            prompt,
+                            now_millis(),
+                        )));
+                    }
                 } else if !st_after.phase.is_audit()
                     && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
                 {
@@ -1813,8 +1970,12 @@ struct InteractiveView {
     login: Option<tui_login::LoginFlow>,
     /// A consultation or connection test the user started.
     advisor_job: Option<AdvisorJob>,
-    /// An Auto Mode connection test, dry-run, or shadow evaluation worker.
+    /// An Auto Mode worker (pre-turn, post-turn, audit, resume, test, dry-run, shadow).
     auto_job: Option<AutoJob>,
+    /// True while Auto Mode is explicitly waiting for monitored background verification jobs.
+    waiting_for_background: bool,
+    /// Last observed `ActivityTracker::revision()` so state changes mark the frame dirty immediately.
+    last_activity_rev: u64,
     /// The composer is asking what to do about paused work.
     advisor_question: bool,
     /// Where driven agents put what they ask, and the prompt now on screen.
@@ -1915,6 +2076,8 @@ impl Default for InteractiveView {
             login: None,
             advisor_job: None,
             auto_job: None,
+            waiting_for_background: false,
+            last_activity_rev: 0,
             advisor_question: false,
             agent_desk: None,
             agent_prompt: None,
@@ -1925,7 +2088,7 @@ impl Default for InteractiveView {
 
 fn event_loop(
     terminal: &mut Screen,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
     catalog: &catalog::Catalog,
     agent_events: Receiver<agent::Event>,
     turn_sender: Sender<Result<(), String>>,
@@ -1937,6 +2100,7 @@ fn event_loop(
     // A resumed transcript is already there; startup notices follow it.
     let mut view = InteractiveView {
         message_count: prepared.runtime.agent().state().messages.len(),
+        last_activity_rev: prepared.activity.revision(),
         ..InteractiveView::default()
     };
     // What a driven agent asks (permission for a step, a question) is put to
@@ -1948,6 +2112,9 @@ fn event_loop(
     }
     if !quiet {
         for notice in runtime::drain_session_notices(&prepared.runtime) {
+            append_view_message(&mut view, MessageRole::Notice, notice);
+        }
+        if let Some(notice) = prepared.auto.paused_verified_hardening_recovery_notice() {
             append_view_message(&mut view, MessageRole::Notice, notice);
         }
         // The sidebar already says a new session is recording; only a
@@ -1981,27 +2148,29 @@ fn event_loop(
         app.set_input("/login ");
     }
 
-    // Rebuilding the view means cloning the agent transcript, so it happens
-    // only when something changed or a spinner is due, not on every poll
-    // timeout of an idle session. While a reply streams, the loop wakes at
-    // display pace so new text lands as it arrives instead of in bursts of a
-    // tenth of a second.
+    // Rebuilding the view only happens when state/activity changed or a timer
+    // tick is due. Passive waits (slow providers, advisor, Jev, background
+    // tests) tick smoothly at 500ms without busy-polling or redraw storms.
     let mut dirty = true;
     let mut last_draw = Instant::now();
-    // When coding agents left unused were last looked for.
     let mut last_rest = Instant::now();
-    // Events read ahead while looking for a paste, and when one last ended.
+    let mut last_snapshot_sync = Instant::now();
     let mut replay = std::collections::VecDeque::<Event>::new();
     let mut last_paste: Option<Instant> = None;
     loop {
         if termination::requested().is_some() {
-            leave_chat(prepared, &view, &turn_results);
+            leave_chat(prepared, &mut view, &turn_results);
             return Ok(());
         }
         if app.expire_quit_arm() {
             if view.activity == state::QUIT_PROMPT {
                 view.activity = "Ready".to_owned();
             }
+            dirty = true;
+        }
+        let current_activity_rev = prepared.activity.revision();
+        if current_activity_rev != view.last_activity_rev {
+            view.last_activity_rev = current_activity_rev;
             dirty = true;
         }
         if drain_interactive_events(
@@ -2012,52 +2181,84 @@ fn event_loop(
             &turn_results,
         ) | drain_login_events(&mut app, &mut view, prepared, catalog)
             | drain_advisor_events(&mut app, &mut view, prepared, true)
-            | drain_auto_events(&mut app, &mut view, prepared)
+            | drain_auto_events(&mut app, &mut view, prepared, &turn_sender)
+            | drain_background_job_events(&mut view, prepared, &turn_sender)
             | drain_agent_prompts(&mut app, &mut view)
         {
             dirty = true;
         }
-        let animating = app.streaming
+        let has_running_bg = prepared.background.has_running();
+        let active_work = app.streaming
             || view.turn_pending
             || view.background.is_some()
             || view.advisor_job.is_some()
             || view.auto_job.is_some();
-        // A coding agent nothing has used for a while is stopped, off this
-        // thread: closing one can wait on the agent. While idle, also refresh
-        // cached allowance snapshots for any already-running agents that
-        // officially support it (never spawns processes, rate-limited to 60s).
+        let passive_wait = view.waiting_for_background || has_running_bg;
+        // Periodically publish live session heartbeat for external `goshcoder auto status`.
+        if last_snapshot_sync.elapsed() >= Duration::from_secs(5) {
+            last_snapshot_sync = Instant::now();
+            prepared.auto.sync_live_snapshot(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+            );
+        }
+        // Refresh cached allowance snapshots off-thread (rate-limited to 60s)
+        // even during long active turns so rate-limit reports stay fresh, and
+        // never rest-close a coding agent while background verification runs.
         if last_rest.elapsed() >= AGENT_REST_CHECK {
             last_rest = Instant::now();
             if let Some(bridge) = agents::bridge().filter(|bridge| bridge.has_sessions()) {
-                if !animating {
-                    let state = prepared.runtime.agent().state();
-                    if agents::is_agent_api(&state.model.api) {
-                        bridge.maybe_refresh_allowance(&state.model.provider);
+                let (exec_model, _, _, _) = prepared.runtime.agent().model_and_streaming_meta();
+                let exec_provider =
+                    agents::is_agent_api(&exec_model.api).then_some(exec_model.provider.clone());
+                let adv_overview = prepared.advisor.overview();
+                let adv_provider = adv_overview
+                    .settings
+                    .enabled
+                    .then(|| adv_overview.settings.target().provider)
+                    .filter(|p| !p.is_empty());
+                let arb_provider = (adv_overview.settings.enabled
+                    && adv_overview.settings.arbitrator.enabled)
+                    .then(|| adv_overview.settings.arbitrator.provider.clone())
+                    .filter(|p| !p.is_empty());
+                let keep_alive = active_work || has_running_bg;
+                thread::spawn(move || {
+                    if let Some(p) = exec_provider {
+                        bridge.maybe_refresh_allowance(&p);
                     }
-                    let overview = prepared.advisor.overview();
-                    if overview.settings.enabled {
-                        let adv = overview.settings.target();
-                        if !adv.provider.is_empty() {
-                            bridge.maybe_refresh_allowance(&adv.provider);
-                        }
-                        if overview.settings.arbitrator.enabled
-                            && !overview.settings.arbitrator.provider.is_empty()
-                        {
-                            bridge.maybe_refresh_allowance(&overview.settings.arbitrator.provider);
-                        }
+                    if let Some(p) = adv_provider {
+                        bridge.maybe_refresh_allowance(&p);
                     }
-                }
-                thread::spawn(move || bridge.rest_idle(agents::IDLE_LIMIT));
+                    if let Some(p) = arb_provider {
+                        bridge.maybe_refresh_allowance(&p);
+                    }
+                    if !keep_alive {
+                        bridge.rest_idle(agents::IDLE_LIMIT);
+                    }
+                });
             }
         }
-        if dirty || (animating && last_draw.elapsed() >= SPINNER_FRAME) {
+        let tick_interval = if active_work && !app.status_waiting {
+            SPINNER_FRAME
+        } else if active_work || passive_wait {
+            // Smooth 500ms elapsed-timer tick during silent waiting (no redraw storms).
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(3600)
+        };
+        if dirty || ((active_work || passive_wait) && last_draw.elapsed() >= tick_interval) {
             refresh_runtime_app(&mut app, prepared, catalog, &mut view);
             draw_frame(terminal, &app)?;
             dirty = false;
             last_draw = Instant::now();
         }
 
-        let wait = if animating { STREAM_FRAME } else { IDLE_POLL };
+        let wait = if active_work && !app.status_waiting {
+            STREAM_FRAME
+        } else {
+            IDLE_POLL
+        };
         if !event::poll(wait)? {
             continue;
         }
@@ -2098,18 +2299,27 @@ fn event_loop(
                     app.paste(dropped.as_deref().unwrap_or(&text));
                     Action::None
                 }
-                // Mouse capture reports every pointer movement, and only the
-                // wheel does anything here: a move or a click must not cost
-                // a full rebuild of a long transcript.
+                // Mouse wheel scrolls the sidebar independently when hovered over
+                // the sidebar (or when the Team overlay is open), and scrolls the
+                // transcript otherwise.
                 Event::Mouse(mouse) => {
+                    let in_sidebar = app.point_in_sidebar(mouse.column, mouse.row);
                     match mouse.kind {
                         MouseEventKind::ScrollUp => {
                             dirty = true;
-                            app.scroll_up(3);
+                            if in_sidebar {
+                                app.sidebar_scroll_up(3);
+                            } else {
+                                app.scroll_up(3);
+                            }
                         }
                         MouseEventKind::ScrollDown => {
                             dirty = true;
-                            app.scroll_down(3);
+                            if in_sidebar {
+                                app.sidebar_scroll_down(3);
+                            } else {
+                                app.scroll_down(3);
+                            }
                         }
                         _ => {}
                     }
@@ -2171,7 +2381,7 @@ fn event_loop(
                 }
                 Action::CancelPrompt => cancel_composer_prompt(&mut app, &mut view),
                 Action::Quit => {
-                    leave_chat(prepared, &view, &turn_results);
+                    leave_chat(prepared, &mut view, &turn_results);
                     return Ok(());
                 }
                 Action::Abort if view.login.is_some() && !view.turn_pending => {
@@ -2181,13 +2391,25 @@ fn event_loop(
                     if let Some(thread) = view.pending_btw_thread.as_deref() {
                         let _ = prepared.btw.cancel(thread);
                     }
-                    // The user's own consultation, and one the primary model
-                    // is waiting on, stop with everything else.
+                    // Cancel active advisor, Auto Mode, and executor operations cleanly
+                    // while preserving transcripts and persisted state.
                     if let Some(job) = view.advisor_job.as_ref() {
+                        job.cancellation.cancel();
+                    }
+                    if let Some(job) = view.auto_job.as_ref() {
                         job.cancellation.cancel();
                     }
                     prepared.advisor.cancel();
                     prepared.auto.cancel();
+                    view.waiting_for_background = false;
+                    prepared.activity.set_role(
+                        activity::RoleId::Executor,
+                        activity::ActivityState::Cancelling,
+                        "",
+                        "Cancelling active operation",
+                        Some("User requested cancellation".to_owned()),
+                        None,
+                    );
                     // pi restores queued messages to the editor before the
                     // abort, so nothing queued runs after the interrupted
                     // turn and no text is lost.
@@ -2198,9 +2420,9 @@ fn event_loop(
                         planner.abort_review();
                     }
                     view.activity = if restored > 0 {
-                        format!("Aborting; {restored} queued message(s) restored to the editor")
+                        format!("Cancelling; {restored} queued message(s) restored to the editor")
                     } else {
-                        "Aborting".to_owned()
+                        "Cancelling".to_owned()
                     };
                 }
                 Action::CycleModel { direction } => {
@@ -2229,7 +2451,7 @@ fn event_loop(
                         follow_up,
                     ) {
                         CommandDispatch::Quit => {
-                            leave_chat(prepared, &view, &turn_results);
+                            leave_chat(prepared, &mut view, &turn_results);
                             return Ok(());
                         }
                         CommandDispatch::Suspended(run) => {
@@ -2377,7 +2599,7 @@ fn copy_to_terminal_clipboard(text: &str) {
 /// the user's prompt with it.
 fn leave_chat(
     prepared: &runtime::PreparedSession,
-    view: &InteractiveView,
+    view: &mut InteractiveView,
     turn_results: &Receiver<Result<(), String>>,
 ) {
     if let Some(thread) = view.pending_btw_thread.as_deref() {
@@ -2385,6 +2607,10 @@ fn leave_chat(
     }
     if let Some(job) = view.advisor_job.as_ref() {
         job.cancellation.cancel();
+    }
+    if let Some(job) = view.auto_job.take() {
+        job.cancellation.cancel();
+        let _ = job.receiver.recv_timeout(Duration::from_secs(2));
     }
     prepared.advisor.cancel();
     prepared.auto.cancel();
@@ -2397,6 +2623,164 @@ fn leave_chat(
     }
 }
 
+/// Formats a structured [`background::BackgroundJobEvent`] for user-facing notices.
+fn format_background_event(
+    prepared: &runtime::PreparedSession,
+    ev: &background::BackgroundJobEvent,
+) -> String {
+    let rec = prepared.background.get(&ev.job_id);
+    let label = rec
+        .as_ref()
+        .map(background::BackgroundJobRecord::display_label)
+        .unwrap_or_else(|| ev.job_id.clone());
+    match ev.status {
+        background::BackgroundJobStatus::Running
+        | background::BackgroundJobStatus::UnmonitoredExternal => {
+            let pid = rec
+                .as_ref()
+                .and_then(|r| r.pid)
+                .map(|p| format!(" (pid {p})"))
+                .unwrap_or_default();
+            format!("Started background job `{label}`{pid}")
+        }
+        background::BackgroundJobStatus::Completed | background::BackgroundJobStatus::Failed => {
+            let exit = ev
+                .exit_code
+                .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+            let dur = rec
+                .as_ref()
+                .map(|r| {
+                    format!(
+                        ", {}",
+                        activity::format_elapsed_ms(r.elapsed_ms(activity::now_ms()))
+                    )
+                })
+                .unwrap_or_default();
+            let log = rec
+                .as_ref()
+                .and_then(|r| r.log_path.as_deref())
+                .map(|l| format!(" · log: {l}"))
+                .unwrap_or_default();
+            format!(
+                "Background job `{label}` finished ({}, exit_code={exit}{dur}){log}",
+                ev.status.as_str()
+            )
+        }
+        background::BackgroundJobStatus::TimedOut => {
+            let timeout = rec.as_ref().map(|r| r.timeout_seconds).unwrap_or(0);
+            format!(
+                "Background job `{label}` exceeded its {timeout}s monitoring timeout (status={})",
+                ev.status.as_str()
+            )
+        }
+        background::BackgroundJobStatus::Cancelled => {
+            format!("Background job `{label}` cancelled.")
+        }
+    }
+}
+
+/// Drains background verification job lifecycle events and automatically
+/// triggers phase continuation when a monitored job completes while Auto Mode
+/// is waiting on verification.
+fn drain_background_job_events(
+    view: &mut InteractiveView,
+    prepared: &Arc<runtime::PreparedSession>,
+    turn_sender: &Sender<Result<(), String>>,
+) -> bool {
+    let events = prepared.background.drain_events();
+    if events.is_empty() {
+        return false;
+    }
+    let mut completed_any = false;
+    for ev in &events {
+        append_view_message(
+            view,
+            MessageRole::Notice,
+            format_background_event(prepared, ev),
+        );
+        if matches!(
+            ev.status,
+            background::BackgroundJobStatus::Completed
+                | background::BackgroundJobStatus::Failed
+                | background::BackgroundJobStatus::TimedOut
+        ) {
+            completed_any = true;
+        }
+    }
+    prepared.auto.persist_background_jobs();
+    if !completed_any {
+        return true;
+    }
+    let has_running = prepared.background.has_running();
+    if !has_running {
+        prepared.activity.clear_role(
+            activity::RoleId::BackgroundJobs,
+            activity::ActivityState::Completed,
+            "Verification complete",
+        );
+    }
+    // If Auto Mode was waiting on background verification (or is in Hardening
+    // with no active turn/auto job), wake and schedule continuation now!
+    let st_now = prepared.auto.state_snapshot();
+    let should_wake = prepared.auto.is_active()
+        && !st_now.paused
+        && !st_now.phase.is_terminal_or_halted()
+        && !view.turn_pending
+        && view.auto_job.is_none()
+        && prepared.advisor.paused().is_none()
+        && (view.waiting_for_background
+            || st_now.phase == auto_lifecycle::LifecyclePhase::Hardening);
+    if should_wake {
+        view.waiting_for_background = false;
+        match prepared.auto.plan_phase_continuation(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+            true,
+        ) {
+            auto_lifecycle::ContinuationAction::ContinuePhase { prompt, reason } => {
+                append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    format!("Auto Mode resuming after background job completion: {reason}"),
+                );
+                let _ = prepared.sync_extensions();
+                begin_interactive_message(
+                    view,
+                    prepared.runtime.agent().clone(),
+                    prepared.runtime.notice_sender(),
+                    turn_sender.clone(),
+                    llm::Message::User(llm::UserMessage::text(prompt, now_millis())),
+                    "Continuing after background verification",
+                );
+            }
+            auto_lifecycle::ContinuationAction::WaitForBackground { reason, .. } => {
+                view.waiting_for_background = true;
+                view.activity = reason;
+            }
+            auto_lifecycle::ContinuationAction::PauseWithReason { reason } => {
+                prepared.auto.pause(Some(reason.clone()));
+                prepared.auto.sync_session_label(&prepared.runtime);
+                append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    format!("Auto Mode paused: {reason}"),
+                );
+            }
+            auto_lifecycle::ContinuationAction::PhaseComplete => {
+                start_auto_job(view, prepared, AutoJobKind::PostTurn { turn_failed: false });
+            }
+            auto_lifecycle::ContinuationAction::Idle => {}
+        }
+        prepared.auto.sync_live_snapshot(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+        );
+    }
+    true
+}
+
 /// Whether a submitted line starts a turn or queues a follow-up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Submission {
@@ -2406,7 +2790,7 @@ enum Submission {
 
 fn drain_interactive_events(
     view: &mut InteractiveView,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
     agent_events: &Receiver<agent::Event>,
     turn_sender: &Sender<Result<(), String>>,
     turn_results: &Receiver<Result<(), String>>,
@@ -2417,15 +2801,42 @@ fn drain_interactive_events(
         match event.kind {
             agent::EventKind::AgentStart => {
                 view.retry = None;
+                view.waiting_for_background = false;
                 // A run that ends paused again is put to the user again.
                 view.advisor_pause_seen = false;
                 view.turn_pending = true;
-                view.activity = "Composing response".to_owned();
+                view.activity = "Waiting for model".to_owned();
                 view.activity_since = Some(Instant::now());
             }
             agent::EventKind::MessageUpdate => {
                 view.retry = None;
-                view.activity = "Composing response".to_owned();
+                if let Some(update) = event.assistant_event.as_ref() {
+                    match update.event_type.as_str() {
+                        stream::EVENT_TEXT_DELTA if !update.delta.is_empty() => {
+                            view.activity = "Receiving model output".to_owned();
+                            prepared.activity.set_role(
+                                activity::RoleId::Executor,
+                                activity::ActivityState::ReceivingModelOutput,
+                                "",
+                                "Receiving model output",
+                                None,
+                                None,
+                            );
+                        }
+                        stream::EVENT_THINKING_DELTA if !update.delta.is_empty() => {
+                            view.activity = "Model reasoning".to_owned();
+                            prepared.activity.set_role(
+                                activity::RoleId::Executor,
+                                activity::ActivityState::WaitingForModel,
+                                "",
+                                "Reasoning",
+                                None,
+                                None,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 view.activity_since.get_or_insert_with(Instant::now);
             }
             agent::EventKind::ToolExecutionStart => {
@@ -2467,6 +2878,16 @@ fn drain_interactive_events(
                 view.recent_tool = format!("● {tool_name} running");
                 view.activity_since.get_or_insert_with(Instant::now);
             }
+            agent::EventKind::ToolExecutionUpdate => {
+                let progress = tool_result_text(event.result.as_ref());
+                let line = first_line(&progress);
+                if !line.trim().is_empty() {
+                    view.activity = clip_characters(line.trim(), 64);
+                    prepared
+                        .activity
+                        .touch_event(activity::RoleId::Executor, Some(line.trim()));
+                }
+            }
             agent::EventKind::ToolExecutionEnd
                 if event.tool_name == advisor::RESPONSE_TOOL_NAME =>
             {
@@ -2498,10 +2919,13 @@ fn drain_interactive_events(
                 }
             }
             agent::EventKind::AgentEnd => {
+                // Do NOT prematurely mark `turn_pending = false` or `"Ready"` here:
+                // `turns::finish_run` may still be retrying or running overflow/threshold
+                // compaction before sending the final result on `turn_results`!
                 view.retry = None;
-                view.turn_pending = false;
-                view.activity = "Ready".to_owned();
-                view.activity_since = None;
+                if view.turn_pending {
+                    view.activity = "Finalizing turn".to_owned();
+                }
             }
             agent::EventKind::ContextCompacted => {
                 if let Some(info) = event.compaction {
@@ -2521,7 +2945,6 @@ fn drain_interactive_events(
             | agent::EventKind::TurnEnd
             | agent::EventKind::MessageStart
             | agent::EventKind::MessageEnd
-            | agent::EventKind::ToolExecutionUpdate
             | agent::EventKind::ModelChange
             | agent::EventKind::ThinkingLevelChange
             | agent::EventKind::TranscriptReset
@@ -2536,49 +2959,28 @@ fn drain_interactive_events(
             continue;
         }
         view.turn_pending = false;
-        view.activity = "Ready".to_owned();
-        view.activity_since = None;
         let turn_failed = result.is_err();
         if let Err(error) = result {
             append_view_message(view, MessageRole::Error, error);
         }
+        prepared.activity.clear_role(
+            activity::RoleId::Executor,
+            if turn_failed {
+                activity::ActivityState::Failed
+            } else {
+                activity::ActivityState::Ready
+            },
+            "",
+        );
         if prepared.auto.is_active() {
-            let post_outcome = run_auto_post_turn(prepared, &prepared.catalog, turn_failed);
-            if post_outcome.rotated {
-                reset_view_transcript(view, prepared);
-            }
-            for notice in post_outcome.notices {
-                append_view_message(view, MessageRole::Notice, notice);
-            }
-            if !turn_failed && prepared.advisor.paused().is_none() {
-                let st_after = prepared.auto.state_snapshot();
-                if !st_after.paused && !st_after.phase.is_terminal_or_halted() {
-                    if let Some(prompt_text) = post_outcome.follow_up_prompt {
-                        let _ = prepared.sync_extensions();
-                        begin_interactive_message(
-                            view,
-                            prepared.runtime.agent().clone(),
-                            prepared.runtime.notice_sender(),
-                            turn_sender.clone(),
-                            llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
-                            "Auto Mode continuing lifecycle step",
-                        );
-                    } else if !st_after.phase.is_audit()
-                        && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
-                    {
-                        let _ = prepared.sync_extensions();
-                        begin_interactive_message(
-                            view,
-                            prepared.runtime.agent().clone(),
-                            prepared.runtime.notice_sender(),
-                            turn_sender.clone(),
-                            first,
-                            "Continuing Ralph iteration",
-                        );
-                    }
-                }
-            }
+            // Run post-turn audit ingestion, mandatory advisor review, Jev checkpoint,
+            // and phase continuation OFF the UI thread so the TUI stays 100% responsive!
+            start_auto_job(view, prepared, AutoJobKind::PostTurn { turn_failed });
+        } else {
+            view.activity = "Ready".to_owned();
+            view.activity_since = None;
         }
+        let _ = turn_sender;
     }
     if let Some(background) = view.background.as_ref() {
         match background.receiver.try_recv() {
@@ -3036,7 +3438,7 @@ fn cancel_composer_prompt(app: &mut App, view: &mut InteractiveView) {
 fn submit_interactive_input<'a>(
     app: &mut App,
     view: &mut InteractiveView,
-    prepared: &'a runtime::PreparedSession,
+    prepared: &'a Arc<runtime::PreparedSession>,
     catalog: &'a catalog::Catalog,
     turn_sender: Sender<Result<(), String>>,
     input: String,
@@ -3045,7 +3447,12 @@ fn submit_interactive_input<'a>(
     app.record_submission(&input);
     // The last command's "Model set to …" or "Transcript cleared" is not
     // what is happening any more once something new starts.
-    if !app.streaming && !view.turn_pending && view.background.is_none() && view.login.is_none() {
+    if !app.streaming
+        && !view.turn_pending
+        && view.background.is_none()
+        && view.login.is_none()
+        && view.auto_job.is_none()
+    {
         view.activity = "Ready".to_owned();
     }
     let typed = input.clone();
@@ -3109,6 +3516,15 @@ fn submit_interactive_input<'a>(
     if follow_up {
         agent.follow_up(attachments::user_message(input, images, now_millis()));
         view.activity = "Follow-up queued".to_owned();
+        return CommandDispatch::Handled;
+    }
+    if view.auto_job.is_some() {
+        app.set_input(&typed);
+        append_view_message(
+            view,
+            MessageRole::Notice,
+            "Auto Mode is finishing an orchestration step; wait a moment or press Esc to cancel. Your message is back in the editor.",
+        );
         return CommandDispatch::Handled;
     }
     if app.streaming || view.turn_pending || agent.state().is_streaming {
@@ -3187,47 +3603,20 @@ fn ready_for_prompt(
     true
 }
 
-/// Starts a turn for `input` on an idle agent.
+/// Starts a turn for `input` on an idle agent. When Auto Mode is active,
+/// classification and profile/context transitions run OFF the UI thread so the
+/// terminal stays 100% responsive during Jev and Summarizer waits.
 fn start_interactive_prompt<'a>(
     view: &mut InteractiveView,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
     turn_sender: Sender<Result<(), String>>,
     input: String,
     images: Vec<llm::ImageContent>,
 ) -> CommandDispatch<'a> {
+    view.waiting_for_background = false;
     if prepared.auto.is_active() {
-        let prev_sid = prepared.runtime.agent().session_id();
-        let sync = || {
-            prepared.sync_auto_runtime();
-        };
-        match prepared.auto.before_user_prompt(
-            &input,
-            &prepared.runtime,
-            &prepared.advisor,
-            prepared.ralph.as_ref(),
-            &sync,
-        ) {
-            auto_runtime::PromptHookResult::Proceed { notices, .. } => {
-                if prepared.runtime.agent().session_id() != prev_sid {
-                    reset_view_transcript(view, prepared);
-                }
-                for notice in notices {
-                    append_view_message(view, MessageRole::Notice, notice);
-                }
-            }
-            auto_runtime::PromptHookResult::AwaitingApproval { summary, .. } => {
-                append_view_message(view, MessageRole::Notice, summary);
-                return CommandDispatch::Handled;
-            }
-            auto_runtime::PromptHookResult::Paused { reason, .. } => {
-                append_view_message(
-                    view,
-                    MessageRole::Notice,
-                    format!("Auto Mode paused: {reason}"),
-                );
-                return CommandDispatch::Handled;
-            }
-        }
+        start_auto_job(view, prepared, AutoJobKind::PreTurn { input, images });
+        return CommandDispatch::NotCommand;
     }
     if let Err(error) = prepared.sync_extensions() {
         append_view_message(view, MessageRole::Error, error.to_string());
@@ -3239,7 +3628,7 @@ fn start_interactive_prompt<'a>(
         prepared.runtime.notice_sender(),
         turn_sender,
         attachments::user_message(input, images, now_millis()),
-        "Starting response",
+        "Waiting for model",
     );
     CommandDispatch::NotCommand
 }
@@ -3260,7 +3649,7 @@ fn hotkeys_text(fullscreen: bool) -> String {
         "Ctrl-J      insert a newline (Shift-Enter needs a terminal with the kitty keyboard protocol)"
     };
     format!(
-        "Enter       send or accept selection; steer while a response is active\nAlt-Enter   queue a follow-up\n{newline}\nUp/Down     navigate palette, editor lines, or history\nAlt-←/→     move by word; Home/End or Ctrl-A/Ctrl-E move within a line\nCtrl-U/K/W  delete to the line's start, to its end, or the previous word\nTab         complete the selected command; Shift-Tab cycle thinking\nCtrl-L      open model selector; Ctrl-P cycle models; Ctrl-O expand tools\nCtrl-T      toggle displayed thinking\nPgUp/PgDn   scroll the transcript; Ctrl-Home/Ctrl-End jump to top/bottom\nEsc         close the palette, clear input (Up brings it back), or abort a response\nCtrl-C      abort, or quit (asks twice when the session is not saved)\nCtrl-D      quit when the editor is empty (also asks twice when not saved)\n@path       send the picture at that path with your message; a picture dragged onto the terminal is written this way for you"
+        "Enter       send or accept selection; steer while a response is active\nAlt-Enter   queue a follow-up\n{newline}\nUp/Down     navigate palette, editor lines, or history\nAlt-←/→     move by word; Home/End or Ctrl-A/Ctrl-E move within a line\nCtrl-U/K/W  delete to the line's start, to its end, or the previous word\nTab         complete the selected command; Shift-Tab cycle thinking\nCtrl-L      open model selector; Ctrl-P cycle models; Ctrl-O expand tools\nCtrl-T      toggle displayed thinking\nF2 / Alt-E  toggle Engineering Team sidebar Compact / Expanded details\nF3 / Alt-S  focus sidebar (↑↓ scroll, Enter fold) or open Team view on narrow screens\nF4 / Alt-T  open or close full-width Engineering Team view\nPgUp/PgDn   scroll the transcript (or sidebar when focused/hovered); Ctrl-Home/Ctrl-End top/bottom\nEsc         close panel/sidebar/palette, clear input, or cancel active response/auto job\nCtrl-C      abort, or quit (asks twice when the session is not saved)\nCtrl-D      quit when the editor is empty (also asks twice when not saved)\n@path       send the picture at that path with your message; a picture dragged onto the terminal is written this way for you"
     )
 }
 
@@ -3789,12 +4178,27 @@ fn finish_advisor_job(
     }
 }
 
-/// An off-thread Auto Mode diagnostic job (connection test, dry-run, or shadow eval).
+/// An off-thread Auto Mode worker (pre-turn, post-turn, audit, approve, resume,
+/// connection test, dry-run, or shadow eval) with wired cancellation so the TUI
+/// event loop NEVER blocks on Jev, Summarizer, or Advisor operations.
 struct AutoJob {
     receiver: Receiver<AutoJobResult>,
+    cancellation: agent::CancellationToken,
 }
 
 enum AutoJobKind {
+    PreTurn {
+        input: String,
+        images: Vec<llm::ImageContent>,
+    },
+    PostTurn {
+        turn_failed: bool,
+    },
+    RunExplicitAudit,
+    ApprovePending,
+    ResumeAuto,
+    RecoverAudit,
+    SubmitAuditResult(String),
     TestConnections,
     DryRun {
         prompt: String,
@@ -3806,6 +4210,31 @@ enum AutoJobKind {
 }
 
 enum AutoJobResult {
+    PreTurn {
+        input: String,
+        images: Vec<llm::ImageContent>,
+        rotated: bool,
+        outcome: Box<auto_runtime::PromptHookResult>,
+    },
+    PostTurn {
+        turn_failed: bool,
+        outcome: AutoPostTurnOutcome,
+    },
+    ExplicitAudit {
+        rotated: bool,
+        follow_up_prompt: Option<String>,
+        result: Result<Option<Box<auto_lifecycle::OrchestrationPlan>>, String>,
+    },
+    ApprovedPending {
+        rotated: bool,
+        result: Result<Vec<String>, String>,
+    },
+    ResumedAuto {
+        rotated: bool,
+        result: Result<auto_runtime::ResumeOutcome, String>,
+    },
+    RecoveredAudit(Result<String, String>),
+    SubmittedAudit(Result<String, String>),
     Tested(auto_runtime::ConnectionTestReport),
     DryRun {
         prompt: String,
@@ -3814,40 +4243,229 @@ enum AutoJobResult {
     Shadow(Result<Vec<auto_runtime::ShadowEvalItem>, String>),
 }
 
+fn ralph_active_continuation_prompt(prepared: &runtime::PreparedSession) -> Option<String> {
+    let ralph_rt = prepared.ralph.as_ref()?;
+    let loop_state = ralph_rt.current().ok()??;
+    if loop_state.status != ralph::LoopStatus::Active {
+        return None;
+    }
+    let task_content = ralph_rt.store().read_task(&loop_state).unwrap_or_default();
+    let (model, _, _, _) = prepared.runtime.agent().model_and_streaming_meta();
+    let by_agent = agents::is_agent_provider(&model.provider);
+    Some(format!(
+        "{}\n{}",
+        auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
+        ralph::build_prompt_for(&loop_state, &task_content, false, by_agent)
+    ))
+}
+
 fn start_auto_job(
     view: &mut InteractiveView,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
     kind: AutoJobKind,
 ) {
     if view.auto_job.is_some() {
         append_view_message(
             view,
             MessageRole::Error,
-            "An Auto Mode evaluation or connection test is already running; press Esc to cancel it.",
+            "An Auto Mode operation is already running; press Esc to cancel it.",
         );
         return;
     }
-    let auto = prepared.auto.clone();
+    let prepared_worker = Arc::clone(prepared);
+    let cancellation = agent::CancellationToken::new();
+    let cancel_worker = cancellation.clone();
     let (sender, receiver) = mpsc::channel();
     let activity = match &kind {
+        AutoJobKind::PreTurn { .. } => "Waiting for Jev classification",
+        AutoJobKind::PostTurn { .. } => "Evaluating Auto Mode checkpoint & advisor review",
+        AutoJobKind::RunExplicitAudit => "Evaluating Independent Audit transition",
+        AutoJobKind::ApprovePending => "Applying approved Auto Mode transition",
+        AutoJobKind::ResumeAuto => "Resuming Auto Mode lifecycle",
+        AutoJobKind::RecoverAudit => "Recovering audit state",
+        AutoJobKind::SubmitAuditResult(_) => "Registering structured audit result",
         AutoJobKind::TestConnections => "Testing Auto Mode decision engine & summarizer",
         AutoJobKind::DryRun { .. } => "Running Auto Mode dry-run evaluation",
         AutoJobKind::Shadow { .. } => "Running Auto Mode shadow evaluation",
     };
     thread::spawn(move || {
+        let sync = || {
+            prepared_worker.sync_auto_runtime();
+        };
         let result = match kind {
-            AutoJobKind::TestConnections => AutoJobResult::Tested(auto.test_connections()),
+            AutoJobKind::PreTurn { input, images } => {
+                let prev_sid = prepared_worker.runtime.agent().session_id();
+                let outcome = prepared_worker.auto.before_user_prompt(
+                    &input,
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                    &sync,
+                );
+                let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
+                prepared_worker.auto.sync_live_snapshot(
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                );
+                AutoJobResult::PreTurn {
+                    input,
+                    images,
+                    rotated,
+                    outcome: Box::new(outcome),
+                }
+            }
+            AutoJobKind::PostTurn { turn_failed } => {
+                let outcome = run_auto_post_turn(
+                    &prepared_worker,
+                    &prepared_worker.catalog,
+                    turn_failed,
+                    &cancel_worker,
+                );
+                AutoJobResult::PostTurn {
+                    turn_failed,
+                    outcome,
+                }
+            }
+            AutoJobKind::RunExplicitAudit => {
+                let prev_sid = prepared_worker.runtime.agent().session_id();
+                let prev_phase = prepared_worker.auto.state_snapshot().phase;
+                let res = prepared_worker
+                    .auto
+                    .on_checkpoint(
+                        auto_lifecycle::DecisionTrigger::ExplicitUserRequest,
+                        None,
+                        0,
+                        false,
+                        true,
+                        &prepared_worker.runtime,
+                        &prepared_worker.advisor,
+                        prepared_worker.ralph.as_ref(),
+                        &sync,
+                    )
+                    .map(|opt| opt.map(Box::new));
+                let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
+                let new_phase = prepared_worker.auto.state_snapshot().phase;
+                let follow_up_prompt = if new_phase
+                    == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+                    && prev_phase != auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+                {
+                    Some(format!(
+                        "{} Begin Independent Audit Stage 1 now. Follow the isolated Stage 1 audit brief above and report your independent engineering assessment grounded in direct inspection of the repository.",
+                        auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                    ))
+                } else {
+                    None
+                };
+                prepared_worker.auto.sync_live_snapshot(
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                );
+                AutoJobResult::ExplicitAudit {
+                    rotated,
+                    follow_up_prompt,
+                    result: res,
+                }
+            }
+            AutoJobKind::ApprovePending => {
+                let prev_sid = prepared_worker.runtime.agent().session_id();
+                let res = prepared_worker.auto.approve_pending(
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                    &sync,
+                );
+                let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
+                prepared_worker.auto.sync_live_snapshot(
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                );
+                AutoJobResult::ApprovedPending {
+                    rotated,
+                    result: res,
+                }
+            }
+            AutoJobKind::ResumeAuto => {
+                let prev_sid = prepared_worker.runtime.agent().session_id();
+                let res = prepared_worker.auto.resume_with_session(
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                    &sync,
+                );
+                let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
+                AutoJobResult::ResumedAuto {
+                    rotated,
+                    result: res,
+                }
+            }
+            AutoJobKind::RecoverAudit => {
+                let res = prepared_worker.auto.recover_231_audit_state(
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    &sync,
+                );
+                prepared_worker.auto.sync_live_snapshot(
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                );
+                AutoJobResult::RecoveredAudit(res)
+            }
+            AutoJobKind::SubmitAuditResult(payload) => {
+                let res = prepared_worker
+                    .auto
+                    .submit_audit_result_json(&payload, "slash-recovery")
+                    .map(|record| {
+                        prepared_worker.auto.apply_active_profile(
+                            &prepared_worker.runtime,
+                            &prepared_worker.advisor,
+                            &sync,
+                        );
+                        let st = prepared_worker.auto.state_snapshot();
+                        format!(
+                            "Validated audit result `{}` registered (status: {}, confirmed: {}, suspected: {}). Active phase: {}, profile: {}.",
+                            record.audit_id,
+                            record.status.as_str(),
+                            record.confirmed_findings.len(),
+                            record.suspected_findings.len(),
+                            st.phase.title(),
+                            if st.active_profile.is_empty() {
+                                "active"
+                            } else {
+                                &st.active_profile
+                            }
+                        )
+                    });
+                prepared_worker.auto.sync_live_snapshot(
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                );
+                AutoJobResult::SubmittedAudit(res)
+            }
+            AutoJobKind::TestConnections => {
+                AutoJobResult::Tested(prepared_worker.auto.test_connections())
+            }
             AutoJobKind::DryRun { prompt, input } => AutoJobResult::DryRun {
                 prompt,
-                result: auto.evaluate_dry_run_input(&input).map(Box::new),
+                result: prepared_worker
+                    .auto
+                    .evaluate_dry_run_input(&input)
+                    .map(Box::new),
             },
             AutoJobKind::Shadow { items } => {
-                AutoJobResult::Shadow(auto.evaluate_shadow_inputs(&items))
+                AutoJobResult::Shadow(prepared_worker.auto.evaluate_shadow_inputs(&items))
             }
         };
         let _ = sender.send(result);
     });
-    view.auto_job = Some(AutoJob { receiver });
+    view.auto_job = Some(AutoJob {
+        receiver,
+        cancellation,
+    });
     view.activity = activity.to_owned();
     view.activity_since = Some(Instant::now());
 }
@@ -3855,7 +4473,7 @@ fn start_auto_job(
 fn run_auto_panel_command(
     app: &mut App,
     view: &mut InteractiveView,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
     command: auto_ui::Command,
 ) {
     match command {
@@ -3928,7 +4546,7 @@ fn run_auto_panel_command(
 fn finish_auto_outcome(
     app: &mut App,
     view: &mut InteractiveView,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
     outcome: auto_ui::CommandOutcome,
 ) {
     match outcome {
@@ -3975,111 +4593,19 @@ fn finish_auto_outcome(
             start_auto_job(view, prepared, AutoJobKind::Shadow { items });
         }
         auto_ui::CommandOutcome::RunExplicitAudit => {
-            let prev_sid = prepared.runtime.agent().session_id();
-            let sync = || {
-                prepared.sync_auto_runtime();
-            };
-            match prepared.auto.on_checkpoint(
-                auto_lifecycle::DecisionTrigger::ExplicitUserRequest,
-                None,
-                0,
-                false,
-                true,
-                &prepared.runtime,
-                &prepared.advisor,
-                prepared.ralph.as_ref(),
-                &sync,
-            ) {
-                Ok(Some(plan)) => {
-                    if prepared.runtime.agent().session_id() != prev_sid {
-                        reset_view_transcript(view, prepared);
-                    }
-                    append_view_message(
-                        view,
-                        MessageRole::Notice,
-                        format!(
-                            "Auto Mode audit evaluation: phase={} profile={} context={}",
-                            plan.target_phase.title(),
-                            plan.effective_profile.as_deref().unwrap_or("active"),
-                            plan.context_strategy.title()
-                        ),
-                    );
-                }
-                Ok(None) => append_view_message(
-                    view,
-                    MessageRole::Notice,
-                    "Auto Mode is inactive or paused; enable Assisted/Full Auto before triggering an audit.",
-                ),
-                Err(err) => append_view_message(view, MessageRole::Error, err),
-            }
+            start_auto_job(view, prepared, AutoJobKind::RunExplicitAudit);
         }
         auto_ui::CommandOutcome::RecoverAudit => {
-            let sync = || {
-                prepared.sync_auto_runtime();
-            };
-            match prepared
-                .auto
-                .recover_231_audit_state(&prepared.runtime, &prepared.advisor, &sync)
-            {
-                Ok(msg) => append_view_message(view, MessageRole::Notice, msg),
-                Err(err) => append_view_message(view, MessageRole::Error, err),
-            }
+            start_auto_job(view, prepared, AutoJobKind::RecoverAudit);
         }
         auto_ui::CommandOutcome::SubmitAuditResult(payload) => {
-            let sync = || {
-                prepared.sync_auto_runtime();
-            };
-            match prepared
-                .auto
-                .submit_audit_result_json(&payload, "slash-recovery")
-            {
-                Ok(record) => {
-                    prepared
-                        .auto
-                        .apply_active_profile(&prepared.runtime, &prepared.advisor, &sync);
-                    let st = prepared.auto.state_snapshot();
-                    append_view_message(
-                        view,
-                        MessageRole::Notice,
-                        format!(
-                            "Validated audit result `{}` registered (status: {}, confirmed: {}, suspected: {}). Active phase: {}, profile: {}.",
-                            record.audit_id,
-                            record.status.as_str(),
-                            record.confirmed_findings.len(),
-                            record.suspected_findings.len(),
-                            st.phase.title(),
-                            if st.active_profile.is_empty() {
-                                "active"
-                            } else {
-                                &st.active_profile
-                            }
-                        ),
-                    );
-                }
-                Err(err) => append_view_message(view, MessageRole::Error, err),
-            }
+            start_auto_job(view, prepared, AutoJobKind::SubmitAuditResult(payload));
         }
         auto_ui::CommandOutcome::ApprovePending => {
-            let prev_sid = prepared.runtime.agent().session_id();
-            let sync = || {
-                prepared.sync_auto_runtime();
-            };
-            match prepared.auto.approve_pending(
-                &prepared.runtime,
-                &prepared.advisor,
-                prepared.ralph.as_ref(),
-                &sync,
-            ) {
-                Ok(notices) => {
-                    if prepared.runtime.agent().session_id() != prev_sid {
-                        reset_view_transcript(view, prepared);
-                    }
-                    for notice in notices {
-                        append_view_message(view, MessageRole::Notice, notice);
-                    }
-                }
-                Err(err) => append_view_message(view, MessageRole::Error, err),
-            }
+            start_auto_job(view, prepared, AutoJobKind::ApprovePending);
+        }
+        auto_ui::CommandOutcome::ResumeAuto => {
+            start_auto_job(view, prepared, AutoJobKind::ResumeAuto);
         }
     }
     if let Some(panel) = app.auto_panel.as_mut()
@@ -4092,7 +4618,8 @@ fn finish_auto_outcome(
 fn drain_auto_events(
     app: &mut App,
     view: &mut InteractiveView,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
+    turn_sender: &Sender<Result<(), String>>,
 ) -> bool {
     let finished = match view.auto_job.as_ref() {
         Some(job) => match job.receiver.try_recv() {
@@ -4105,13 +4632,30 @@ fn drain_auto_events(
     let Some(result) = finished else {
         return false;
     };
+    let was_cancelled = view
+        .auto_job
+        .as_ref()
+        .is_some_and(|job| job.cancellation.is_cancelled());
     view.auto_job = None;
     if !view.turn_pending {
+        let st_now = prepared.auto.state_snapshot();
+        let next_exec = if st_now.paused {
+            activity::ActivityState::Paused
+        } else {
+            activity::ActivityState::Ready
+        };
+        prepared.activity.clear_role(
+            activity::RoleId::Executor,
+            next_exec,
+            if st_now.paused { "Paused" } else { "Ready" },
+        );
+    }
+    if !view.turn_pending && !view.waiting_for_background {
         view.activity = "Ready".to_owned();
         view.activity_since = None;
     }
     match result {
-        Ok(res) => finish_auto_job(app, view, prepared, res),
+        Ok(res) => finish_auto_job(app, view, prepared, turn_sender, res, was_cancelled),
         Err(()) => append_view_message(
             view,
             MessageRole::Error,
@@ -4124,10 +4668,207 @@ fn drain_auto_events(
 fn finish_auto_job(
     app: &mut App,
     view: &mut InteractiveView,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
+    turn_sender: &Sender<Result<(), String>>,
     result: AutoJobResult,
+    was_cancelled: bool,
 ) {
     match result {
+        AutoJobResult::PreTurn {
+            input,
+            images,
+            rotated,
+            outcome,
+        } => {
+            if rotated {
+                reset_view_transcript(view, prepared);
+            }
+            if was_cancelled {
+                append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    "Auto Mode request cancelled by user.",
+                );
+                view.activity = "Ready".to_owned();
+                view.activity_since = None;
+                return;
+            }
+            match *outcome {
+                auto_runtime::PromptHookResult::Proceed { notices, .. } => {
+                    for notice in notices {
+                        append_view_message(view, MessageRole::Notice, notice);
+                    }
+                    if let Err(error) = prepared.sync_extensions() {
+                        append_view_message(view, MessageRole::Error, error.to_string());
+                    } else {
+                        begin_interactive_message(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            attachments::user_message(input, images, now_millis()),
+                            "Waiting for model",
+                        );
+                    }
+                }
+                auto_runtime::PromptHookResult::AwaitingApproval { summary, .. } => {
+                    append_view_message(view, MessageRole::Notice, summary);
+                    view.activity = "Waiting for user approval".to_owned();
+                }
+                auto_runtime::PromptHookResult::Paused { reason, .. } => {
+                    append_view_message(
+                        view,
+                        MessageRole::Notice,
+                        format!("Auto Mode paused: {reason}"),
+                    );
+                    view.activity = "Paused".to_owned();
+                }
+            }
+        }
+        AutoJobResult::PostTurn {
+            turn_failed,
+            outcome,
+        } => {
+            if outcome.rotated {
+                reset_view_transcript(view, prepared);
+            }
+            for notice in outcome.notices {
+                append_view_message(view, MessageRole::Notice, notice);
+            }
+            if !turn_failed && prepared.advisor.paused().is_none() {
+                let st_after = prepared.auto.state_snapshot();
+                if !st_after.paused && !st_after.phase.is_terminal_or_halted() {
+                    if let Some(prompt_text) = outcome.follow_up_prompt {
+                        let _ = prepared.sync_extensions();
+                        begin_interactive_message(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
+                            "Auto Mode continuing lifecycle step",
+                        );
+                    } else if outcome.waiting_for_background {
+                        view.waiting_for_background = true;
+                        view.activity = "Waiting for background verification".to_owned();
+                        view.activity_since = Some(Instant::now());
+                    } else if !st_after.phase.is_audit()
+                        && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
+                    {
+                        let _ = prepared.sync_extensions();
+                        begin_interactive_message(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            first,
+                            "Continuing Ralph iteration",
+                        );
+                    }
+                }
+            }
+        }
+        AutoJobResult::ExplicitAudit {
+            rotated,
+            follow_up_prompt,
+            result,
+        } => match result {
+            Ok(Some(plan)) => {
+                if rotated {
+                    reset_view_transcript(view, prepared);
+                }
+                append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    format!(
+                        "Auto Mode audit evaluation: phase={} profile={} context={}",
+                        plan.target_phase.title(),
+                        plan.effective_profile.as_deref().unwrap_or("active"),
+                        plan.context_strategy.title()
+                    ),
+                );
+                if let Some(prompt_text) = follow_up_prompt {
+                    let _ = prepared.sync_extensions();
+                    begin_interactive_message(
+                        view,
+                        prepared.runtime.agent().clone(),
+                        prepared.runtime.notice_sender(),
+                        turn_sender.clone(),
+                        llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
+                        "Starting Independent Audit Stage 1",
+                    );
+                }
+            }
+            Ok(None) => append_view_message(
+                view,
+                MessageRole::Notice,
+                "Auto Mode is inactive or paused; enable Assisted/Full Auto before triggering an audit.",
+            ),
+            Err(err) => append_view_message(view, MessageRole::Error, err),
+        },
+        AutoJobResult::ApprovedPending { rotated, result } => match result {
+            Ok(notices) => {
+                if rotated {
+                    reset_view_transcript(view, prepared);
+                }
+                for notice in notices {
+                    append_view_message(view, MessageRole::Notice, notice);
+                }
+            }
+            Err(err) => append_view_message(view, MessageRole::Error, err),
+        },
+        AutoJobResult::ResumedAuto { rotated, result } => match result {
+            Ok(outcome) => {
+                if rotated {
+                    reset_view_transcript(view, prepared);
+                }
+                append_view_message(view, MessageRole::Notice, outcome.message);
+                if outcome.transitioned_to_implementation {
+                    if let Some(ralph_prompt) = ralph_active_continuation_prompt(prepared) {
+                        let _ = prepared.sync_extensions();
+                        begin_interactive_message(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            llm::Message::User(llm::UserMessage::text(ralph_prompt, now_millis())),
+                            "Resuming Ralph mission after verified hardening",
+                        );
+                    }
+                } else {
+                    match outcome.continuation {
+                        auto_lifecycle::ContinuationAction::ContinuePhase { prompt, .. } => {
+                            let _ = prepared.sync_extensions();
+                            begin_interactive_message(
+                                view,
+                                prepared.runtime.agent().clone(),
+                                prepared.runtime.notice_sender(),
+                                turn_sender.clone(),
+                                llm::Message::User(llm::UserMessage::text(prompt, now_millis())),
+                                "Continuing resumed Auto Mode phase",
+                            );
+                        }
+                        auto_lifecycle::ContinuationAction::WaitForBackground {
+                            reason, ..
+                        } => {
+                            view.waiting_for_background = true;
+                            view.activity = reason;
+                            view.activity_since = Some(Instant::now());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(err) => append_view_message(view, MessageRole::Error, err),
+        },
+        AutoJobResult::RecoveredAudit(result) => match result {
+            Ok(msg) => append_view_message(view, MessageRole::Notice, msg),
+            Err(err) => append_view_message(view, MessageRole::Error, err),
+        },
+        AutoJobResult::SubmittedAudit(result) => match result {
+            Ok(msg) => append_view_message(view, MessageRole::Notice, msg),
+            Err(err) => append_view_message(view, MessageRole::Error, err),
+        },
         AutoJobResult::Tested(report) => {
             if let Some(panel) = app.auto_panel.as_mut() {
                 panel.set_test_result(&report);
@@ -4154,8 +4895,12 @@ fn finish_auto_job(
                     items.len()
                 )];
                 for item in items {
+                    let conf = match item.plan.effective_jev_confidence() {
+                        Some(c) => format!("{:.0}%", c * 100.0),
+                        None => "n/a".to_owned(),
+                    };
                     lines.push(format!(
-                        "  #{} {:?} -> {} L{} | profile={} | ralph={} | ctx={} (conf {:.0}%)",
+                        "  #{} {:?} -> {} L{} | profile={} | ralph={} | ctx={} (conf {conf})",
                         item.index,
                         item.prompt_preview,
                         item.plan.category.as_str(),
@@ -4167,7 +4912,6 @@ fn finish_auto_job(
                             "off"
                         },
                         item.plan.context_strategy.as_str(),
-                        item.plan.overall_confidence * 100.0
                     ));
                 }
                 append_view_message(view, MessageRole::Command, lines.join("\n"));
@@ -4182,20 +4926,26 @@ fn finish_auto_job(
 
 /// Outcome of [`run_auto_post_turn`], including an optional follow-up prompt
 /// that the outer loop should execute immediately (such as Independent Audit
-/// Stage 1 kickoff or Stage 2 comparison against the preserved prior handover).
+/// Stage 1 kickoff, Stage 2 comparison, or Hardening continuation) or an
+/// explicit `waiting_for_background` signal when monitored verification jobs
+/// are still executing.
 #[derive(Default)]
 struct AutoPostTurnOutcome {
     rotated: bool,
     notices: Vec<String>,
     follow_up_prompt: Option<String>,
+    waiting_for_background: bool,
 }
 
-/// Records completed-turn telemetry in Auto Mode and evaluates meaningful
-/// checkpoint triggers without invoking Jev on routine turns.
+/// Records completed-turn telemetry in Auto Mode, runs mandatory audit-phase
+/// advisor review with wired cancellation, evaluates meaningful checkpoints
+/// (including deterministic hardening acceptance), and plans phase-specific
+/// continuation when retaining the active phase.
 fn run_auto_post_turn(
     prepared: &runtime::PreparedSession,
-    catalog: &catalog::Catalog,
+    _catalog: &catalog::Catalog,
     turn_failed: bool,
+    cancel: &agent::CancellationToken,
 ) -> AutoPostTurnOutcome {
     if !prepared.auto.is_active() {
         return AutoPostTurnOutcome::default();
@@ -4203,56 +4953,71 @@ fn run_auto_post_turn(
     prepared
         .auto
         .sync_advisor_usage(&prepared.advisor, &prepared.runtime.agent().session_id());
-    let state = prepared.runtime.agent().state();
-    let last_assistant = state.messages.iter().rev().find_map(|m| match m {
-        llm::Message::Assistant(a) => Some(a),
-        _ => None,
-    });
-    let (in_tok, out_tok, cost, assistant_failed) = match last_assistant {
-        Some(a) => (
-            a.usage.input,
-            a.usage.output,
-            a.usage.cost.total,
-            !a.error_message.is_empty() || matches!(a.stop_reason.as_str(), "error" | "aborted"),
-        ),
-        None => (0, 0, 0.0, false),
-    };
-    let failed = turn_failed || assistant_failed;
+    let hardening_proceed_arrived = prepared.advisor.last_hardening_proceed_id().is_some();
+    if let Some(cid) = prepared.advisor.last_hardening_proceed_id() {
+        prepared.auto.mark_hardening_advisor_reviewed(Some(cid));
+        prepared.advisor.clear_hardening_proceed_marker();
+    }
+    prepared
+        .auto
+        .reconcile_unmonitored_external_jobs_if_verified(&prepared.advisor);
+
     let adv_ov = prepared.advisor.overview();
-    let made_progress = !failed && (adv_ov.snapshot.changes > 0 || out_tok > 0);
-    let billing = primary_billing(catalog, &state.model);
-    let is_agent_or_sub = agents::is_agent_api(&state.model.api)
-        || billing
-            .as_ref()
-            .is_some_and(|b| b.kind == advisor::BillingKind::Subscription);
-
-    prepared.auto.observe_turn_outcome(
-        failed,
-        made_progress,
-        in_tok,
-        out_tok,
-        cost,
-        is_agent_or_sub,
-    );
-
-    let last_assistant_text = last_assistant
-        .map(|a| {
-            a.content
-                .iter()
-                .filter_map(llm::ContentBlock::plain_text)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+    let latest_turn_executed_tools = {
+        let msgs = prepared.runtime.agent().state().messages;
+        let mut saw_tool = false;
+        for msg in msgs.iter().rev() {
+            match msg {
+                llm::Message::User(_) => break,
+                llm::Message::ToolResult(_) => {
+                    saw_tool = true;
+                    break;
+                }
+                llm::Message::Assistant(a) => {
+                    if a.content
+                        .iter()
+                        .any(|b| matches!(b, llm::ContentBlock::ToolCall(_)))
+                    {
+                        saw_tool = true;
+                        break;
+                    }
+                }
+            }
+        }
+        saw_tool
+    };
+    let made_file_or_test_progress =
+        !turn_failed && (adv_ov.snapshot.changes > 0 || latest_turn_executed_tools);
+    let (assistant_failed, last_assistant_text) = prepared
+        .auto
+        .observe_turn_usage_from_agent(&prepared.runtime, made_file_or_test_progress);
+    let failed = turn_failed || assistant_failed;
+    let mut made_progress = !failed
+        && (latest_turn_executed_tools
+            || hardening_proceed_arrived
+            || prepared.background.has_running());
 
     let settings = prepared.auto.settings();
     let st_snap = prepared.auto.state_snapshot();
     if st_snap.paused || st_snap.phase.is_terminal_or_halted() {
+        prepared.auto.sync_live_snapshot(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+        );
         return AutoPostTurnOutcome::default();
     }
     // Section 9: Never advance an audit stage or trigger AuditComplete while
     // the advisor has paused gated work for the user!
     if prepared.advisor.paused().is_some() {
+        prepared.auto.sync_live_snapshot(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+        );
+        return AutoPostTurnOutcome::default();
+    }
+    if cancel.is_cancelled() {
         return AutoPostTurnOutcome::default();
     }
     let active_ctx_pct = prepared
@@ -4286,10 +5051,16 @@ fn run_auto_post_turn(
                     .to_owned();
             prepared.auto.pause(Some(reason.clone()));
             prepared.auto.sync_session_label(&prepared.runtime);
+            prepared.auto.sync_live_snapshot(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+            );
             return AutoPostTurnOutcome {
                 rotated: false,
                 notices: vec![reason],
                 follow_up_prompt: None,
+                waiting_for_background: false,
             };
         }
         if !prepared.advisor.has_pending_review()
@@ -4301,6 +5072,11 @@ fn run_auto_post_turn(
             )
         {
             prepared.sync_auto_runtime();
+            prepared.auto.sync_live_snapshot(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+            );
             return AutoPostTurnOutcome {
                 rotated: false,
                 notices: vec![
@@ -4308,6 +5084,7 @@ fn run_auto_post_turn(
                         .to_owned(),
                 ],
                 follow_up_prompt: Some(stage2_prompt),
+                waiting_for_background: false,
             };
         }
         return AutoPostTurnOutcome::default();
@@ -4342,15 +5119,22 @@ fn run_auto_post_turn(
                         auto_lifecycle::MAX_AUDIT_CLARIFICATION_ATTEMPTS
                     )],
                     follow_up_prompt: Some(prompt),
+                    waiting_for_background: false,
                 };
             }
             auto_runtime::AuditIngestionOutcome::PauseUnavailable { reason, .. } => {
                 prepared.auto.pause(Some(reason.clone()));
                 prepared.auto.sync_session_label(&prepared.runtime);
+                prepared.auto.sync_live_snapshot(
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    prepared.ralph.as_ref(),
+                );
                 return AutoPostTurnOutcome {
                     rotated: false,
                     notices: vec![reason],
                     follow_up_prompt: None,
+                    waiting_for_background: false,
                 };
             }
             auto_runtime::AuditIngestionOutcome::Validated(audit_rec) => {
@@ -4388,11 +5172,10 @@ fn run_auto_post_turn(
                         prepared.auto.mark_audit_advisor_reviewed(last_id);
                     } else {
                         prepared.auto.mark_audit_awaiting_review();
-                        let cancel = agent::CancellationToken::default();
                         match prepared.advisor.review_audit_phase(
                             &audit_rec,
                             &last_assistant_text,
-                            &cancel,
+                            cancel,
                         ) {
                             advisor_runtime::AuditAdvisorReviewOutcome::Approved {
                                 consultation_id,
@@ -4415,21 +5198,33 @@ fn run_auto_post_turn(
                                     prepared.advisor.consultation_count(),
                                     &summary,
                                 );
+                                prepared.auto.sync_live_snapshot(
+                                    &prepared.runtime,
+                                    &prepared.advisor,
+                                    prepared.ralph.as_ref(),
+                                );
                                 return AutoPostTurnOutcome {
                                     rotated: false,
                                     notices: vec![format!(
-                                        "Audit-phase advisor review (#{consultation_id}) requested revisions before exiting audit: {summary}"
+                                        "Audit-phase advisor review (#{consultation_id}) requested revisions before exiting audit (full feedback delivered to executor; inspect with `/advisor history {consultation_id}`): {summary}"
                                     )],
                                     follow_up_prompt: Some(prompt),
+                                    waiting_for_background: false,
                                 };
                             }
                             advisor_runtime::AuditAdvisorReviewOutcome::Paused { reason } => {
                                 prepared.auto.pause(Some(reason.clone()));
                                 prepared.auto.sync_session_label(&prepared.runtime);
+                                prepared.auto.sync_live_snapshot(
+                                    &prepared.runtime,
+                                    &prepared.advisor,
+                                    prepared.ralph.as_ref(),
+                                );
                                 return AutoPostTurnOutcome {
                                     rotated: false,
                                     notices: vec![reason],
                                     follow_up_prompt: None,
+                                    waiting_for_background: false,
                                 };
                             }
                         }
@@ -4437,15 +5232,22 @@ fn run_auto_post_turn(
                 }
             }
         }
-    } else if st_snap.phase == auto_lifecycle::LifecyclePhase::Hardening
-        && !failed
-        && let Some(res) = prepared
+    } else if st_snap.phase == auto_lifecycle::LifecyclePhase::Hardening && !failed {
+        let open_before = st_snap.open_audit_findings_count();
+        if let Some(res) = prepared
             .auto
             .ingest_hardening_turn_output(&last_assistant_text)
-    {
-        match res {
-            Ok(msg) => pre_notices.push(msg),
-            Err(err) => pre_notices.push(format!("Hardening resolution rejected: {err}")),
+        {
+            match res {
+                Ok(msg) => {
+                    let open_after = prepared.auto.state_snapshot().open_audit_findings_count();
+                    if open_after < open_before {
+                        made_progress = true;
+                    }
+                    pre_notices.push(msg);
+                }
+                Err(err) => pre_notices.push(format!("Hardening resolution rejected: {err}")),
+            }
         }
     }
 
@@ -4473,10 +5275,16 @@ fn run_auto_post_turn(
     };
 
     let Some(trigger) = trigger else {
+        prepared.auto.sync_live_snapshot(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+        );
         return AutoPostTurnOutcome {
             rotated: false,
             notices: pre_notices,
             follow_up_prompt: None,
+            waiting_for_background: false,
         };
     };
 
@@ -4500,8 +5308,11 @@ fn run_auto_post_turn(
         notices.push(format!("Auto Mode checkpoint skipped: {err}"));
     }
     let rotated = prepared.runtime.agent().session_id() != prev_sid;
-    let new_phase = prepared.auto.state_snapshot().phase;
-    let follow_up_prompt = if new_phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+    let st_after = prepared.auto.state_snapshot();
+    let new_phase = st_after.phase;
+    let mut waiting_for_background = false;
+    let mut follow_up_prompt = if new_phase
+        == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
         && prev_phase != auto_lifecycle::LifecyclePhase::IndependentAuditStage1
     {
         Some(format!(
@@ -4524,25 +5335,90 @@ fn run_auto_post_turn(
         )
     } else if new_phase == auto_lifecycle::LifecyclePhase::Implementation
         && (prev_phase.is_audit() || prev_phase == auto_lifecycle::LifecyclePhase::Hardening)
-        && let Some(ralph_rt) = prepared.ralph.as_ref()
-        && let Ok(Some(loop_state)) = ralph_rt.current()
-        && loop_state.status == ralph::LoopStatus::Active
     {
-        let task_content = ralph_rt.store().read_task(&loop_state).unwrap_or_default();
-        let by_agent = agents::is_agent_provider(&prepared.runtime.agent().state().model.provider);
-        Some(format!(
-            "{}\n{}",
-            auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
-            ralph::build_prompt_for(&loop_state, &task_content, false, by_agent)
-        ))
+        ralph_active_continuation_prompt(prepared)
     } else {
         None
     };
+
+    // Sections 7, 8, 9, 10: Separate lifecycle retention from execution
+    // continuation! When `on_checkpoint` retained the active phase (e.g. low-
+    // confidence Jev retention during Hardening, or background verification
+    // still running), consult `plan_phase_continuation` so unfinished mandatory
+    // work NEVER silently drops back to an idle `Ready` prompt!
+    if follow_up_prompt.is_none()
+        && !st_after.paused
+        && !st_after.phase.is_terminal_or_halted()
+        && !cancel.is_cancelled()
+    {
+        match prepared.auto.plan_phase_continuation(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+            made_progress,
+        ) {
+            auto_lifecycle::ContinuationAction::ContinuePhase { prompt, reason } => {
+                notices.push(format!(
+                    "Auto Mode continuing {}: {reason}",
+                    new_phase.title()
+                ));
+                follow_up_prompt = Some(prompt);
+            }
+            auto_lifecycle::ContinuationAction::WaitForBackground { reason, .. } => {
+                notices.push(reason);
+                waiting_for_background = true;
+            }
+            auto_lifecycle::ContinuationAction::PauseWithReason { reason } => {
+                prepared.auto.pause(Some(reason.clone()));
+                prepared.auto.sync_session_label(&prepared.runtime);
+                notices.push(format!("Auto Mode paused: {reason}"));
+            }
+            auto_lifecycle::ContinuationAction::PhaseComplete => {
+                // Re-evaluate deterministic completion if criteria just cleared.
+                let _ = prepared.auto.on_checkpoint(
+                    auto_lifecycle::DecisionTrigger::HardeningComplete,
+                    active_ctx_pct,
+                    adv_ov.snapshot.changes as usize,
+                    false,
+                    false,
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    prepared.ralph.as_ref(),
+                    &sync,
+                );
+                if prepared.auto.state_snapshot().phase
+                    == auto_lifecycle::LifecyclePhase::Implementation
+                {
+                    follow_up_prompt = ralph_active_continuation_prompt(prepared);
+                }
+            }
+            auto_lifecycle::ContinuationAction::Idle => {}
+        }
+    }
+
+    prepared.auto.sync_live_snapshot(
+        &prepared.runtime,
+        &prepared.advisor,
+        prepared.ralph.as_ref(),
+    );
     AutoPostTurnOutcome {
         rotated,
         notices,
         follow_up_prompt,
+        waiting_for_background,
     }
+}
+
+/// Inspects workspace `.ralph/` read-only for external CLI `goshcoder auto status`.
+fn read_only_ralph_summary(workspace_root: &std::path::Path) -> Option<String> {
+    let store = ralph::Store::new(workspace_root, "");
+    let loops = store.list(false).ok()?;
+    let active = loops
+        .iter()
+        .find(|l| l.status == ralph::LoopStatus::Active)
+        .or_else(|| loops.iter().find(|l| l.status == ralph::LoopStatus::Paused))
+        .or_else(|| loops.first())?;
+    Some(active.summary())
 }
 
 /// Top-level `goshcoder auto <subcommand>` CLI entry point.
@@ -4562,16 +5438,34 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         providers::ProviderConfig::default(),
     )?;
     let is_shadow = trimmed.starts_with("shadow");
+    let is_resume_or_approve =
+        trimmed.eq_ignore_ascii_case("resume") || trimmed.eq_ignore_ascii_case("approve");
     let config = runtime::SessionConfig {
         allow_unselected_model: true,
         no_session: !is_shadow,
         continue_session: is_shadow,
         enable_tools: false,
-        enable_ralph: false,
+        enable_ralph: is_resume_or_approve,
         quiet: true,
         ..runtime::SessionConfig::default()
     };
     let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
+    let is_status = trimmed.eq_ignore_ascii_case("status");
+    if is_status {
+        let agent_dir = prepared
+            .config
+            .agent_dir
+            .clone()
+            .unwrap_or_else(config::agent_dir);
+        let live =
+            auto_lifecycle::load_live_session_snapshot(&agent_dir, prepared.auto.workspace_root());
+        let ralph_ro = read_only_ralph_summary(prepared.auto.workspace_root());
+        println!(
+            "{}",
+            auto_ui::format_external_status(&prepared, live.as_ref(), ralph_ro.as_deref())
+        );
+        return Ok(());
+    }
     match auto_ui::dispatch_command(&prepared, trimmed, false) {
         auto_ui::CommandOutcome::Message(text) => {
             println!("{text}");
@@ -4579,7 +5473,20 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         }
         auto_ui::CommandOutcome::Error(err) => Err(io::Error::other(err).into()),
         auto_ui::CommandOutcome::OpenPanel(_) => {
-            println!("{}", auto_ui::format_status(&prepared));
+            let agent_dir = prepared
+                .config
+                .agent_dir
+                .clone()
+                .unwrap_or_else(config::agent_dir);
+            let live = auto_lifecycle::load_live_session_snapshot(
+                &agent_dir,
+                prepared.auto.workspace_root(),
+            );
+            let ralph_ro = read_only_ralph_summary(prepared.auto.workspace_root());
+            println!(
+                "{}",
+                auto_ui::format_external_status(&prepared, live.as_ref(), ralph_ro.as_deref())
+            );
             Ok(())
         }
         auto_ui::CommandOutcome::RunConnectionTest => {
@@ -4618,8 +5525,12 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 .map_err(io::Error::other)?;
             println!("Auto Mode shadow evaluation ({} prompt(s)):", items.len());
             for item in items {
+                let conf = match item.plan.effective_jev_confidence() {
+                    Some(c) => format!("{:.0}%", c * 100.0),
+                    None => "n/a".to_owned(),
+                };
                 println!(
-                    "  #{} {:?} -> {} L{} | profile={} | ralph={} | ctx={} (conf {:.0}%)",
+                    "  #{} {:?} -> {} L{} | profile={} | ralph={} | ctx={} (conf {conf})",
                     item.index,
                     item.prompt_preview,
                     item.plan.category.as_str(),
@@ -4631,7 +5542,6 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                         "off"
                     },
                     item.plan.context_strategy.as_str(),
-                    item.plan.overall_confidence * 100.0
                 );
             }
             Ok(())
@@ -4666,6 +5576,22 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                     &st.active_profile
                 }
             );
+            Ok(())
+        }
+        auto_ui::CommandOutcome::ResumeAuto => {
+            let sync = || {
+                prepared.sync_auto_runtime();
+            };
+            let outcome = prepared
+                .auto
+                .resume_with_session(
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    prepared.ralph.as_ref(),
+                    &sync,
+                )
+                .map_err(io::Error::other)?;
+            println!("{}", outcome.message);
             Ok(())
         }
         auto_ui::CommandOutcome::RunExplicitAudit | auto_ui::CommandOutcome::ApprovePending => {
@@ -5313,7 +6239,7 @@ fn in_chat_terms(text: &str) -> String {
 fn dispatch_runtime_slash_command<'a>(
     app: &mut App,
     view: &mut InteractiveView,
-    prepared: &'a runtime::PreparedSession,
+    prepared: &'a Arc<runtime::PreparedSession>,
     catalog: &'a catalog::Catalog,
     turn_sender: Sender<Result<(), String>>,
     input: &str,
@@ -5342,7 +6268,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /auto [command]       Intelligent Auto Mode powered by Jev (/auto help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /sidebar [compact|expanded|overlay|focus|status]\n                        Toggle or inspect the Engineering Team sidebar\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /auto [command]       Intelligent Auto Mode powered by Jev (/auto help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -5388,12 +6314,103 @@ fn dispatch_runtime_slash_command<'a>(
             }
             CommandDispatch::Handled
         }
-        "/status" | "/session" | "/sidebar" => {
+        "/status" | "/session" => {
             append_view_message(
                 view,
                 MessageRole::Command,
                 session_status(prepared, catalog, &view.activity),
             );
+            CommandDispatch::Handled
+        }
+        "/sidebar" => {
+            let sub = rest.trim().to_ascii_lowercase();
+            if !fullscreen || sub == "status" {
+                append_view_message(
+                    view,
+                    MessageRole::Command,
+                    session_status(prepared, catalog, &view.activity),
+                );
+            } else {
+                match sub.as_str() {
+                    "" => {
+                        if app.last_terminal_width.get() > 0 && app.last_terminal_width.get() < 96 {
+                            app.toggle_sidebar_overlay();
+                            append_view_message(
+                                view,
+                                MessageRole::Notice,
+                                if app.sidebar_overlay {
+                                    "Opened Engineering Team overlay (F4/Esc to close).".to_owned()
+                                } else {
+                                    "Closed Engineering Team overlay.".to_owned()
+                                },
+                            );
+                        } else {
+                            app.toggle_sidebar_mode();
+                            let mode_name = match app.sidebar_mode {
+                                state::SidebarMode::Compact => "Compact roster",
+                                state::SidebarMode::Expanded => "Expanded details",
+                            };
+                            append_view_message(
+                                view,
+                                MessageRole::Notice,
+                                format!("Sidebar mode: {mode_name} (F2 toggles, F3 focuses)."),
+                            );
+                        }
+                    }
+                    "compact" => {
+                        app.sidebar_mode = state::SidebarMode::Compact;
+                        app.sidebar_scroll = 0;
+                        append_view_message(
+                            view,
+                            MessageRole::Notice,
+                            "Sidebar mode: Compact roster.".to_owned(),
+                        );
+                    }
+                    "expanded" | "details" | "detail" => {
+                        app.sidebar_mode = state::SidebarMode::Expanded;
+                        app.sidebar_scroll = 0;
+                        append_view_message(
+                            view,
+                            MessageRole::Notice,
+                            "Sidebar mode: Expanded details (F3 to scroll/fold roles).".to_owned(),
+                        );
+                    }
+                    "overlay" | "team" => {
+                        app.toggle_sidebar_overlay();
+                        append_view_message(
+                            view,
+                            MessageRole::Notice,
+                            if app.sidebar_overlay {
+                                "Opened full Engineering Team overlay (Esc or F4 to close)."
+                                    .to_owned()
+                            } else {
+                                "Closed Engineering Team overlay.".to_owned()
+                            },
+                        );
+                    }
+                    "focus" => {
+                        app.toggle_sidebar_focus();
+                        append_view_message(
+                            view,
+                            MessageRole::Notice,
+                            if app.sidebar_focused {
+                                "Sidebar focused (↑/↓ scroll, Enter folds, Esc returns to composer)."
+                                    .to_owned()
+                            } else {
+                                "Returned focus to composer.".to_owned()
+                            },
+                        );
+                    }
+                    _ => {
+                        append_view_message(
+                            view,
+                            MessageRole::Command,
+                            "Usage: /sidebar [compact|expanded|overlay|focus|status]\nKeys: F2 / Alt+E toggles compact/expanded · F3 / Alt+S focuses sidebar · F4 / Alt+T opens full Team overlay."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
             CommandDispatch::Handled
         }
         "/messages" => {
@@ -6932,11 +7949,12 @@ fn refresh_runtime_app(
         }
     }
     memo.shown = Some((key, arriving.is_some()));
-    // A browser login is waited on like a reply: spinner, Esc
-    // to abort.
+    // A browser login or off-thread Auto Mode operation is waited on like a
+    // reply: active status, Esc to abort.
     app.streaming = state.is_streaming
         || view.turn_pending
         || view.advisor_job.is_some()
+        || view.auto_job.is_some()
         || view
             .login
             .as_ref()
@@ -6971,7 +7989,13 @@ fn refresh_runtime_app(
         })
         .collect();
     view.queued_count = app.queued.len();
-    app.status = interactive_status(view, state, app.streaming || view.background.is_some());
+    let busy = app.streaming
+        || view.background.is_some()
+        || view.waiting_for_background
+        || prepared.background.has_running();
+    let (status_text, is_waiting) = interactive_status_with_activity(view, prepared, state, busy);
+    app.status = status_text;
+    app.status_waiting = is_waiting;
     if let Some(panel) = app.advisor_panel.as_mut()
         && panel.is_testing()
         && view.advisor_job.is_none()
@@ -7013,6 +8037,17 @@ fn refresh_runtime_app(
         title.as_deref(),
         &summary,
     );
+    let (team_sidebar, team_hint) = build_team_sidebar(
+        prepared,
+        catalog,
+        state,
+        view,
+        &context,
+        title.as_deref(),
+        &summary,
+    );
+    app.team_sidebar = team_sidebar;
+    app.team_hint = team_hint;
     view.transcript = memo;
 }
 
@@ -7415,31 +8450,208 @@ fn format_elapsed(elapsed: Duration) -> String {
     }
 }
 
-/// The status bar's left side: what is happening and for how long, such as
-/// "⠦ Running bash · cargo test · 12s" or "⠸ Retrying in 4s · attempt 2/4".
-fn interactive_status(view: &InteractiveView, state: &agent::State, busy: bool) -> String {
-    if !busy {
-        return view.activity.clone();
+fn format_timeout_short(seconds: u64) -> String {
+    if seconds >= 3600 && seconds.is_multiple_of(3600) {
+        format!("{}h", seconds / 3600)
+    } else if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
     }
-    let elapsed = view
+}
+
+fn streaming_message_has_text(state: &agent::State) -> bool {
+    matches!(
+        state.streaming_message.as_ref(),
+        Some(llm::Message::Assistant(message))
+            if message
+                .content
+                .iter()
+                .any(|block| matches!(block, llm::ContentBlock::Text(text) if !text.text.is_empty()))
+    )
+}
+
+fn streaming_message_has_thinking(state: &agent::State) -> bool {
+    matches!(
+        state.streaming_message.as_ref(),
+        Some(llm::Message::Assistant(message))
+            if message
+                .content
+                .iter()
+                .any(|block| matches!(block, llm::ContentBlock::Thinking(t) if !t.thinking.is_empty()))
+    )
+}
+
+fn interactive_status_with_activity(
+    view: &InteractiveView,
+    prepared: &runtime::PreparedSession,
+    state: &agent::State,
+    busy: bool,
+) -> (String, bool) {
+    let now_ms = activity::now_ms();
+    let snap = prepared.activity.snapshot();
+    if !busy {
+        if prepared.auto.is_active() {
+            let auto_state = prepared.auto.state_snapshot();
+            if auto_state.paused && view.activity == "Ready" {
+                let reason = auto_state
+                    .pause_reason
+                    .as_deref()
+                    .map(first_line)
+                    .unwrap_or_default();
+                let label = if reason.is_empty() {
+                    "Paused".to_owned()
+                } else {
+                    format!("Paused · {reason}")
+                };
+                return (label, true);
+            }
+        }
+        return (view.activity.clone(), false);
+    }
+
+    let view_elapsed = view
         .activity_since
         .map(|started| started.elapsed())
         .unwrap_or_default();
-    let spinner = SPINNER[(elapsed.as_millis() / 120) as usize % SPINNER.len()];
+    let queued = state_queue_suffix(view);
+
     if let Some(retry) = view.retry.as_ref() {
         let remaining = retry.fires_at.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
-            return format!(
-                "{spinner} Retrying in {}s · retry {}/{}",
-                remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0),
-                retry.retry,
-                retry.retries
+            let spinner = SPINNER[(view_elapsed.as_millis() / 120) as usize % SPINNER.len()];
+            return (
+                format!(
+                    "{spinner} Retrying provider in {}s · attempt {}/{}{queued}",
+                    remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0),
+                    retry.retry,
+                    retry.retries
+                ),
+                true,
             );
         }
     }
-    let activity = live_activity(view, state);
-    let queued = state_queue_suffix(view);
-    format!("{spinner} {activity}{queued} · {}", format_elapsed(elapsed))
+
+    if let Some((role_id, role_act)) = snap.focal_active() {
+        let elapsed_ms = role_act
+            .elapsed_ms(now_ms)
+            .unwrap_or(view_elapsed.as_millis() as u64);
+        let spinner = SPINNER[(elapsed_ms / 120) as usize % SPINNER.len()];
+        let mut effective_state = role_act.state;
+        let mut summary = role_act.display_summary();
+        if role_id == activity::RoleId::Executor
+            && effective_state == activity::ActivityState::ReceivingModelOutput
+            && !streaming_message_has_text(state)
+        {
+            if streaming_message_has_thinking(state) {
+                summary = "Thinking".to_owned();
+            } else {
+                effective_state = activity::ActivityState::WaitingForModel;
+                summary = "Waiting for model".to_owned();
+            }
+        }
+        let mut headline = match role_id {
+            activity::RoleId::Executor => summary,
+            activity::RoleId::Advisor => {
+                if summary.to_ascii_lowercase().starts_with("advisor") {
+                    summary
+                } else {
+                    format!("Advisor · {summary}")
+                }
+            }
+            activity::RoleId::Arbitrator => format!("Arbitrator · {summary}"),
+            activity::RoleId::DecisionEngine => format!("Jev · {summary}"),
+            activity::RoleId::Summarizer => format!("Summarizer · {summary}"),
+            activity::RoleId::BackgroundJobs => format!("Background · {summary}"),
+            activity::RoleId::Lifecycle => format!("Lifecycle · {summary}"),
+            activity::RoleId::MissionManager => format!("Ralph · {summary}"),
+        };
+        if let Some(blocking) = role_act
+            .blocking_operation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !headline.contains(s))
+        {
+            headline.push_str(&format!(" · {blocking}"));
+        }
+        if let Some((attempt, max)) = role_act.retry_attempt {
+            if let Some(retry_at) = role_act.retry_at_ms
+                && retry_at > now_ms
+            {
+                let rem_s = ((retry_at - now_ms) as u64).div_ceil(1000);
+                headline.push_str(&format!(" · retry {attempt}/{max} in {rem_s}s"));
+            } else {
+                headline.push_str(&format!(" · attempt {attempt}/{max}"));
+            }
+        }
+        if let Some(timeout_s) = role_act.timeout_seconds
+            && elapsed_ms >= 5_000
+        {
+            headline.push_str(&format!(" · timeout {}", format_timeout_short(timeout_s)));
+        }
+        if let Some(age_ms) = role_act.since_last_event_ms(now_ms)
+            && age_ms >= 5_000
+        {
+            headline.push_str(&format!(
+                " · last event {} ago",
+                activity::format_age_ms(age_ms)
+            ));
+        }
+        return (
+            format!(
+                "{spinner} {headline}{queued} · {}",
+                activity::format_elapsed_ms(elapsed_ms)
+            ),
+            effective_state.is_waiting(),
+        );
+    }
+
+    if !state.is_streaming
+        && !view.turn_pending
+        && view.auto_job.is_none()
+        && view.background.is_none()
+        && let Some(job) = prepared
+            .background
+            .list()
+            .into_iter()
+            .find(|j| j.status.is_active())
+    {
+        let elapsed_ms = job.elapsed_ms(now_ms);
+        let spinner = SPINNER[(elapsed_ms / 120) as usize % SPINNER.len()];
+        let short_label = if job.label.chars().count() > 18 {
+            format!("{}…", job.label.chars().take(17).collect::<String>())
+        } else {
+            job.label.clone()
+        };
+        return (
+            format!(
+                "{spinner} Background: {short_label} · {}",
+                activity::format_elapsed_ms(elapsed_ms)
+            ),
+            true,
+        );
+    }
+
+    let activity_label = live_activity(view, state);
+    if activity_label == "Ready" {
+        return ("Ready".to_owned(), false);
+    }
+    let spinner = SPINNER[(view_elapsed.as_millis() / 120) as usize % SPINNER.len()];
+    let lower = activity_label.to_ascii_lowercase();
+    let is_waiting = lower.starts_with("waiting")
+        || lower.starts_with("starting")
+        || lower.starts_with("connecting")
+        || lower.starts_with("consulting")
+        || lower.starts_with("retrying")
+        || lower.starts_with("rate limit")
+        || lower.contains("waiting for");
+    (
+        format!(
+            "{spinner} {activity_label}{queued} · {}",
+            format_elapsed(view_elapsed)
+        ),
+        is_waiting,
+    )
 }
 
 /// "· 1 queued" while steering or follow-up messages wait.
@@ -7451,28 +8663,20 @@ fn state_queue_suffix(view: &InteractiveView) -> String {
     }
 }
 
-/// The current step in words. A streaming reply reads "Thinking" until its
-/// first visible text and "Responding" after.
+/// The current step in words. Never claims "Responding" before non-empty text
+/// blocks have actually arrived from the model.
 fn live_activity(view: &InteractiveView, state: &agent::State) -> String {
-    if view.activity == "Composing response"
-        && let Some(llm::Message::Assistant(message)) = state.streaming_message.as_ref()
-    {
-        let has_text = message
-            .content
-            .iter()
-            .any(|block| matches!(block, llm::ContentBlock::Text(text) if !text.text.is_empty()));
-        let has_thinking = message
-            .content
-            .iter()
-            .any(|block| matches!(block, llm::ContentBlock::Thinking(_)));
-        return if has_text || !has_thinking {
-            "Responding".to_owned()
-        } else {
+    if view.activity == "Composing response" && state.streaming_message.is_some() {
+        return if streaming_message_has_text(state) {
+            "Receiving model output".to_owned()
+        } else if streaming_message_has_thinking(state) {
             "Thinking".to_owned()
+        } else {
+            "Waiting for model".to_owned()
         };
     }
     if view.activity == "Composing response" {
-        return "Waiting for the model".to_owned();
+        return "Waiting for model".to_owned();
     }
     view.activity.clone()
 }
@@ -8486,6 +9690,1323 @@ fn runtime_sidebar(
     lines
 }
 
+fn format_reasoning_badge(level: &str) -> String {
+    let trimmed = level.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
+}
+
+/// Converts verbose provider/model identifiers (such as
+/// `openrouter/google/gemini-neon` or `typesafe/jev-1.14-20261014`) into a
+/// readable 1-line display name for the compact Engineering Team roster, while
+/// keeping full raw identifiers in the expanded detail view.
+fn short_team_model_name(provider: &str, id: &str, display_name: Option<&str>) -> String {
+    let raw = if !id.trim().is_empty() {
+        id.trim()
+    } else if let Some(name) = display_name.filter(|n| !n.trim().is_empty()) {
+        name.trim()
+    } else {
+        provider.trim()
+    };
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
+        return "Off".to_owned();
+    }
+    // Strip leading provider path segments (`openrouter/google/gemini-neon` -> `gemini-neon`).
+    let tail = raw.rsplit('/').next().unwrap_or(raw);
+    let lower = tail.to_ascii_lowercase();
+    // Strip trailing YYYYMMDD date stamps like `-20261014`.
+    let cleaned = if let Some((prefix, suffix)) = lower.rsplit_once('-')
+        && suffix.len() == 8
+        && suffix.chars().all(|c| c.is_ascii_digit())
+    {
+        prefix
+    } else {
+        lower.as_str()
+    };
+    // Strip common vendor prefixes that add visual clutter in narrow cards while
+    // keeping distinctive family names (`Gemini Neon`, `Opus 5.5`, `Haiku 5.5`,
+    // `Wonder Full`, `Ember 1.1`, `Jev 1.14`).
+    let stripped = cleaned
+        .strip_prefix("claude-")
+        .or_else(|| cleaned.strip_prefix("muse-"))
+        .unwrap_or(cleaned);
+    let raw_tokens: Vec<&str> = stripped
+        .split(['-', '_'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    if raw_tokens.is_empty() {
+        return tail.to_owned();
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(raw_tokens.len());
+    let mut i = 0;
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i];
+        // Merge adjacent short numeric version tokens: `5`, `5` -> `5.5`.
+        if i + 1 < raw_tokens.len()
+            && tok.len() <= 2
+            && tok.chars().all(|c| c.is_ascii_digit())
+            && raw_tokens[i + 1].len() <= 2
+            && raw_tokens[i + 1].chars().all(|c| c.is_ascii_digit())
+        {
+            parts.push(format!("{tok}.{}", raw_tokens[i + 1]));
+            i += 2;
+            continue;
+        }
+        let mut chars = tok.chars();
+        let pretty = match chars.next() {
+            Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+            None => String::new(),
+        };
+        parts.push(pretty);
+        i += 1;
+    }
+    parts.join(" ")
+}
+
+fn format_last_event_detail(role_act: Option<&activity::RoleActivity>, now_ms: i64) -> String {
+    match role_act {
+        Some(act) => match act.since_last_event_ms(now_ms) {
+            Some(age) if !act.last_activity.trim().is_empty() => format!(
+                "{} ago ({})",
+                activity::format_age_ms(age),
+                first_line(&act.last_activity)
+            ),
+            Some(age) => format!("{} ago", activity::format_age_ms(age)),
+            None if !act.last_activity.trim().is_empty() => first_line(&act.last_activity),
+            None => "none yet".to_owned(),
+        },
+        None => "none yet".to_owned(),
+    }
+}
+
+fn format_jev_compact_status(d: &auto_lifecycle::DecisionHistoryEntry) -> (String, bool) {
+    let outcome_word = match d.policy_outcome.as_str() {
+        "accepted" | "transitioned" => "Accepted",
+        "retained" | "retained-low-confidence" => "Retained",
+        "paused-low-confidence" | "paused-budget" | "paused" => "Paused",
+        "deterministic-hardening-complete" => "Completed",
+        "audit-recovered" => "Recovered",
+        other if !other.is_empty() => other,
+        _ => "Recorded",
+    };
+    let is_det = matches!(
+        d.decision_authority,
+        auto_lifecycle::DecisionAuthority::DeterministicPolicy
+            | auto_lifecycle::DecisionAuthority::DeterministicFallback
+    );
+    let warn = d.policy_outcome.contains("paused") || d.policy_outcome.contains("error");
+    match (d.effective_confidence(), d.applied_threshold) {
+        (Some(conf), Some(thr)) => (
+            format!(
+                "{outcome_word} · {:.0}% / {:.0}%",
+                conf * 100.0,
+                thr * 100.0
+            ),
+            warn,
+        ),
+        (Some(conf), None) => (format!("{outcome_word} · {:.0}%", conf * 100.0), warn),
+        (None, _) if is_det => (format!("Deterministic · {outcome_word}"), warn),
+        (None, _) => (format!("{outcome_word} · conf unavailable"), warn),
+    }
+}
+
+fn build_team_sidebar(
+    prepared: &runtime::PreparedSession,
+    catalog: &catalog::Catalog,
+    state: &agent::State,
+    view: &InteractiveView,
+    context: &ContextUsage,
+    title: Option<&str>,
+    summary: &ActivitySummary,
+) -> (state::TeamSidebarView, String) {
+    use activity::{ActivityState, RoleId};
+
+    let now_ms = activity::now_ms();
+    let act_snap = prepared.activity.snapshot();
+    let auto_overview = prepared.auto.overview(
+        &prepared.runtime,
+        &prepared.advisor,
+        prepared.ralph.as_ref(),
+    );
+    let auto_state = prepared.auto.state_snapshot();
+    let advisor_overview = prepared.advisor.overview();
+    let bg_jobs = prepared.background.list();
+    let session_id = prepared.request_session_id();
+    let sess_tokens = effective_session_tokens(state, &session_id, summary.session_tokens);
+    let billing = primary_billing(catalog, &state.model);
+    let is_metered = billing.as_ref().is_some_and(|b| {
+        matches!(
+            b.kind,
+            advisor::BillingKind::ApiUsage
+                | advisor::BillingKind::CloudAccount
+                | advisor::BillingKind::Gateway
+        )
+    });
+    let storage = if prepared.runtime.recording() {
+        prepared.runtime.id().map_or_else(
+            || "recording".to_owned(),
+            |id| format!("recording · {}", short_id(&id)),
+        )
+    } else if prepared.runtime.read_only() {
+        "read-only".to_owned()
+    } else {
+        "not recording".to_owned()
+    };
+    let cwd = prepared
+        .workspace
+        .as_ref()
+        .map(|workspace| workspace.root().display().to_string())
+        .unwrap_or_else(|| prepared.config.workdir.display().to_string());
+    let planner_state = prepared
+        .planner
+        .as_ref()
+        .map(|planner| planner.manager().state());
+    let plan_items = planner_state
+        .as_ref()
+        .map(|p| {
+            p.items
+                .iter()
+                .map(|i| (i.completed, i.text.clone()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let primary_allowance = if runtime::model_is_selected(&state.model) {
+        allowance_for_target(catalog, &state.model.provider, &state.model.id, None)
+    } else {
+        None
+    };
+    let advisor_target = advisor_overview.settings.target();
+    let advisor_allowance = if advisor_overview.settings.enabled && advisor_target.is_configured() {
+        allowance_for_target(
+            catalog,
+            &advisor_target.provider,
+            &advisor_target.model,
+            advisor_target.auth,
+        )
+    } else {
+        None
+    };
+    let arb_target = advisor_overview.settings.arbitrator.target();
+    let arb_allowance = if advisor_overview.settings.enabled
+        && advisor_overview.settings.arbitrator.enabled
+        && arb_target.is_configured()
+    {
+        allowance_for_target(
+            catalog,
+            &arb_target.provider,
+            &arb_target.model,
+            arb_target.auth,
+        )
+    } else {
+        None
+    };
+
+    // Detect if another role is actively blocking the executor turn so the
+    // Executor card never falsely appears to be generating output independently.
+    let advisor_act = act_snap.role(RoleId::Advisor);
+    let arb_act = act_snap.role(RoleId::Arbitrator);
+    let jev_act = act_snap.role(RoleId::DecisionEngine);
+    let sum_act = act_snap.role(RoleId::Summarizer);
+    let exec_act = act_snap.role(RoleId::Executor);
+
+    let advisor_busy = advisor_act.is_some_and(|a| a.state.is_active())
+        || advisor_overview
+            .active
+            .as_ref()
+            .is_some_and(|a| a.kind == advisor_runtime::ActiveKind::Consultation);
+    let arb_busy = arb_act.is_some_and(|a| a.state.is_active())
+        || advisor_overview
+            .active
+            .as_ref()
+            .is_some_and(|a| a.kind == advisor_runtime::ActiveKind::Arbitration);
+    let jev_busy = jev_act.is_some_and(|a| a.state.is_active());
+    let sum_busy = sum_act.is_some_and(|a| a.state.is_active());
+
+    // -----------------------------------------------------------------------
+    // 1. Executor role card
+    let exec_eff_thinking = effective_thinking_level(state);
+    let exec_model_short = if runtime::model_is_selected(&state.model) {
+        short_team_model_name(
+            &state.model.provider,
+            &state.model.id,
+            Some(&state.model.name),
+        )
+    } else {
+        "No model".to_owned()
+    };
+    let (exec_status, exec_elapsed, exec_active, exec_waiting, exec_warning, exec_error) =
+        if advisor_busy && !exec_act.is_some_and(|a| a.state == ActivityState::ExecutingTool) {
+            (
+                "Waiting for advisor".to_owned(),
+                None,
+                false,
+                true,
+                false,
+                false,
+            )
+        } else if arb_busy {
+            (
+                "Waiting for arbitration".to_owned(),
+                None,
+                false,
+                true,
+                false,
+                false,
+            )
+        } else if jev_busy {
+            (
+                "Waiting for Jev".to_owned(),
+                None,
+                false,
+                true,
+                false,
+                false,
+            )
+        } else if sum_busy {
+            (
+                "Waiting for summarizer".to_owned(),
+                None,
+                false,
+                true,
+                false,
+                false,
+            )
+        } else if let Some(act) = exec_act.filter(|a| a.state.is_active()) {
+            let mut st = act.state;
+            let mut txt = act.display_summary();
+            if st == ActivityState::ReceivingModelOutput && !streaming_message_has_text(state) {
+                if streaming_message_has_thinking(state) {
+                    txt = "Thinking".to_owned();
+                } else {
+                    st = ActivityState::WaitingForModel;
+                    txt = "Waiting for model".to_owned();
+                }
+            }
+            let el = act.elapsed_ms(now_ms).map(activity::format_elapsed_ms);
+            (
+                txt,
+                el,
+                !st.is_waiting(),
+                st.is_waiting(),
+                matches!(
+                    st,
+                    ActivityState::RateLimited | ActivityState::RetryingProvider
+                ),
+                false,
+            )
+        } else if state.is_streaming || view.turn_pending {
+            let txt = live_activity(view, state);
+            let el = view
+                .activity_since
+                .map(|s| activity::format_elapsed_ms(s.elapsed().as_millis() as u64));
+            let wait = txt.starts_with("Waiting");
+            (txt, el, !wait, wait, false, false)
+        } else if auto_overview.active_background_jobs > 0
+            && (view.waiting_for_background
+                || auto_state.phase == auto_lifecycle::LifecyclePhase::Hardening)
+        {
+            (
+                "Waiting for background job".to_owned(),
+                None,
+                false,
+                true,
+                false,
+                false,
+            )
+        } else if auto_state.paused {
+            ("Paused".to_owned(), None, false, false, true, false)
+        } else if exec_act.is_some_and(|a| a.state == ActivityState::Failed) {
+            ("Failed".to_owned(), None, false, false, false, true)
+        } else {
+            ("Ready".to_owned(), None, false, false, false, false)
+        };
+
+    let exec_spend = if is_metered {
+        format!(
+            "session ${:.4} · task exec ${:.4}",
+            context.cost, auto_overview.executor_cost_usd
+        )
+    } else if auto_overview.executor_is_subscription
+        || billing
+            .as_ref()
+            .is_some_and(|b| b.kind == advisor::BillingKind::Subscription)
+    {
+        "subscription-backed (metered $0.0000)".to_owned()
+    } else if context.cost > 0.0 {
+        format!("session ${:.4}", context.cost)
+    } else {
+        "unavailable / $0.0000".to_owned()
+    };
+    let mut exec_details = vec![
+        ("Model".to_owned(), model_label(&state.model)),
+        (
+            "Reasoning".to_owned(),
+            if state.thinking_level == exec_eff_thinking {
+                exec_eff_thinking.clone()
+            } else {
+                format!("{} (effective: {exec_eff_thinking})", state.thinking_level)
+            },
+        ),
+        (
+            "Billing".to_owned(),
+            billing
+                .as_ref()
+                .map(|b| b.label.clone())
+                .unwrap_or_else(|| "unknown".to_owned()),
+        ),
+        ("Activity".to_owned(), exec_status.clone()),
+        (
+            "Last event".to_owned(),
+            format_last_event_detail(exec_act, now_ms),
+        ),
+        ("Context".to_owned(), format_status_context(context)),
+        (
+            "Tools".to_owned(),
+            format!(
+                "{} · {} · {} failed",
+                plural(summary.turns, "turn", "turns"),
+                plural(summary.tools, "tool", "tools"),
+                summary.failed
+            ),
+        ),
+        (
+            "Session tokens".to_owned(),
+            if sess_tokens > 0 {
+                compact_number(sess_tokens)
+            } else {
+                "0".to_owned()
+            },
+        ),
+        ("Expenditure".to_owned(), exec_spend),
+        (
+            "Rate limits".to_owned(),
+            advisor_ui::format_allowance_summary(primary_allowance.as_ref(), now_ms),
+        ),
+    ];
+    if let Some(tool) = summary.last_tool.as_deref() {
+        exec_details.insert(4, ("Current/Last tool".to_owned(), first_line(tool)));
+    }
+    if let Some(el) = exec_elapsed.as_deref() {
+        exec_details.insert(5, ("Turn duration".to_owned(), el.to_owned()));
+    }
+    if let Some(blocking) = exec_act.and_then(|a| a.blocking_operation.as_deref()) {
+        exec_details.insert(4, ("Blocking".to_owned(), blocking.to_owned()));
+    }
+
+    let exec_card = state::TeamRoleCard {
+        role: RoleId::Executor,
+        role_label: "Executor".to_owned(),
+        reasoning_badge: format_reasoning_badge(&exec_eff_thinking),
+        model_short: exec_model_short,
+        elapsed: exec_elapsed,
+        status_line: exec_status,
+        active: exec_active,
+        waiting: exec_waiting,
+        warning: exec_warning,
+        error: exec_error,
+        details: exec_details,
+    };
+
+    // -----------------------------------------------------------------------
+    // 2. Advisor role card (NEVER appears consulting merely because configured!)
+    let adv_enabled = advisor_overview.settings.enabled && advisor_target.is_configured();
+    let adv_model_short = if adv_enabled {
+        short_team_model_name(&advisor_target.provider, &advisor_target.model, None)
+    } else {
+        "Off".to_owned()
+    };
+    let adv_badge = if adv_enabled {
+        format_reasoning_badge(&advisor_overview.settings.thinking)
+    } else {
+        String::new()
+    };
+    let (adv_status, adv_elapsed, adv_active, adv_waiting, adv_warning, adv_error) =
+        if let Some(act) = advisor_act.filter(|a| a.state.is_active()) {
+            let el = act.elapsed_ms(now_ms).map(activity::format_elapsed_ms);
+            (
+                act.display_summary(),
+                el,
+                !act.state.is_waiting(),
+                act.state.is_waiting(),
+                matches!(
+                    act.state,
+                    ActivityState::RateLimited | ActivityState::RetryingProvider
+                ),
+                false,
+            )
+        } else if let Some(active) = advisor_overview
+            .active
+            .as_ref()
+            .filter(|a| a.kind == advisor_runtime::ActiveKind::Consultation)
+        {
+            let detail = if !active.note.is_empty() {
+                active.note.clone()
+            } else if !active.reason.is_empty() {
+                first_line(&active.reason)
+            } else {
+                "Consulting advisor".to_owned()
+            };
+            (
+                detail,
+                Some(activity::format_elapsed_ms(
+                    active.elapsed.as_millis() as u64
+                )),
+                true,
+                false,
+                false,
+                false,
+            )
+        } else if !adv_enabled {
+            ("Off".to_owned(), None, false, false, false, false)
+        } else if advisor_overview.snapshot.standoff {
+            (
+                "Standoff · paused".to_owned(),
+                None,
+                false,
+                false,
+                true,
+                false,
+            )
+        } else if let Some(obj) = advisor_overview.snapshot.objection.as_ref() {
+            (
+                format!("Objection #{} pending", obj.consultation),
+                None,
+                false,
+                false,
+                true,
+                false,
+            )
+        } else if let Some(fail) = advisor_overview.last_failure.as_ref() {
+            (
+                format!("Unavailable · {}", first_line(&fail.failure)),
+                None,
+                false,
+                false,
+                false,
+                true,
+            )
+        } else if let Some(last) = advisor_overview.last.as_ref() {
+            (
+                format!("Standby · last: {}", last.status),
+                None,
+                false,
+                false,
+                false,
+                false,
+            )
+        } else {
+            ("Standby".to_owned(), None, false, false, false, false)
+        };
+
+    let adv_role_mode = if advisor_overview
+        .last
+        .as_ref()
+        .is_some_and(|r| r.substituted_by_arbitrator)
+    {
+        "substitute (arbitrator)"
+    } else if advisor_overview
+        .last
+        .as_ref()
+        .is_some_and(|r| !r.fallback.is_empty())
+    {
+        "fallback"
+    } else {
+        "primary"
+    };
+    let adv_last_verdict = advisor_overview.last.as_ref().map_or_else(
+        || "none yet".to_owned(),
+        |r| format!("#{} {} ({})", r.id, r.status, first_line(&r.summary)),
+    );
+    let adv_objection_detail = advisor_overview.snapshot.objection.as_ref().map_or_else(
+        || "none".to_owned(),
+        |o| {
+            format!(
+                "#{} {} — {}",
+                o.consultation,
+                o.status.as_str(),
+                first_line(&o.summary)
+            )
+        },
+    );
+    let adv_spend = if auto_overview.advisor_is_subscription {
+        "subscription-backed".to_owned()
+    } else {
+        format!(
+            "session ${:.4} · task ${:.4}",
+            advisor_overview.totals.metered_cost_usd, auto_overview.advisor_cost_usd
+        )
+    };
+    let adv_details = vec![
+        (
+            "Model".to_owned(),
+            if adv_enabled {
+                advisor_target.reference()
+            } else {
+                "off".to_owned()
+            },
+        ),
+        (
+            "Reasoning".to_owned(),
+            if adv_enabled {
+                advisor_overview.settings.thinking.clone()
+            } else {
+                "off".to_owned()
+            },
+        ),
+        ("Role status".to_owned(), adv_role_mode.to_owned()),
+        ("Phase".to_owned(), adv_status.clone()),
+        (
+            "Duration".to_owned(),
+            adv_elapsed.clone().unwrap_or_else(|| {
+                advisor_overview
+                    .last
+                    .as_ref()
+                    .map(|r| format!("last {}", activity::format_elapsed_ms(r.duration_ms)))
+                    .unwrap_or_else(|| "idle".to_owned())
+            }),
+        ),
+        (
+            "Counts / Limits".to_owned(),
+            format!(
+                "task {}/{} · sess {}/{} · rev {}/{}",
+                advisor_overview.snapshot.task_requests,
+                advisor_overview.snapshot.limits.per_task,
+                advisor_overview.snapshot.session_requests,
+                advisor_overview.snapshot.limits.per_session,
+                advisor_overview.snapshot.rounds,
+                advisor_overview.settings.max_revision_rounds
+            ),
+        ),
+        ("Latest verdict".to_owned(), adv_last_verdict),
+        ("Pending objection".to_owned(), adv_objection_detail),
+        (
+            "Timeout / Retries".to_owned(),
+            format!(
+                "{}s · {} retries",
+                advisor_overview.settings.timeout_seconds, advisor_overview.settings.retries
+            ),
+        ),
+        (
+            "Last event".to_owned(),
+            format_last_event_detail(advisor_act, now_ms),
+        ),
+        ("Expenditure".to_owned(), adv_spend),
+        (
+            "Rate limits".to_owned(),
+            advisor_ui::format_allowance_summary(advisor_allowance.as_ref(), now_ms),
+        ),
+    ];
+    let advisor_card = state::TeamRoleCard {
+        role: RoleId::Advisor,
+        role_label: "Advisor".to_owned(),
+        reasoning_badge: adv_badge,
+        model_short: adv_model_short,
+        elapsed: adv_elapsed,
+        status_line: adv_status,
+        active: adv_active,
+        waiting: adv_waiting,
+        warning: adv_warning,
+        error: adv_error,
+        details: adv_details,
+    };
+
+    // -----------------------------------------------------------------------
+    // 3. Arbitrator role card (standby must NEVER appear busy)
+    let arb_enabled = advisor_overview.settings.enabled
+        && advisor_overview.settings.arbitrator.enabled
+        && arb_target.is_configured();
+    let arb_model_short = if arb_enabled {
+        short_team_model_name(&arb_target.provider, &arb_target.model, None)
+    } else {
+        "Off".to_owned()
+    };
+    let arb_badge = if arb_enabled {
+        format_reasoning_badge(&advisor_overview.settings.arbitrator.thinking)
+    } else {
+        String::new()
+    };
+    let arb_problem = advisor_overview
+        .arbitrator_target
+        .as_ref()
+        .and_then(|t| t.problem.as_ref());
+    let (arb_status, arb_elapsed, arb_active, arb_waiting, arb_warning, arb_error) =
+        if let Some(act) = arb_act.filter(|a| a.state.is_active()) {
+            let el = act.elapsed_ms(now_ms).map(activity::format_elapsed_ms);
+            (
+                act.display_summary(),
+                el,
+                !act.state.is_waiting(),
+                act.state.is_waiting(),
+                matches!(
+                    act.state,
+                    ActivityState::RateLimited | ActivityState::RetryingProvider
+                ),
+                false,
+            )
+        } else if let Some(active) = advisor_overview
+            .active
+            .as_ref()
+            .filter(|a| a.kind == advisor_runtime::ActiveKind::Arbitration)
+        {
+            (
+                if active.note.is_empty() {
+                    "Consulting arbitrator".to_owned()
+                } else {
+                    active.note.clone()
+                },
+                Some(activity::format_elapsed_ms(
+                    active.elapsed.as_millis() as u64
+                )),
+                true,
+                false,
+                false,
+                false,
+            )
+        } else if !arb_enabled {
+            ("Off".to_owned(), None, false, false, false, false)
+        } else if arb_problem.is_some() {
+            ("Unavailable".to_owned(), None, false, false, true, false)
+        } else {
+            ("Standby".to_owned(), None, false, false, false, false)
+        };
+
+    let arb_substitute_conflict = if advisor_overview
+        .last
+        .as_ref()
+        .is_some_and(|r| r.substituted_by_arbitrator)
+    {
+        "barred from arbitrating own substitute verdict"
+    } else if auto_overview
+        .settings
+        .profiles
+        .get(&auto_overview.active_profile)
+        .is_some_and(|p| p.allow_arbitrator_as_substitute_advisor)
+    {
+        "authorized substitute (conflict-barred if used)"
+    } else {
+        "independent only (substitution off)"
+    };
+    let arb_last_outcome = advisor_overview.last_arbitration.as_ref().map_or_else(
+        || "none yet".to_owned(),
+        |r| format!("#{} {} — {}", r.id, r.outcome, first_line(&r.summary)),
+    );
+    let arb_details = vec![
+        (
+            "Model".to_owned(),
+            if arb_enabled {
+                arb_target.reference()
+            } else {
+                "off".to_owned()
+            },
+        ),
+        (
+            "Reasoning".to_owned(),
+            if arb_enabled {
+                advisor_overview.settings.arbitrator.thinking.clone()
+            } else {
+                "off".to_owned()
+            },
+        ),
+        ("State".to_owned(), arb_status.clone()),
+        (
+            "Counts / Limits".to_owned(),
+            format!(
+                "task {}/{} · sess {}/{}",
+                advisor_overview.snapshot.arbitrations_task,
+                advisor_overview.snapshot.arbitration_limits.per_task,
+                advisor_overview.snapshot.arbitrations_session,
+                advisor_overview.snapshot.arbitration_limits.per_session
+            ),
+        ),
+        (
+            "Current dispute".to_owned(),
+            advisor_overview
+                .snapshot
+                .last_dispute
+                .map(|d| d.title().to_owned())
+                .unwrap_or_else(|| "none".to_owned()),
+        ),
+        (
+            "Substitute rule".to_owned(),
+            arb_substitute_conflict.to_owned(),
+        ),
+        ("Latest outcome".to_owned(), arb_last_outcome),
+        (
+            "Expenditure".to_owned(),
+            if auto_overview.arbitrator_is_subscription {
+                "subscription-backed".to_owned()
+            } else {
+                format!(
+                    "session ${:.4} · task ${:.4}",
+                    advisor_overview.arbitration_totals.metered_cost_usd,
+                    auto_overview.arbitrator_cost_usd
+                )
+            },
+        ),
+        (
+            "Rate limits".to_owned(),
+            advisor_ui::format_allowance_summary(arb_allowance.as_ref(), now_ms),
+        ),
+    ];
+    let arbitrator_card = state::TeamRoleCard {
+        role: RoleId::Arbitrator,
+        role_label: "Arbitrator".to_owned(),
+        reasoning_badge: arb_badge,
+        model_short: arb_model_short,
+        elapsed: arb_elapsed,
+        status_line: arb_status,
+        active: arb_active,
+        waiting: arb_waiting,
+        warning: arb_warning,
+        error: arb_error,
+        details: arb_details,
+    };
+
+    // -----------------------------------------------------------------------
+    // 4. Decision engine (Jev) role card
+    let jev_model_short = if !auto_overview.decision_engine.trim().is_empty() {
+        short_team_model_name("", &auto_overview.decision_engine, None)
+    } else if !auto_overview.settings.decision.model.trim().is_empty() {
+        short_team_model_name("", &auto_overview.settings.decision.model, None)
+    } else {
+        "Jev".to_owned()
+    };
+    let (jev_status, jev_elapsed, jev_active, jev_waiting, jev_warning, jev_error) =
+        if let Some(act) = jev_act.filter(|a| a.state.is_active()) {
+            let el = act.elapsed_ms(now_ms).map(activity::format_elapsed_ms);
+            (
+                act.display_summary(),
+                el,
+                !act.state.is_waiting(),
+                act.state.is_waiting(),
+                matches!(
+                    act.state,
+                    ActivityState::RateLimited | ActivityState::RetryingProvider
+                ),
+                false,
+            )
+        } else if let Some(last) = auto_overview.last_decision.as_ref() {
+            let (st, warn) = format_jev_compact_status(last);
+            (st, None, false, false, warn, false)
+        } else if !prepared.auto.is_active() {
+            ("Idle (Manual)".to_owned(), None, false, false, false, false)
+        } else {
+            ("Idle".to_owned(), None, false, false, false, false)
+        };
+
+    let mut jev_details = vec![
+        (
+            "Requested model".to_owned(),
+            auto_overview.settings.decision.model.clone(),
+        ),
+        (
+            "Resolved model".to_owned(),
+            auto_overview.decision_engine.clone(),
+        ),
+        ("State".to_owned(), jev_status.clone()),
+        (
+            "Last event".to_owned(),
+            format_last_event_detail(jev_act, now_ms),
+        ),
+    ];
+    if let Some(last) = auto_overview.last_decision.as_ref() {
+        jev_details.push(("Trigger".to_owned(), last.trigger.clone()));
+        jev_details.push((
+            "Jev recommendation".to_owned(),
+            if last.jev_recommendation.is_empty() {
+                last.selected_profile.clone()
+            } else {
+                last.jev_recommendation.clone()
+            },
+        ));
+        jev_details.push(("Confidence".to_owned(), last.format_confidence()));
+        jev_details.push((
+            "Required threshold".to_owned(),
+            last.applied_threshold
+                .map(|t| format!("{:.0}%", t * 100.0))
+                .unwrap_or_else(|| "n/a".to_owned()),
+        ));
+        jev_details.push(("Policy outcome".to_owned(), last.policy_outcome.clone()));
+        jev_details.push((
+            "Authority".to_owned(),
+            last.decision_authority.as_str().to_owned(),
+        ));
+    }
+    jev_details.push((
+        "Decisions".to_owned(),
+        format!(
+            "task {}/{} · session {}/{}",
+            auto_overview.decisions_task,
+            auto_overview.settings.decision.max_decisions_per_task,
+            auto_overview.decisions_session,
+            auto_overview.settings.decision.max_decisions_per_session
+        ),
+    ));
+    jev_details.push((
+        "Metered spend".to_owned(),
+        format!("${:.4}", auto_overview.decision_cost_usd),
+    ));
+    let jev_card = state::TeamRoleCard {
+        role: RoleId::DecisionEngine,
+        role_label: "Decision engine".to_owned(),
+        reasoning_badge: String::new(),
+        model_short: jev_model_short,
+        elapsed: jev_elapsed,
+        status_line: jev_status,
+        active: jev_active,
+        waiting: jev_waiting,
+        warning: jev_warning,
+        error: jev_error,
+        details: jev_details,
+    };
+
+    // -----------------------------------------------------------------------
+    // 5. Context summarizer (Haiku) role card
+    let sum_cfg = &auto_overview.settings.summarizer;
+    let sum_configured = sum_cfg.enabled || !sum_cfg.model.trim().is_empty();
+    let sum_model_short = if sum_configured {
+        short_team_model_name(&sum_cfg.provider, &sum_cfg.model, None)
+    } else {
+        "Off".to_owned()
+    };
+    let sum_badge = if sum_configured {
+        if sum_cfg.thinking.trim().is_empty() {
+            "OFF".to_owned()
+        } else {
+            format_reasoning_badge(&sum_cfg.thinking)
+        }
+    } else {
+        String::new()
+    };
+    let (sum_status, sum_elapsed, sum_active, sum_waiting, sum_warning, sum_error) =
+        if let Some(act) = sum_act.filter(|a| a.state.is_active()) {
+            let el = act.elapsed_ms(now_ms).map(activity::format_elapsed_ms);
+            (
+                act.display_summary(),
+                el,
+                !act.state.is_waiting(),
+                act.state.is_waiting(),
+                matches!(
+                    act.state,
+                    ActivityState::RateLimited | ActivityState::RetryingProvider
+                ),
+                false,
+            )
+        } else if sum_act.is_some_and(|a| a.state == ActivityState::Failed) {
+            ("Failed".to_owned(), None, false, false, false, true)
+        } else if !sum_cfg.enabled {
+            ("Off".to_owned(), None, false, false, false, false)
+        } else {
+            ("Idle".to_owned(), None, false, false, false, false)
+        };
+    let sum_details = vec![
+        (
+            "Model".to_owned(),
+            if sum_configured {
+                auto_overview.summarizer.clone()
+            } else {
+                "off".to_owned()
+            },
+        ),
+        (
+            "Reasoning".to_owned(),
+            if sum_cfg.thinking.trim().is_empty() {
+                "off".to_owned()
+            } else {
+                sum_cfg.thinking.clone()
+            },
+        ),
+        ("State".to_owned(), sum_status.clone()),
+        (
+            "Last event".to_owned(),
+            format_last_event_detail(sum_act, now_ms),
+        ),
+        (
+            "Tokens".to_owned(),
+            format!(
+                "in {} · out {}",
+                compact_number(auto_state.budgets.summarizer.input_tokens),
+                compact_number(auto_state.budgets.summarizer.output_tokens)
+            ),
+        ),
+        (
+            "Calls / Limits".to_owned(),
+            format!(
+                "task {}/{} · session {}/{}",
+                auto_overview.summarizations_task,
+                sum_cfg.max_calls_per_task,
+                auto_state.summarizations_in_session,
+                sum_cfg.max_calls_per_session
+            ),
+        ),
+        (
+            "Last summary".to_owned(),
+            auto_state
+                .last_handover
+                .as_ref()
+                .map(|h| first_line(&h.authoritative.original_user_objective))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "none yet".to_owned()),
+        ),
+        (
+            "Metered spend".to_owned(),
+            format!("${:.4}", auto_overview.summarizer_cost_usd),
+        ),
+    ];
+    let summarizer_card = state::TeamRoleCard {
+        role: RoleId::Summarizer,
+        role_label: "Summarizer".to_owned(),
+        reasoning_badge: sum_badge,
+        model_short: sum_model_short,
+        elapsed: sum_elapsed,
+        status_line: sum_status,
+        active: sum_active,
+        waiting: sum_waiting,
+        warning: sum_warning,
+        error: sum_error,
+        details: sum_details,
+    };
+
+    // -----------------------------------------------------------------------
+    // 6. Mission manager (Ralph) role card
+    let ralph_loop = prepared
+        .ralph
+        .as_ref()
+        .and_then(|r| r.current().ok().flatten());
+    let ralph_suspended = auto_state.suspended_ralph_loop.is_some()
+        || (prepared.auto.is_active()
+            && matches!(
+                auto_state.phase,
+                auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+                    | auto_lifecycle::LifecyclePhase::IndependentAuditStage2
+                    | auto_lifecycle::LifecyclePhase::Hardening
+            )
+            && (ralph_loop.is_some() || auto_state.ralph_mission_authorized));
+    let (ralph_status, ralph_active, ralph_warning) = if ralph_suspended {
+        let phase_l = auto_state.phase.title().to_ascii_lowercase();
+        (format!("Suspended during {phase_l}"), false, false)
+    } else if let Some(ref lp) = ralph_loop {
+        if lp.active {
+            let max_str = if lp.max_iterations > 0 {
+                lp.max_iterations.to_string()
+            } else {
+                "∞".to_owned()
+            };
+            (
+                format!("Active · iter {}/{max_str}", lp.iteration),
+                true,
+                false,
+            )
+        } else if lp.status == ralph::LoopStatus::Paused {
+            (format!("Paused · iter {}", lp.iteration), false, true)
+        } else {
+            (
+                format!("{} · iter {}", lp.status.as_str(), lp.iteration),
+                false,
+                false,
+            )
+        }
+    } else if auto_state.ralph_mission_authorized {
+        ("Authorized · awaiting sustained".to_owned(), false, false)
+    } else {
+        ("Inactive".to_owned(), false, false)
+    };
+    let mut ralph_details = vec![("State".to_owned(), ralph_status.clone())];
+    if let Some(ref lp) = ralph_loop {
+        ralph_details.push(("Mission".to_owned(), lp.name.clone()));
+        ralph_details.push((
+            "Iteration".to_owned(),
+            if lp.max_iterations > 0 {
+                format!("{} / {}", lp.iteration, lp.max_iterations)
+            } else {
+                format!("{} (unbounded)", lp.iteration)
+            },
+        ));
+        if lp.reflect_every > 0 {
+            ralph_details.push((
+                "Reflection".to_owned(),
+                format!(
+                    "every {} · last at {}",
+                    lp.reflect_every, lp.last_reflection_at
+                ),
+            ));
+        }
+    } else if let Some(ref name) = auto_state.suspended_ralph_loop {
+        ralph_details.push(("Mission".to_owned(), name.clone()));
+    }
+    if ralph_suspended {
+        ralph_details.push((
+            "Suspension".to_owned(),
+            format!(
+                "{} phase (preserves exact iteration count)",
+                auto_state.phase.title()
+            ),
+        ));
+        ralph_details.push((
+            "Resumes when".to_owned(),
+            "required audit/hardening gates pass".to_owned(),
+        ));
+    }
+    let ralph_card = state::TeamRoleCard {
+        role: RoleId::MissionManager,
+        role_label: "Mission manager".to_owned(),
+        reasoning_badge: String::new(),
+        model_short: "Ralph".to_owned(),
+        elapsed: None,
+        status_line: ralph_status,
+        active: ralph_active,
+        waiting: false,
+        warning: ralph_warning,
+        error: false,
+        details: ralph_details,
+    };
+
+    // -----------------------------------------------------------------------
+    // 7. Lifecycle card
+    let mut lifecycle_details = vec![
+        ("Phase".to_owned(), auto_overview.phase.title().to_owned()),
+        (
+            "Active profile".to_owned(),
+            if auto_overview.active_profile.is_empty() {
+                "none".to_owned()
+            } else {
+                auto_overview.active_profile.clone()
+            },
+        ),
+        ("Mode source".to_owned(), auto_overview.mode_source.clone()),
+    ];
+    if let Some(ref ret) = auto_state.return_profile {
+        lifecycle_details.push(("Return profile".to_owned(), ret.clone()));
+    }
+    if let Some(ref cat) = auto_overview.current_category {
+        let cx = auto_overview
+            .current_complexity
+            .map(|c| format!(" (complexity {c}/10)"))
+            .unwrap_or_default();
+        lifecycle_details.push(("Classification".to_owned(), format!("{cat}{cx}")));
+    }
+    if let Some(ref audit_st) = auto_overview.active_audit_status {
+        lifecycle_details.push(("Audit status".to_owned(), audit_st.clone()));
+    }
+    lifecycle_details.push((
+        "Findings".to_owned(),
+        format!(
+            "open {} · blocking {} · suspected {}",
+            auto_overview.open_audit_findings,
+            auto_overview.blocking_audit_findings,
+            auto_overview.suspected_audit_findings
+        ),
+    ));
+    if auto_state.phase == auto_lifecycle::LifecyclePhase::Hardening
+        || auto_overview.hardening_cycles > 0
+    {
+        lifecycle_details.push((
+            "Hardening".to_owned(),
+            format!(
+                "cycles {} · turns {}/{} · resolved={} · advisor={}",
+                auto_overview.hardening_cycles,
+                auto_overview.hardening_continuation_turns,
+                auto_overview.settings.max_hardening_continuation_turns,
+                auto_overview.hardening_resolution_submitted,
+                auto_overview.hardening_advisor_reviewed
+            ),
+        ));
+    }
+    lifecycle_details.push((
+        "Next checkpoint".to_owned(),
+        auto_overview.next_checkpoint.clone(),
+    ));
+    lifecycle_details.push((
+        "Known metered task".to_owned(),
+        format!(
+            "${:.4} (exec ${:.4} · adv ${:.4} · arb ${:.4} · jev ${:.4} · sum ${:.4})",
+            auto_overview.total_metered_cost_usd,
+            auto_overview.executor_cost_usd,
+            auto_overview.advisor_cost_usd,
+            auto_overview.arbitrator_cost_usd,
+            auto_overview.decision_cost_usd,
+            auto_overview.summarizer_cost_usd
+        ),
+    ));
+    if let Some(ref reason) = auto_overview.pause_reason {
+        lifecycle_details.push(("Pause reason".to_owned(), first_line(reason)));
+    }
+    if let Some(ref rec) = auto_overview.paused_verified_hardening_notice {
+        lifecycle_details.push(("Recovery ready".to_owned(), first_line(rec)));
+    }
+    let lifecycle_card = state::LifecycleCard {
+        phase_label: auto_overview.phase.title().to_owned(),
+        profile_label: auto_overview.active_profile.clone(),
+        findings_open: auto_overview.open_audit_findings,
+        blocking_open: auto_overview.blocking_audit_findings,
+        jobs_running: auto_overview.active_background_jobs,
+        paused: auto_overview.paused,
+        active: prepared.auto.is_active()
+            && !auto_overview.paused
+            && !auto_overview.phase.is_terminal_or_halted(),
+        details: lifecycle_details,
+    };
+
+    // -----------------------------------------------------------------------
+    // 8. Background verification card (present when jobs exist)
+    let background_card = if !bg_jobs.is_empty() {
+        let primary_job = bg_jobs
+            .iter()
+            .find(|j| j.status.is_active())
+            .or_else(|| bg_jobs.last());
+        primary_job.map(|job| {
+            let elapsed = Some(activity::format_elapsed_ms(job.elapsed_ms(now_ms)));
+            let (status_line, active, warning) = match job.status {
+                background::BackgroundJobStatus::Running => {
+                    let note = if !job.last_activity_note.trim().is_empty()
+                        && !job.last_activity_note.starts_with("Started")
+                    {
+                        first_line(&job.last_activity_note)
+                    } else {
+                        "Waiting for completion before continuing".to_owned()
+                    };
+                    (note, true, false)
+                }
+                background::BackgroundJobStatus::UnmonitoredExternal => (
+                    "External job (provider hides PID/exit)".to_owned(),
+                    true,
+                    true,
+                ),
+                background::BackgroundJobStatus::Completed => {
+                    let msg = match job.exit_code {
+                        Some(0) => "Completed · exit 0".to_owned(),
+                        Some(code) => format!("Completed · exit {code}"),
+                        None => format!("Completed · {}", job.verification_status.as_str()),
+                    };
+                    (
+                        msg,
+                        false,
+                        job.verification_status != background::BackgroundVerificationStatus::Passed,
+                    )
+                }
+                background::BackgroundJobStatus::Failed => (
+                    format!(
+                        "Failed{}",
+                        job.exit_code
+                            .map(|c| format!(" (exit {c})"))
+                            .unwrap_or_default()
+                    ),
+                    false,
+                    true,
+                ),
+                background::BackgroundJobStatus::TimedOut => (
+                    "Timed out · verification unconfirmed".to_owned(),
+                    false,
+                    true,
+                ),
+                background::BackgroundJobStatus::Cancelled => {
+                    ("Cancelled".to_owned(), false, false)
+                }
+            };
+            let mut details = vec![
+                (
+                    "Counts".to_owned(),
+                    format!(
+                        "{} running · {} completed",
+                        auto_overview.active_background_jobs,
+                        auto_overview.completed_background_jobs
+                    ),
+                ),
+                ("Job ID".to_owned(), job.id.clone()),
+                ("Label".to_owned(), job.display_label()),
+                ("Phase".to_owned(), job.lifecycle_phase.clone()),
+                ("Executor".to_owned(), job.executor.clone()),
+                ("Status".to_owned(), job.status.as_str().to_owned()),
+                (
+                    "Verification".to_owned(),
+                    job.verification_status.as_str().to_owned(),
+                ),
+                (
+                    "Timeout".to_owned(),
+                    format_timeout_short(job.timeout_seconds),
+                ),
+            ];
+            if let Some(pid) = job.pid {
+                let pgid_note = job.pgid.map(|g| format!(" (pgid {g})")).unwrap_or_default();
+                details.push(("Process".to_owned(), format!("pid {pid}{pgid_note}")));
+            }
+            if let Some(ref log) = job.log_path {
+                details.push(("Log".to_owned(), home_relative(log)));
+            }
+            if let Some(code) = job.exit_code {
+                details.push(("Exit code".to_owned(), code.to_string()));
+            }
+            if let Some(ref lim) = job.monitoring_limitation {
+                details.push(("Limitation".to_owned(), first_line(lim)));
+            }
+            if let Some(ref res) = job.completion_result {
+                details.push(("Result".to_owned(), first_line(res)));
+            }
+            state::BackgroundCard {
+                running_count: auto_overview.active_background_jobs,
+                completed_count: auto_overview.completed_background_jobs,
+                elapsed,
+                headline: job.display_label(),
+                status_line,
+                active,
+                warning,
+                details,
+            }
+        })
+    } else {
+        None
+    };
+
+    let context_summary = match context.percent {
+        Some(pct) => format!("{pct}% · {}", format_status_context(context)),
+        None => format_status_context(context),
+    };
+    let team_sidebar = state::TeamSidebarView {
+        enabled: true,
+        mode_badge: prepared.auto.mode().title().to_owned(),
+        session_title: title.unwrap_or("New Session").to_owned(),
+        storage_note: storage,
+        context_percent: context.percent,
+        context_summary,
+        roles: vec![
+            exec_card,
+            advisor_card,
+            arbitrator_card,
+            jev_card,
+            summarizer_card,
+            ralph_card,
+        ],
+        lifecycle: lifecycle_card,
+        background: background_card,
+        workspace_path: home_relative(&cwd),
+        version: ui_version().to_owned(),
+        plan_items,
+    };
+
+    // Concise status-bar summary for narrow (<96-column) terminals where the
+    // right-hand sidebar collapses behind F3/F4.
+    let mut hint_parts = Vec::new();
+    if prepared.auto.is_active() {
+        hint_parts.push(prepared.auto.mode().title().to_owned());
+        hint_parts.push(auto_overview.phase.title().to_owned());
+        if auto_overview.blocking_audit_findings > 0 {
+            hint_parts.push(format!("{}B", auto_overview.blocking_audit_findings));
+        }
+    }
+    if auto_overview.active_background_jobs > 0 {
+        hint_parts.push(format!("{} bg", auto_overview.active_background_jobs));
+    }
+    if let Some(pct) = context.percent {
+        hint_parts.push(format!("{pct}% ctx"));
+    }
+    let team_hint = hint_parts.join(" · ");
+    (team_sidebar, team_hint)
+}
+
 fn format_status_context(usage: &ContextUsage) -> String {
     match (usage.tokens, usage.limit) {
         (Some(tokens), 0) => format!("{} tokens", compact_number(tokens)),
@@ -8637,8 +11158,34 @@ fn session_status(
         "\nAllowance: {}",
         advisor_ui::format_allowance_summary(primary_allowance.as_ref(), now_ms)
     );
+    let act_snap = prepared.activity.snapshot();
+    let live_activity_str = if let Some((role, role_act)) = act_snap.focal_active() {
+        let el = role_act
+            .elapsed_ms(now_ms)
+            .map(|m| format!(" ({})", activity::format_elapsed_ms(m)))
+            .unwrap_or_default();
+        format!("{}: {}{el}", role.title(), role_act.display_summary())
+    } else {
+        activity.to_owned()
+    };
+    let bg_jobs = prepared.background.list();
+    let bg_line = if bg_jobs.is_empty() {
+        String::new()
+    } else {
+        let running = bg_jobs.iter().filter(|j| j.status.is_active()).count();
+        let latest = bg_jobs
+            .iter()
+            .find(|j| j.status.is_active())
+            .or_else(|| bg_jobs.last())
+            .map(|j| format!(" · {} [{}]", j.display_label(), j.status.as_str()))
+            .unwrap_or_default();
+        format!(
+            "\nBackground jobs: {running} running / {} total{latest}",
+            bg_jobs.len()
+        )
+    };
     format!(
-        "Session: {}\nModel: {}{billing_line}\nThinking: {}{auto_line}\n{planner}\n{ralph}\n{advisor}\n{arbitrator}\n{agents}\nContext: {context}{session_tokens_line}{allowance_line}\nActivity: {activity}\nStorage: {storage}",
+        "Session: {}\nModel: {}{billing_line}\nThinking: {}{auto_line}\n{planner}\n{ralph}\n{advisor}\n{arbitrator}\n{agents}\nContext: {context}{session_tokens_line}{allowance_line}{bg_line}\nActivity: {live_activity_str}\nStorage: {storage}",
         prepared
             .runtime
             .id()
@@ -10026,5 +12573,106 @@ mod tests {
         assert_eq!(fresh.tokens, Some(0));
         assert_eq!(fresh.limit, 1_007_997);
         assert_eq!(fresh.percent, Some(0));
+    }
+
+    #[test]
+    fn short_team_model_name_produces_compact_readable_labels() {
+        assert_eq!(
+            short_team_model_name("claude-code", "claude-opus-5-5", None),
+            "Opus 5.5"
+        );
+        assert_eq!(
+            short_team_model_name("openrouter", "google/gemini-neon", None),
+            "Gemini Neon"
+        );
+        assert_eq!(
+            short_team_model_name("muse-code", "muse-wonder-full", None),
+            "Wonder Full"
+        );
+        assert_eq!(
+            short_team_model_name("muse-code", "muse-ember-1.1", None),
+            "Ember 1.1"
+        );
+        assert_eq!(
+            short_team_model_name("typesafe", "typesafe/jev-1.14-20261014", None),
+            "Jev 1.14"
+        );
+        assert_eq!(
+            short_team_model_name("openrouter", "anthropic/claude-haiku-5-5", None),
+            "Haiku 5.5"
+        );
+        assert_eq!(short_team_model_name("", "off", None), "Off");
+    }
+
+    #[test]
+    fn live_activity_never_claims_responding_on_empty_streaming_message() {
+        let view = InteractiveView {
+            activity: "Composing response".to_owned(),
+            ..InteractiveView::default()
+        };
+        let mut state = agent::State {
+            system_prompt: String::new(),
+            model: llm::Model::default(),
+            thinking_level: llm::THINKING_OFF.to_owned(),
+            tools: Vec::new(),
+            messages: Vec::new(),
+            compactions: Vec::new(),
+            is_streaming: true,
+            streaming_message: Some(llm::Message::Assistant(Box::new(llm::AssistantMessage {
+                content: Vec::new(),
+                ..llm::AssistantMessage::default()
+            }))),
+            pending_tool_calls: Vec::new(),
+            error_message: String::new(),
+        };
+        assert_eq!(live_activity(&view, &state), "Waiting for model");
+
+        state.streaming_message = Some(llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![llm::ContentBlock::Thinking(llm::ThinkingContent {
+                thinking: "Analyzing NVMe PRP alignment".to_owned(),
+                thinking_signature: String::new(),
+                redacted: false,
+            })],
+            ..llm::AssistantMessage::default()
+        })));
+        assert_eq!(live_activity(&view, &state), "Thinking");
+
+        state.streaming_message = Some(llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![llm::ContentBlock::Text(llm::TextContent {
+                text: "Found root cause.".to_owned(),
+                text_signature: String::new(),
+            })],
+            ..llm::AssistantMessage::default()
+        })));
+        assert_eq!(live_activity(&view, &state), "Receiving model output");
+    }
+
+    #[test]
+    fn jev_compact_status_never_displays_fabricated_zero_percent_confidence() {
+        let det = auto_lifecycle::DecisionHistoryEntry {
+            confidence: 0.0,
+            jev_confidence: None,
+            confidence_kind: "deterministic-policy".to_owned(),
+            applied_threshold: Some(0.70),
+            decision_authority: auto_lifecycle::DecisionAuthority::DeterministicPolicy,
+            policy_outcome: "retained".to_owned(),
+            ..auto_lifecycle::DecisionHistoryEntry::default()
+        };
+        let (label, warn) = format_jev_compact_status(&det);
+        assert!(!label.contains("0%"), "must never display 0%: {label}");
+        assert!(label.contains("Deterministic"));
+        assert!(!warn);
+
+        let retained = auto_lifecycle::DecisionHistoryEntry {
+            confidence: 0.57,
+            jev_confidence: Some(0.57),
+            confidence_kind: "checkpoint-situation".to_owned(),
+            applied_threshold: Some(0.70),
+            decision_authority: auto_lifecycle::DecisionAuthority::DeterministicPolicy,
+            policy_outcome: "retained".to_owned(),
+            ..auto_lifecycle::DecisionHistoryEntry::default()
+        };
+        let (label2, _) = format_jev_compact_status(&retained);
+        assert_eq!(label2, "Retained · 57% / 70%");
     }
 }

@@ -803,18 +803,27 @@ fn matrix_goshdos_structured_tool_submission_forces_hardening_despite_17_percent
             ("TYPESAFE_API_KEY", "ts-matrix-123456"),
         ],
     );
-    assert!(ok, "audit -> hardening run failed:\nstderr:\n{err}");
+    // In 2.3.3, an incomplete hardening phase with a prose-only stagnant executor
+    // NEVER silently returns to an idle Ready prompt: it autonomously continues
+    // and then enters an explicit Paused state (preserving prePausePhase=hardening,
+    // activeProfile=hardening, and all confirmed findings).
+    assert!(
+        !ok,
+        "non-interactive run must report non-zero when hardening pauses explicitly without completing:\nstderr:\n{err}"
+    );
     assert!(
         jev_saw_findings.load(Ordering::SeqCst),
         "Jev checkpoint request MUST include structured audit finding evidence"
     );
     assert!(
-        hardening_turns.load(Ordering::SeqCst) >= 1,
-        "Hardening kickoff turn must execute on wonder-hardening"
+        hardening_turns.load(Ordering::SeqCst) >= 2,
+        "Hardening kickoff + autonomous continuation turns must execute on wonder-hardening"
     );
 
     let st = sb.read_auto_state();
-    assert_eq!(st["phase"].as_str(), Some("hardening"));
+    assert_eq!(st["phase"].as_str(), Some("paused"));
+    assert_eq!(st["prePausePhase"].as_str(), Some("hardening"));
+    assert_eq!(st["paused"].as_bool(), Some(true));
     assert_eq!(st["activeProfile"].as_str(), Some("hardening"));
     // Findings survived FreshSession rotation into hardening!
     let findings = st["auditFindings"].as_array().expect("auditFindings array");
@@ -1761,6 +1770,8 @@ fn matrix_verified_hardening_gate_blocks_premature_completion_then_returns_to_su
     .unwrap();
 
     // Step 0: Attempt to declare hardening complete while F-01 is still open -> REJECTED!
+    // In 2.3.3, an incomplete hardening phase with a stagnant executor explicitly pauses
+    // (never silently exiting 0 into an idle Ready state and never leaving hardening).
     let (ok0, _o0, e0) = sb.run_cli(
         &[
             "run",
@@ -1775,14 +1786,30 @@ fn matrix_verified_hardening_gate_blocks_premature_completion_then_returns_to_su
             ("TYPESAFE_API_KEY", "ts-matrix-123456"),
         ],
     );
-    assert!(ok0, "step 0 failed: {e0}");
+    assert!(
+        !ok0,
+        "step 0 should pause explicitly while F-01 is open: {e0}"
+    );
+    let st0 = sb.read_auto_state();
+    assert_eq!(st0["phase"].as_str(), Some("paused"));
+    assert_eq!(st0["prePausePhase"].as_str(), Some("hardening"));
     assert_eq!(
-        sb.read_auto_state()["phase"].as_str(),
+        st0["activeProfile"].as_str(),
         Some("hardening"),
         "MUST NOT leave Hardening while F-01 is unresolved"
     );
 
-    // Step 1: Mark F-01 resolved WITHOUT running any verifying check -> STILL blocked in Hardening!
+    // Resume hardening before Step 1.
+    let (res1_ok, _, res1_err) = sb.run_cli(
+        &["auto", "resume"],
+        &[
+            ("OMNIROUTE_API_KEY", "sk-omni-matrix-123456"),
+            ("TYPESAFE_API_KEY", "ts-matrix-123456"),
+        ],
+    );
+    assert!(res1_ok, "resume before step 1 failed: {res1_err}");
+
+    // Step 1: Mark F-01 resolved WITHOUT running any verifying check -> STILL blocked from Implementation!
     phase_step.store(1, Ordering::SeqCst);
     let (ok1, _o1, e1) = sb.run_cli(
         &[
@@ -1798,12 +1825,28 @@ fn matrix_verified_hardening_gate_blocks_premature_completion_then_returns_to_su
             ("TYPESAFE_API_KEY", "ts-matrix-123456"),
         ],
     );
-    assert!(ok1, "step 1 failed: {e1}");
+    assert!(
+        !ok1,
+        "step 1 should pause explicitly while fresh verification check is missing: {e1}"
+    );
+    let st1 = sb.read_auto_state();
+    assert_eq!(st1["phase"].as_str(), Some("paused"));
+    assert_eq!(st1["prePausePhase"].as_str(), Some("hardening"));
     assert_eq!(
-        sb.read_auto_state()["phase"].as_str(),
+        st1["activeProfile"].as_str(),
         Some("hardening"),
         "MUST NOT resume feature development before fresh verification check passes"
     );
+
+    // Resume hardening before Step 2.
+    let (res2_ok, _, res2_err) = sb.run_cli(
+        &["auto", "resume"],
+        &[
+            ("OMNIROUTE_API_KEY", "sk-omni-matrix-123456"),
+            ("TYPESAFE_API_KEY", "ts-matrix-123456"),
+        ],
+    );
+    assert!(res2_ok, "resume before step 2 failed: {res2_err}");
 
     // Step 2: Run fresh passing verifying command -> cleanly returns to Implementation (`sustained`)!
     phase_step.store(2, Ordering::SeqCst);

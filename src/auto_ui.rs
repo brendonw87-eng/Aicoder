@@ -123,6 +123,8 @@ pub enum CommandOutcome {
     SubmitAuditResult(String),
     /// Approve and apply pending Assisted Auto transition (may summarize/rotate).
     ApprovePending,
+    /// Resume Auto Mode with full runtime handles (supports 2.3.2 recovery & incomplete hardening continuation).
+    ResumeAuto,
 }
 
 // ---------------------------------------------------------------------------
@@ -2998,13 +3000,12 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
             )
         }
         "resume" => {
-            let has_pending = session.auto.state_snapshot().pending_transition.is_some();
-            session.auto.resume();
-            session.auto.sync_session_label(&session.runtime);
-            if has_pending {
+            if session.auto.state_snapshot().pending_transition.is_some() {
+                session.auto.resume();
+                session.auto.sync_session_label(&session.runtime);
                 CommandOutcome::ApprovePending
             } else {
-                CommandOutcome::Message("Auto Mode resumed.".to_owned())
+                CommandOutcome::ResumeAuto
             }
         }
         "approve" => CommandOutcome::ApprovePending,
@@ -3086,9 +3087,14 @@ fn dispatch_audit_subcommand(session: &PreparedSession, args: &str) -> CommandOu
         }
         "status" => {
             let st = session.auto.state_snapshot();
+            let phase_display = match (st.phase, st.pre_pause_phase) {
+                (LifecyclePhase::Paused, Some(prev)) => {
+                    format!("Paused (from {})", prev.title())
+                }
+                _ => st.phase.title().to_owned(),
+            };
             let mut lines = vec![format!(
-                "Audit status: phase={} · audits in task={} · open findings={} (blocking={})",
-                st.phase.title(),
+                "Audit status: phase={phase_display} · audits in task={} · open findings={} (blocking={})",
                 st.audits_in_task,
                 st.open_audit_findings_count(),
                 st.open_blocking_findings_count()
@@ -3865,15 +3871,33 @@ fn dispatch_override_subcommand(session: &PreparedSession, args: &str) -> Comman
     }
 }
 
+fn format_role_cost(cost_usd: f64, is_subscription: bool) -> String {
+    if is_subscription && cost_usd <= 0.0 {
+        "subscription".to_owned()
+    } else if is_subscription {
+        format!("${cost_usd:.4} + subscription")
+    } else {
+        format!("${cost_usd:.4}")
+    }
+}
+
 pub fn format_status(session: &PreparedSession) -> String {
     let ov = session
         .auto
         .overview(&session.runtime, &session.advisor, session.ralph.as_ref());
+    let mode_state = if !ov.mode.is_active() {
+        "inactive — Manual Mode"
+    } else if ov.paused {
+        "PAUSED"
+    } else {
+        "active"
+    };
     let mut lines = vec![
         format!(
-            "Auto Mode: {} ({})",
+            "Auto Mode: {} ({}, source={})",
             ov.mode.title(),
-            if ov.paused { "PAUSED" } else { "active" }
+            mode_state,
+            ov.mode_source
         ),
         format!("Lifecycle phase: {}", ov.phase.title()),
         format!(
@@ -3898,25 +3922,72 @@ pub fn format_status(session: &PreparedSession) -> String {
         format!("Decision engine: {}", ov.decision_engine),
         format!("Context summarizer: {}", ov.summarizer),
         format!(
-            "Counters: decisions={}/{} task/sess · summarizations={} · rotations={} · audits={} (open findings={}) · hardening={} · escalations={} · archived sessions={}",
+            "Counters: decisions task {}/{} · session {}/{} · summarizations={} · rotations={} · audits={} (open findings={}, blocking={}, suspected={}) · hardening cycles={} (continuation turns={}) · escalations={} · archived sessions={}",
             ov.decisions_task,
+            ov.settings.decision.max_decisions_per_task,
             ov.decisions_session,
+            ov.settings.decision.max_decisions_per_session,
             ov.summarizations_task,
             ov.context_rotations,
             ov.audits_completed,
             ov.open_audit_findings,
+            ov.blocking_audit_findings,
+            ov.suspected_audit_findings,
             ov.hardening_cycles,
+            ov.hardening_continuation_turns,
             ov.escalations,
             ov.archived_sessions_count
         ),
-        format!(
-            "Metered orchestration spend: total=${:.5} (Jev=${:.5}, summarizer=${:.5})",
-            ov.total_metered_cost_usd, ov.decision_cost_usd, ov.summarizer_cost_usd
-        ),
-        format!("Next checkpoint: {}", ov.next_checkpoint),
     ];
+    let (sess_tokens, sess_cost_usd, sess_unknown_cost) =
+        session.runtime.agent().session_usage_totals();
+    lines.push(format!(
+        "Task metered expenditure (known total): ${:.5} (executor={}, advisor={}, arbitrator={}, Jev=${:.5}, summarizer=${:.5}; audits=${:.4}, specialist=${:.4})",
+        ov.total_metered_cost_usd,
+        format_role_cost(ov.executor_cost_usd, ov.executor_is_subscription),
+        format_role_cost(ov.advisor_cost_usd, ov.advisor_is_subscription),
+        format_role_cost(ov.arbitrator_cost_usd, ov.arbitrator_is_subscription),
+        ov.decision_cost_usd,
+        ov.summarizer_cost_usd,
+        ov.audits_cost_usd,
+        ov.specialist_cost_usd,
+    ));
+    let unknown_note = if sess_unknown_cost {
+        " (some provider replies omitted cost metadata)"
+    } else {
+        ""
+    };
+    lines.push(format!(
+        "Current session usage: cumulative tokens={} · metered session spend=${:.5}{unknown_note}",
+        sess_tokens, sess_cost_usd
+    ));
+    if ov.active_background_jobs > 0 || ov.completed_background_jobs > 0 {
+        let jobs = session.background.snapshot_records();
+        let active_labels: Vec<String> = jobs
+            .iter()
+            .filter(|j| j.status.is_active())
+            .map(|j| {
+                let el =
+                    crate::activity::format_elapsed_ms(j.elapsed_ms(crate::activity::now_ms()));
+                format!("{} ({}, {})", j.display_label(), j.status.as_str(), el)
+            })
+            .collect();
+        let running_desc = if active_labels.is_empty() {
+            "none".to_owned()
+        } else {
+            active_labels.join("; ")
+        };
+        lines.push(format!(
+            "Background verification jobs: {} running, {} completed [{}]",
+            ov.active_background_jobs, ov.completed_background_jobs, running_desc
+        ));
+    }
+    lines.push(format!("Next checkpoint: {}", ov.next_checkpoint));
     if let Some(ref audit_status) = ov.active_audit_status {
         lines.push(format!("Active audit: {audit_status}"));
+    }
+    if let Some(ref notice) = ov.paused_verified_hardening_notice {
+        lines.push(format!("Recovery available: {notice}"));
     }
     if let Some(ref warn) = ov.inconsistent_audit_notice {
         lines.push(format!(
@@ -3927,17 +3998,18 @@ pub fn format_status(session: &PreparedSession) -> String {
         lines.push(format!("Pause reason: {reason}"));
     }
     if let Some(ref last) = ov.last_decision {
-        let thresh = last
-            .applied_threshold
-            .map(|t| format!("/{:.0}%", t * 100.0))
-            .unwrap_or_default();
+        let conf_str = last.format_confidence();
+        let jev_rec = if last.jev_recommendation.is_empty() {
+            String::new()
+        } else {
+            format!(", jev_rec={}", last.jev_recommendation)
+        };
         lines.push(format!(
-            "Last decision #{}: {} -> {} ({:.0}%{} {}, authority={}, {})",
+            "Last decision #{}: {} -> {} ({} {}, authority={}, outcome={}{jev_rec})",
             last.id,
             last.from_phase,
             last.to_phase,
-            last.confidence * 100.0,
-            thresh,
+            conf_str,
             if last.confidence_kind.is_empty() {
                 "conf"
             } else {
@@ -3958,6 +4030,283 @@ pub fn format_status(session: &PreparedSession) -> String {
     lines.join("\n")
 }
 
+/// Truthful external CLI status formatter for `goshcoder auto status`.
+///
+/// Distinguishes live running sessions (via [`crate::auto_lifecycle::LiveSessionSnapshot`])
+/// from persisted workspace state and global configured defaults, and NEVER
+/// prints global Manual defaults as though they were an active Full Auto team.
+pub fn format_external_status(
+    session: &PreparedSession,
+    live: Option<&crate::auto_lifecycle::LiveSessionSnapshot>,
+    read_only_ralph: Option<&str>,
+) -> String {
+    let now_ms = crate::activity::now_ms();
+    if let Some(snap) = live
+        && snap.is_live(now_ms)
+    {
+        let age =
+            crate::activity::format_age_ms(now_ms.saturating_sub(snap.updated_at_ms).max(0) as u64);
+        let state_word = if snap.paused { "PAUSED" } else { "active" };
+        let mut lines = vec![
+            format!(
+                "Status source: LIVE session (pid={}, updated {age}, mode_source={})",
+                snap.pid, snap.mode_source
+            ),
+            format!("Auto Mode: {} ({state_word})", snap.effective_mode),
+            format!("Lifecycle phase: {}", snap.phase),
+            format!(
+                "Active profile: {}",
+                if snap.active_profile.is_empty() {
+                    "none"
+                } else {
+                    &snap.active_profile
+                }
+            ),
+            format!("Executor: {}", snap.executor),
+            format!("Advisor: {}", snap.advisor),
+            format!("Arbitrator: {}", snap.arbitrator),
+            format!("Decision engine: {}", snap.decision_engine),
+            format!("Context summarizer: {}", snap.summarizer),
+            format!("Ralph: {}", snap.ralph_summary),
+        ];
+        if !snap.roles.is_empty() {
+            lines.push("Live engineering team activity:".to_owned());
+            for r in &snap.roles {
+                let elapsed = r
+                    .started_at_ms
+                    .map(|s| {
+                        format!(
+                            " · {}",
+                            crate::activity::format_elapsed_ms(
+                                now_ms.saturating_sub(s).max(0) as u64
+                            )
+                        )
+                    })
+                    .unwrap_or_default();
+                let reasoning = if r.reasoning.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", r.reasoning.to_ascii_uppercase())
+                };
+                lines.push(format!(
+                    "  {:<16} {}{} — {} ({}{elapsed})",
+                    r.role, r.model, reasoning, r.detail, r.state
+                ));
+            }
+        }
+        if !snap.background_jobs.is_empty() {
+            let running = snap
+                .background_jobs
+                .iter()
+                .filter(|j| j.status.is_active())
+                .count();
+            let done = snap.background_jobs.len().saturating_sub(running);
+            lines.push(format!(
+                "Background verification jobs: {running} running, {done} completed"
+            ));
+            for j in &snap.background_jobs {
+                let el = crate::activity::format_elapsed_ms(j.elapsed_ms(now_ms));
+                lines.push(format!(
+                    "  [{}] {} — {} ({el})",
+                    j.id,
+                    j.display_label(),
+                    j.status.as_str()
+                ));
+            }
+        }
+        let acc = &snap.accounting;
+        lines.push(format!(
+            "Task metered expenditure (known total): ${:.5} (executor={}, advisor={}, arbitrator={}, Jev=${:.5}, summarizer=${:.5})",
+            acc.total_known_metered_task_usd,
+            format_role_cost(acc.executor_task_metered_usd, acc.executor_subscription_backed),
+            format_role_cost(acc.advisor_task_metered_usd, acc.advisor_subscription_backed),
+            format_role_cost(
+                acc.arbitrator_task_metered_usd,
+                acc.arbitrator_subscription_backed
+            ),
+            acc.decision_engine_task_metered_usd,
+            acc.summarizer_task_metered_usd,
+        ));
+        let ctx = acc
+            .active_context_percent
+            .map(|p| format!(" · active context {p}%"))
+            .unwrap_or_default();
+        let unk = if acc.has_unknown_costs {
+            " · unknown/unreported costs present"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "Current session usage: cumulative tokens={} · metered session spend=${:.5}{ctx}{unk}",
+            acc.session_cumulative_tokens, acc.current_session_metered_usd
+        ));
+        if let Some(ref reason) = snap.pause_reason {
+            lines.push(format!("Pause reason: {reason}"));
+        }
+        let ov = session
+            .auto
+            .overview(&session.runtime, &session.advisor, session.ralph.as_ref());
+        if let Some(ref audit_status) = ov.active_audit_status {
+            lines.push(format!("Active audit: {audit_status}"));
+        }
+        if let Some(ref notice) = ov.paused_verified_hardening_notice {
+            lines.push(format!("Recovery available: {notice}"));
+        }
+        if let Some(ref warn) = ov.inconsistent_audit_notice {
+            lines.push(format!(
+                "Audit recovery warning: {warn} (run `/auto audit recover` or `/auto audit submit <file.json>`)"
+            ));
+        }
+        if let Some(ref last) = ov.last_decision {
+            lines.push(format!(
+                "Last decision #{}: {} -> {} ({} {}, authority={}, outcome={})",
+                last.id,
+                last.from_phase,
+                last.to_phase,
+                last.format_confidence(),
+                if last.confidence_kind.is_empty() {
+                    "conf"
+                } else {
+                    &last.confidence_kind
+                },
+                last.decision_authority.as_str(),
+                last.policy_outcome
+            ));
+        }
+        return lines.join("\n");
+    }
+
+    // No live session detected: clearly separate configured defaults from persisted workspace state!
+    let ov = session
+        .auto
+        .overview(&session.runtime, &session.advisor, session.ralph.as_ref());
+    let st = session.auto.state_snapshot();
+    let persisted_ts = st
+        .history
+        .back()
+        .map(|h| h.timestamp_ms)
+        .unwrap_or(0)
+        .max(st.last_decision_at_ms)
+        .max(st.task_started_at_ms);
+    let persisted_age = if persisted_ts >= 946_684_800_000 {
+        crate::activity::format_age_ms(now_ms.saturating_sub(persisted_ts).max(0) as u64)
+    } else if persisted_ts > 0 {
+        "recorded timestamp".to_owned()
+    } else {
+        "never persisted".to_owned()
+    };
+    let stale_live_note = live
+        .map(|s| format!("; last live heartbeat pid={} is no longer active", s.pid))
+        .unwrap_or_default();
+    let mut lines = vec![
+        format!(
+            "Status source: PERSISTED workspace state & configured defaults (no live TUI session active; persisted updated {persisted_age}{stale_live_note})"
+        ),
+        format!(
+            "Configured default mode: {} (source={}, not an active live override)",
+            ov.mode.title(),
+            ov.mode_source
+        ),
+        format!("Persisted lifecycle phase: {}", ov.phase.title()),
+        format!(
+            "Persisted active profile: {} (configured profiles: {})",
+            if ov.active_profile.is_empty() {
+                "none"
+            } else {
+                &ov.active_profile
+            },
+            ov.settings.profiles.len()
+        ),
+    ];
+    if let Some(prof) = ov.settings.profiles.get(&ov.active_profile) {
+        let adv_str = if prof.advisor_enabled {
+            prof.advisor
+                .as_ref()
+                .map(|t| t.reference())
+                .unwrap_or_else(|| "unconfigured".to_owned())
+        } else {
+            "off".to_owned()
+        };
+        let arb_str = if prof.arbitrator_enabled {
+            prof.arbitrator
+                .as_ref()
+                .map(|t| t.reference())
+                .unwrap_or_else(|| "unconfigured".to_owned())
+        } else {
+            "off".to_owned()
+        };
+        lines.push(format!(
+            "Persisted profile team (`{}`): executor={} · advisor={} · arbitrator={}",
+            prof.name,
+            prof.executor.reference(),
+            adv_str,
+            arb_str
+        ));
+    } else {
+        lines.push(format!(
+            "Configured default bindings (inactive): executor={} · advisor={} · arbitrator={}",
+            ov.active_executor, ov.active_advisor, ov.active_arbitrator
+        ));
+    }
+    lines.push(format!(
+        "Ralph (workspace .ralph/): {}",
+        read_only_ralph.unwrap_or(&ov.ralph_summary)
+    ));
+    lines.push(format!("Decision engine: {}", ov.decision_engine));
+    lines.push(format!("Context summarizer: {}", ov.summarizer));
+    lines.push(format!(
+        "Counters: decisions task {}/{} · session {}/{} · audits={} (open findings={}, blocking={}) · hardening cycles={}",
+        ov.decisions_task,
+        ov.settings.decision.max_decisions_per_task,
+        ov.decisions_session,
+        ov.settings.decision.max_decisions_per_session,
+        ov.audits_completed,
+        ov.open_audit_findings,
+        ov.blocking_audit_findings,
+        ov.hardening_cycles,
+    ));
+    lines.push(format!(
+        "Persisted task metered expenditure (known total): ${:.5} (executor={}, advisor={}, arbitrator={}, Jev=${:.5}, summarizer=${:.5})",
+        ov.total_metered_cost_usd,
+        format_role_cost(ov.executor_cost_usd, ov.executor_is_subscription),
+        format_role_cost(ov.advisor_cost_usd, ov.advisor_is_subscription),
+        format_role_cost(ov.arbitrator_cost_usd, ov.arbitrator_is_subscription),
+        ov.decision_cost_usd,
+        ov.summarizer_cost_usd,
+    ));
+    if let Some(ref audit_status) = ov.active_audit_status {
+        lines.push(format!("Active audit: {audit_status}"));
+    }
+    if let Some(ref notice) = ov.paused_verified_hardening_notice {
+        lines.push(format!("Recovery available: {notice}"));
+    }
+    if let Some(ref warn) = ov.inconsistent_audit_notice {
+        lines.push(format!(
+            "Audit recovery warning: {warn} (run `/auto audit recover` or `/auto audit submit <file.json>`)"
+        ));
+    }
+    if let Some(ref reason) = ov.pause_reason {
+        lines.push(format!("Pause reason: {reason}"));
+    }
+    if let Some(ref last) = ov.last_decision {
+        lines.push(format!(
+            "Last decision #{}: {} -> {} ({} {}, authority={}, outcome={})",
+            last.id,
+            last.from_phase,
+            last.to_phase,
+            last.format_confidence(),
+            if last.confidence_kind.is_empty() {
+                "conf"
+            } else {
+                &last.confidence_kind
+            },
+            last.decision_authority.as_str(),
+            last.policy_outcome
+        ));
+    }
+    lines.join("\n")
+}
+
 pub fn format_history(session: &PreparedSession, limit: usize) -> String {
     let entries = session.auto.history();
     if entries.is_empty() {
@@ -3969,18 +4318,13 @@ pub fn format_history(session: &PreparedSession, limit: usize) -> String {
         entries.len()
     )];
     for e in entries.iter().rev().take(limit) {
-        let thresh = e
-            .applied_threshold
-            .map(|t| format!("/{:.0}%", t * 100.0))
-            .unwrap_or_default();
         lines.push(format!(
-            "  #{:<3} [{:<16}] {:<22} L{} conf={:>3.0}%{}  {}->{}  prof={}->{}  ctx={}  [{} | {}]",
+            "  #{:<3} [{:<16}] {:<22} L{} conf={:<11}  {}->{}  prof={}->{}  ctx={}  [{} | {}]",
             e.id,
             e.trigger,
             e.category,
             e.complexity,
-            e.confidence * 100.0,
-            thresh,
+            e.format_confidence(),
             e.from_phase,
             e.to_phase,
             if e.from_profile.is_empty() {
@@ -4007,6 +4351,10 @@ pub fn format_dry_run_report(prompt: &str, plan: &OrchestrationPlan) -> String {
         .applied_threshold
         .map(|t| format!(", threshold={:.0}%", t * 100.0))
         .unwrap_or_default();
+    let conf_display = match plan.effective_jev_confidence() {
+        Some(c) => format!("{:.0}%", c * 100.0),
+        None => "unavailable".to_owned(),
+    };
     let mut lines = vec![
         "Auto Mode Dry-Run Evaluation (non-executing — no state modified):".to_owned(),
         format!(
@@ -4020,10 +4368,8 @@ pub fn format_dry_run_report(prompt: &str, plan: &OrchestrationPlan) -> String {
             plan.risk.as_str()
         ),
         format!(
-            "  Confidence ({}): overall={:.0}%{} (category={:.0}%, complexity={:.0}%)",
+            "  Confidence ({}): overall={conf_display}{thresh} (category={:.0}%, complexity={:.0}%)",
             plan.confidence_kind,
-            plan.overall_confidence * 100.0,
-            thresh,
             plan.category_confidence * 100.0,
             plan.complexity_confidence * 100.0
         ),
@@ -4158,21 +4504,25 @@ pub fn sidebar_lines(overview: &AutoOverview) -> Vec<SidebarLine> {
     }
     if let Some(ref last) = overview.last_decision {
         lines.push(SidebarLine::meta(format!(
-            "last: {} ({:.0}%)",
+            "last: {} ({})",
             last.policy_outcome,
-            last.confidence * 100.0
+            last.format_confidence()
         )));
     }
     if overview.audits_completed > 0 || overview.open_audit_findings > 0 {
         lines.push(SidebarLine::meta(format!(
-            "audits: {} · findings: {}",
-            overview.audits_completed, overview.open_audit_findings
+            "audits: {} · findings: {} ({} blocking)",
+            overview.audits_completed,
+            overview.open_audit_findings,
+            overview.blocking_audit_findings
         )));
     }
     if let Some(ref status) = overview.active_audit_status {
         lines.push(SidebarLine::meta(format!("audit: {status}")));
     }
-    if overview.inconsistent_audit_notice.is_some() {
+    if overview.paused_verified_hardening_notice.is_some() {
+        lines.push(SidebarLine::accent("recovery: /auto resume".to_owned()));
+    } else if overview.inconsistent_audit_notice.is_some() {
         lines.push(SidebarLine::accent(
             "recovery: /auto audit recover".to_owned(),
         ));
@@ -4209,7 +4559,7 @@ const AUTO_HELP: &str = r#"Auto Mode commands:
   /auto explain [id]          Explain a structured decision from probabilities and policy
   /auto test [prompt]         Test Jev & summarizer connectivity, or dry-run a task prompt
   /auto shadow [n]            Shadow-evaluate historical session prompts without executing
-  /auto pause | resume        Pause or resume automatic transitions
+  /auto pause | resume        Pause or resume automatic transitions (also recovers 2.3.2 verified hardening)
   /auto approve | reject      Approve or reject a pending Assisted Auto recommendation
   /auto override <p|phase:X|clear>
                               Pin explicit user profile/phase override over Jev
@@ -4229,6 +4579,7 @@ mod tests {
         let mut ov = AutoOverview {
             settings: AutoSettings::default(),
             mode: OperatingMode::Manual,
+            mode_source: "global-config".to_owned(),
             phase: LifecyclePhase::Idle,
             paused: false,
             pause_reason: None,
@@ -4246,16 +4597,32 @@ mod tests {
             context_rotations: 0,
             audits_completed: 0,
             open_audit_findings: 0,
+            blocking_audit_findings: 0,
+            suspected_audit_findings: 0,
             active_audit_status: None,
             inconsistent_audit_notice: None,
+            paused_verified_hardening_notice: None,
             hardening_cycles: 0,
+            hardening_continuation_turns: 0,
+            hardening_resolution_submitted: false,
+            hardening_advisor_reviewed: false,
             escalations: 0,
             decisions_task: 0,
             decisions_session: 0,
             summarizations_task: 0,
             total_metered_cost_usd: 0.0,
+            executor_cost_usd: 0.0,
+            advisor_cost_usd: 0.0,
+            arbitrator_cost_usd: 0.0,
+            audits_cost_usd: 0.0,
+            specialist_cost_usd: 0.0,
             decision_cost_usd: 0.0,
             summarizer_cost_usd: 0.0,
+            executor_is_subscription: false,
+            advisor_is_subscription: false,
+            arbitrator_is_subscription: false,
+            active_background_jobs: 0,
+            completed_background_jobs: 0,
             next_checkpoint: "none".to_owned(),
             user_override_profile: None,
             user_override_phase: None,
@@ -4369,7 +4736,7 @@ mod tests {
         ));
         assert!(matches!(
             dispatch_command(&prepared, "resume", true),
-            CommandOutcome::Message(_)
+            CommandOutcome::ResumeAuto
         ));
         assert!(matches!(
             dispatch_command(&prepared, "off", true),

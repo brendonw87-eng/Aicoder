@@ -198,6 +198,21 @@ pub fn compact_with_precomputed_summary(
     })
 }
 
+/// Returns true when automatic threshold compaction would run on `agent`.
+pub fn needs_auto_compact(agent: &agent::Agent) -> bool {
+    let state = agent.state();
+    if crate::agents::is_agent_api(&state.model.api) {
+        return false;
+    }
+    let context_window = state.model.context_window;
+    if context_window == 0 || cut_index(&state.messages, context_window) == 0 {
+        return false;
+    }
+    let used = measured_context_tokens(&state.messages);
+    let reserve = (context_window / 5).clamp(2_048, 16_384);
+    used > context_window.saturating_sub(reserve)
+}
+
 /// Runs compaction only once context use approaches the selected model's limit.
 ///
 /// Usable before a prompt and, from an [`agent::PrepareNextTurn`] hook,

@@ -1389,10 +1389,11 @@ pub(crate) fn parse_acp_quota(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(default_label);
-        let resets_at = ["resetsAt", "resets_at", "resetAt", "resetsAtMs"]
+        let reset_val = ["resetsAt", "resets_at", "resetAt", "resetsAtMs"]
             .into_iter()
-            .find_map(|k| obj.get(k))
-            .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+            .find_map(|k| obj.get(k));
+        let resets_at = reset_val.and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+        let resets_at_ms = reset_val.and_then(AllowanceSnapshot::parse_reset_ms);
         let status = obj
             .get("status")
             .and_then(Value::as_str)
@@ -1413,12 +1414,10 @@ pub(crate) fn parse_acp_quota(
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite())
         {
-            return Some(AllowanceWindow::from_used_percent(
-                label,
-                used,
-                resets_at,
-                rate_limited,
-            ));
+            return Some(
+                AllowanceWindow::from_used_percent(label, used, resets_at, rate_limited)
+                    .with_resets_at_ms(resets_at_ms),
+            );
         }
         if let Some(rem) = obj
             .get("remainingPercent")
@@ -1426,12 +1425,10 @@ pub(crate) fn parse_acp_quota(
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite())
         {
-            return Some(AllowanceWindow::from_remaining_percent(
-                label,
-                rem,
-                resets_at,
-                rate_limited,
-            ));
+            return Some(
+                AllowanceWindow::from_remaining_percent(label, rem, resets_at, rate_limited)
+                    .with_resets_at_ms(resets_at_ms),
+            );
         }
         if let Some(util) = obj
             .get("utilization")
@@ -1439,12 +1436,10 @@ pub(crate) fn parse_acp_quota(
             .filter(|v| v.is_finite())
         {
             let pct = if util <= 1.0 { util * 100.0 } else { util };
-            return Some(AllowanceWindow::from_used_percent(
-                label,
-                pct,
-                resets_at,
-                rate_limited,
-            ));
+            return Some(
+                AllowanceWindow::from_used_percent(label, pct, resets_at, rate_limited)
+                    .with_resets_at_ms(resets_at_ms),
+            );
         }
         if rate_limited || resets_at.is_some() {
             return Some(AllowanceWindow {
@@ -1452,6 +1447,7 @@ pub(crate) fn parse_acp_quota(
                 used_percent: None,
                 remaining_percent: None,
                 resets_at,
+                resets_at_ms,
                 rate_limited,
             });
         }

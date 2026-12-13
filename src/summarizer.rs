@@ -355,8 +355,8 @@ impl NarrativeSummary {
 }
 
 /// Complete versioned structured engineering handover (Section 13).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct HandoverV1 {
     pub schema_version: u32,
     pub handover_id: String,

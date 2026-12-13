@@ -228,6 +228,14 @@ impl LoopStatus {
             Self::Completed => "✓",
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+        }
+    }
 }
 
 /// A persisted loop record. `task_file` is relative to the workspace root.

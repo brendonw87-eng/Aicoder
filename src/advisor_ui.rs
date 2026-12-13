@@ -4222,12 +4222,15 @@ pub fn arbitration_report(record: &ArbitrationRecord) -> String {
 // The sidebar and the transcript
 
 /// Formats one officially reported allowance or rate-limit window without
-/// fabricating missing percentages or reset times.
+/// fabricating missing percentages or reset times. Computes live countdowns
+/// from `resets_at_ms` relative to `now_ms` so reset timers never freeze.
 fn format_allowance_window(
     window: &agents::AllowanceWindow,
+    kind: agents::AllowanceKind,
     prefix: Option<&str>,
     include_label: bool,
-    stale: bool,
+    stale_age: Option<&str>,
+    now_ms: i64,
 ) -> String {
     let mut parts = Vec::new();
     let head = if include_label && !window.label.is_empty() {
@@ -4237,10 +4240,19 @@ fn format_allowance_window(
     } else {
         String::new()
     };
+    let reset_passed = window.reset_has_passed(now_ms);
     let metric = if window.rate_limited {
-        match window.remaining_percent {
-            Some(rem) if rem > 0.5 => format!("rate limited ({rem:.0}% left)"),
-            _ => "rate limited".to_owned(),
+        let is_sub_exhausted = kind == agents::AllowanceKind::Reported
+            && window.remaining_percent.is_some_and(|r| r <= 0.5);
+        if reset_passed {
+            "previous limit window elapsed (unverified)".to_owned()
+        } else if is_sub_exhausted {
+            "subscription allowance exhausted".to_owned()
+        } else {
+            match window.remaining_percent {
+                Some(rem) if rem > 0.5 => format!("rate limited ({rem:.0}% left)"),
+                _ => "rate limited (throttled)".to_owned(),
+            }
         }
     } else if let Some(rem) = window.remaining_percent {
         format!("{rem:.0}% left")
@@ -4254,17 +4266,27 @@ fn format_allowance_window(
     } else {
         parts.push(format!("{head} {metric}"));
     }
-    if let Some(reset) = window.resets_at.as_deref().filter(|s| !s.is_empty()) {
+    if !reset_passed && let Some(reset) = window.resets_display(now_ms) {
         if window.rate_limited || window.remaining_percent.is_none() {
             parts.push(format!("resets {reset}"));
         } else {
-            parts.push(reset.to_owned());
+            parts.push(reset);
         }
     }
-    if stale {
-        parts.push("stale".to_owned());
+    if let Some(age) = stale_age {
+        parts.push(format!("stale {age}"));
     }
     parts.join(" · ")
+}
+
+fn format_stale_age(snapshot: &agents::AllowanceSnapshot, now_ms: i64) -> Option<String> {
+    if !snapshot.is_stale(now_ms) {
+        return None;
+    }
+    match snapshot.age_ms(now_ms) {
+        Some(ms) if ms >= 60_000 => Some(crate::activity::format_age_ms(ms)),
+        _ => Some("cached".to_owned()),
+    }
 }
 
 /// Renders compact sidebar lines for an officially reported allowance or
@@ -4289,7 +4311,7 @@ pub fn allowance_lines(
             Vec::new()
         };
     }
-    let stale = snapshot.is_stale(now_ms);
+    let stale_age = format_stale_age(snapshot, now_ms);
     let prefix = match snapshot.kind {
         agents::AllowanceKind::Reported => "allowance",
         agents::AllowanceKind::RateLimits => "rate limit",
@@ -4298,8 +4320,15 @@ pub fn allowance_lines(
     let mut lines = Vec::new();
     if snapshot.windows.len() == 1 {
         let w = &snapshot.windows[0];
-        let text = format_allowance_window(w, Some(prefix), false, stale);
-        if w.rate_limited {
+        let text = format_allowance_window(
+            w,
+            snapshot.kind,
+            Some(prefix),
+            false,
+            stale_age.as_deref(),
+            now_ms,
+        );
+        if w.rate_limited && !w.reset_has_passed(now_ms) && stale_age.is_none() {
             lines.push(SidebarLine {
                 kind: SidebarKind::Active,
                 value: text,
@@ -4310,9 +4339,10 @@ pub fn allowance_lines(
     } else {
         let shown = snapshot.windows.len().min(3);
         for (idx, w) in snapshot.windows.iter().take(shown).enumerate() {
-            let mark_stale = stale && idx + 1 == shown;
-            let text = format_allowance_window(w, Some(prefix), true, mark_stale);
-            if w.rate_limited {
+            let mark_stale = (idx + 1 == shown).then_some(stale_age.as_deref()).flatten();
+            let text =
+                format_allowance_window(w, snapshot.kind, Some(prefix), true, mark_stale, now_ms);
+            if w.rate_limited && !w.reset_has_passed(now_ms) && stale_age.is_none() {
                 lines.push(SidebarLine {
                     kind: SidebarKind::Active,
                     value: text,
@@ -4340,24 +4370,33 @@ pub fn format_allowance_summary(
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| "unavailable".to_owned());
     }
-    let stale = snapshot.is_stale(now_ms);
+    let stale_age = format_stale_age(snapshot, now_ms);
     let kind_tag = match snapshot.kind {
-        agents::AllowanceKind::Reported => "reported",
-        agents::AllowanceKind::RateLimits => "rate limits",
+        agents::AllowanceKind::Reported => "reported subscription allowance",
+        agents::AllowanceKind::RateLimits => "HTTP rate limits",
         agents::AllowanceKind::Unavailable => "unavailable",
     };
     let windows = snapshot
         .windows
         .iter()
-        .map(|w| format_allowance_window(w, None, !w.label.is_empty(), false))
+        .map(|w| format_allowance_window(w, snapshot.kind, None, !w.label.is_empty(), None, now_ms))
         .collect::<Vec<_>>()
         .join("; ");
     let mut out = format!("{windows} ({kind_tag}");
     if let Some(plan) = snapshot.plan_label.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!(", {plan}"));
     }
-    if stale {
-        out.push_str(", stale");
+    if let Some(age) = stale_age {
+        out.push_str(&format!(
+            ", stale {age} — cached report, may not reflect current limit"
+        ));
+    } else if let Some(age_ms) = snapshot.age_ms(now_ms)
+        && age_ms >= 5_000
+    {
+        out.push_str(&format!(
+            ", updated {}",
+            crate::activity::format_age_ms(age_ms)
+        ));
     }
     out.push(')');
     out

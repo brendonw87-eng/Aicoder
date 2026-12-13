@@ -151,6 +151,11 @@ pub struct Invocation {
 
 /// An initialized session plus the objects whose lifetime must outlast tools.
 pub struct PreparedSession {
+    /// Unified live activity tracker shared across Executor, Advisor, Arbitrator,
+    /// Jev, Summarizer, Ralph, Lifecycle, and Background Jobs.
+    pub activity: crate::activity::ActivityTracker,
+    /// Authoritative background job registry and long-running test monitor.
+    pub background: crate::background::BackgroundJobManager,
     /// Optional Auto Mode intelligent orchestration runtime (Manual / off by default).
     pub auto: crate::auto_runtime::AutoRuntime,
     /// The model advisor: gates, the `consult_advisor` tool and the
@@ -165,6 +170,9 @@ pub struct PreparedSession {
     /// Session-owned planner integration when chat or `-planner` requested it.
     /// It also drops before the agent runtime for the same subscription reason.
     pub planner: Option<planner_runtime::PlannerRuntime>,
+    /// Event subscription tracking live tool execution and background processes.
+    /// Declared before `runtime` so it unregisters cleanly on drop.
+    _runtime_sub: agent::Subscription,
     pub runtime: SessionRuntime,
     pub workspace: Option<Workspace>,
     /// Behind a lock because `/trust` changes whether the workspace's own
@@ -210,6 +218,12 @@ impl PreparedSession {
                 .replace_threads(restored_btw_threads(&self.runtime));
             // Advisory history belongs to the session it was given in.
             self.advisor.session_changed();
+            if self.auto.is_active() {
+                self.auto.sync_session_label(&self.runtime);
+                self.sync_auto_runtime();
+                self.auto
+                    .sync_live_snapshot(&self.runtime, &self.advisor, self.ralph.as_ref());
+            }
         }
         result
     }
@@ -226,6 +240,10 @@ impl PreparedSession {
         if result.is_ok() {
             self.btw.discard_threads();
             self.advisor.session_changed();
+            if self.auto.is_active() {
+                self.auto
+                    .sync_live_snapshot(&self.runtime, &self.advisor, self.ralph.as_ref());
+            }
         }
         result
     }
@@ -306,6 +324,8 @@ impl PreparedSession {
     /// Synchronizes advisor settings/tools, Auto Mode audit/hardening tools, and
     /// extensions after any Auto Mode profile or lifecycle phase transition.
     pub fn sync_auto_runtime(&self) {
+        self.advisor
+            .set_phase_context(self.auto.state_snapshot().phase);
         self.sync_advisor();
         self.sync_auto_tools();
         let _ = self.sync_extensions();
@@ -1353,8 +1373,14 @@ pub fn prepare_session_with_advisor(
             Arc::new(move |text| notices.push(mcp::NOTICE_KIND, text)),
         )
     });
-    let auto = crate::auto_runtime::AutoRuntime::new(
+    let activity = crate::activity::ActivityTracker::new();
+    runtime.agent().set_activity_tracker(activity.clone());
+    advisor.set_activity_tracker(activity.clone());
+    let background = crate::background::BackgroundJobManager::new();
+    let project_root = resource_paths.project_root().to_path_buf();
+    let auto = crate::auto_runtime::AutoRuntime::new_with_tracking(
         agent_dir,
+        project_root,
         cwd.clone(),
         resource_paths.trust_project,
         catalog.clone(),
@@ -1362,13 +1388,165 @@ pub fn prepare_session_with_advisor(
         runtime.notice_sender(),
         runtime.custom_recorder(),
         config.auto_mode,
+        activity.clone(),
+        background.clone(),
     );
+    if let Some(bridge) = crate::agents::bridge() {
+        bridge.set_background_wait(std::time::Duration::from_secs(
+            auto.settings().background_max_wait_seconds,
+        ));
+    }
+    let _runtime_sub = {
+        let act = activity.clone();
+        let bg = background.clone();
+        let auto_ref = auto.clone();
+        let agent_ref = runtime.agent().clone();
+        runtime.agent().subscribe(move |event| {
+            use crate::activity::{ActivityState, RoleId};
+            match event.kind {
+                agent::EventKind::ToolExecutionStart => {
+                    if event.tool_name != advisor::TOOL_NAME {
+                        let (model, _, _, _) = agent_ref.model_and_streaming_meta();
+                        act.set_role(
+                            RoleId::Executor,
+                            ActivityState::ExecutingTool,
+                            crate::auto_runtime::short_model_display(&model.id),
+                            format!("Running {}", event.tool_name),
+                            Some(format!("Executing tool `{}`", event.tool_name)),
+                            None,
+                        );
+                    }
+                }
+                agent::EventKind::ToolExecutionEnd => {
+                    match crate::agents::background_of(&event.arguments, event.result.as_ref()) {
+                        crate::agents::Background::Started if !event.is_error => {
+                            let details = event.result.as_ref().and_then(|r| r.details.as_ref());
+                            let command = event
+                                .arguments
+                                .get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| {
+                                    details
+                                        .and_then(|d| d.get("command"))
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                                .unwrap_or(&event.tool_name)
+                                .to_owned();
+                            let pid = details
+                                .and_then(|d| d.get("backgroundPid"))
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok());
+                            let pgid = details
+                                .and_then(|d| d.get("backgroundPgid"))
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok());
+                            let (model, _, _, _) = agent_ref.model_and_streaming_meta();
+                            let sid = agent_ref.session_id();
+                            let phase = auto_ref.state_snapshot().phase.as_str().to_owned();
+                            let timeout = auto_ref.settings().background_max_wait_seconds;
+                            let owned = pid.is_some() || pgid.is_some();
+                            let limitation = if owned || model.provider == "muse-code" {
+                                None
+                            } else {
+                                Some(format!(
+                                    "External provider `{}` does not expose background PID or out-of-turn exit notifications.",
+                                    model.provider
+                                ))
+                            };
+                            let rec = bg.register(
+                                command,
+                                None,
+                                sid,
+                                phase,
+                                format!("{}/{}", model.provider, model.id),
+                                model.provider.clone(),
+                                pid,
+                                pgid,
+                                owned,
+                                None,
+                                Some(timeout),
+                                limitation,
+                            );
+                            if let Some(watch_target) = pid.or(pgid) {
+                                bg.watch_pid(rec.id.clone(), watch_target, pgid, rec.timeout_seconds);
+                            }
+                            act.set_role(
+                                RoleId::BackgroundJobs,
+                                ActivityState::WaitingForBackgroundProcess,
+                                rec.display_label(),
+                                if rec.status
+                                    == crate::background::BackgroundJobStatus::UnmonitoredExternal
+                                {
+                                    "External background task (unmonitored)"
+                                } else {
+                                    "Running in background"
+                                },
+                                Some(format!("Background job `{}` running", rec.display_label())),
+                                Some(rec.timeout_seconds),
+                            );
+                            auto_ref.persist_background_jobs();
+                        }
+                        crate::agents::Background::Ended { confirmed, .. } => {
+                            let command = event
+                                .arguments
+                                .get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(&event.tool_name);
+                            let output = event
+                                .result
+                                .as_ref()
+                                .map(|r| {
+                                    r.content
+                                        .iter()
+                                        .filter_map(llm::ContentBlock::plain_text)
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_default();
+                            let exit_code = if confirmed && !event.is_error {
+                                Some(0)
+                            } else {
+                                None
+                            };
+                            let _ = bg.complete_by_command(
+                                command,
+                                event.is_error,
+                                exit_code,
+                                confirmed,
+                                &output,
+                            );
+                            if bg.active_jobs().is_empty() {
+                                act.clear_role(
+                                    RoleId::BackgroundJobs,
+                                    ActivityState::Idle,
+                                    "No active background jobs",
+                                );
+                            }
+                            auto_ref.persist_background_jobs();
+                        }
+                        _ => {
+                            if event.tool_name != advisor::TOOL_NAME {
+                                act.touch_event(
+                                    RoleId::Executor,
+                                    Some(&format!("Finished {}", event.tool_name)),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })
+    };
     let prepared = PreparedSession {
+        activity,
+        background,
         auto,
         advisor,
         btw,
         ralph,
         planner,
+        _runtime_sub,
         runtime,
         workspace,
         resource_paths: Mutex::new(resource_paths),
@@ -1385,10 +1563,16 @@ pub fn prepare_session_with_advisor(
     prepared.mcp_session_start();
     if prepared.auto.is_active() {
         let st = prepared.auto.state_snapshot();
-        if !st.active_profile.is_empty()
-            && let Some(prof) = prepared.auto.settings().profiles.get(&st.active_profile)
-        {
-            let _ = prepared.advisor.apply_profile_override(prof);
+        if !st.active_profile.is_empty() {
+            if !prepared.config.model_from_flag {
+                prepared
+                    .auto
+                    .apply_active_profile(&prepared.runtime, &prepared.advisor, &|| {
+                        prepared.sync_auto_runtime()
+                    });
+            } else if let Some(prof) = prepared.auto.settings().profiles.get(&st.active_profile) {
+                let _ = prepared.advisor.apply_profile_override(prof);
+            }
         }
         if let Some(notice) = st.inconsistent_audit_notice {
             prepared
@@ -1396,8 +1580,21 @@ pub fn prepare_session_with_advisor(
                 .notice_sender()
                 .push(crate::auto_runtime::NOTICE_KIND, notice);
         }
+        if let Some(notice) = prepared.auto.paused_verified_hardening_recovery_notice() {
+            prepared
+                .runtime
+                .notice_sender()
+                .push(crate::auto_runtime::NOTICE_KIND, notice);
+        }
     }
     prepared.sync_auto_runtime();
+    if !prepared.config.no_session {
+        prepared.auto.sync_live_snapshot(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+        );
+    }
     Ok(prepared)
 }
 
@@ -1473,6 +1670,7 @@ fn advisor_prompt_applier(
 
 impl Drop for PreparedSession {
     fn drop(&mut self) {
+        self.auto.clear_live_snapshot();
         if let Some(desktop) = self.desktop.take() {
             desktop.close();
         }
