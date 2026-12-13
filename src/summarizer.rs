@@ -746,13 +746,9 @@ pub fn build_audit_stage1_prompt(
         }
         out.push('\n');
     }
-    if !auth.known_unresolved_defects.is_empty() {
-        out.push_str("## Known Unresolved Defects (Do Not Overlook)\n");
-        for defect in &auth.known_unresolved_defects {
-            out.push_str(&format!("- {defect}\n"));
-        }
-        out.push('\n');
-    }
+    // Prior audit conclusions (`known_unresolved_defects`) are intentionally
+    // withheld during Stage 1 so the independent auditor forms an unanchored
+    // assessment; prior findings are provided in Stage 2 for reconciliation.
     if !auth.advisor.unresolved_objections.is_empty() {
         out.push_str("## Mandatory Unresolved Safety / Advisory Concerns\n");
         for obj in &auth.advisor.unresolved_objections {
@@ -833,17 +829,68 @@ pub fn build_audit_stage2_prompt(
     previous_handover: &HandoverV1,
     redactor: &Redactor,
 ) -> String {
+    build_audit_stage2_prompt_with_evidence(
+        "audit-current",
+        stage1_assessment,
+        None,
+        &previous_handover.authoritative.known_unresolved_defects,
+        previous_handover,
+        redactor,
+    )
+}
+
+/// Builds the Stage-2 reconciliation prompt carrying the exact `audit_id`,
+/// preserved Stage-1 structured record (when submitted in Stage 1), prior
+/// unresolved audit findings to reconcile, and the withheld pre-audit handover.
+pub fn build_audit_stage2_prompt_with_evidence(
+    audit_id: &str,
+    stage1_assessment: &str,
+    stage1_record: Option<&crate::auto_lifecycle::AuditResultRecord>,
+    prior_unresolved_defects: &[String],
+    previous_handover: &HandoverV1,
+    redactor: &Redactor,
+) -> String {
+    let effective_audit_id = if audit_id.trim().is_empty() {
+        "audit-current"
+    } else {
+        audit_id.trim()
+    };
     let mut out = String::new();
     out.push_str("# INDEPENDENT ENGINEERING AUDIT — STAGE 2 (COMPARISON & CONFIRMATION)\n\n");
     out.push_str(
-        "Your Stage-1 independent assessment has been recorded. Below is the previous engineering team's handover narrative.\n\
-         Compare your independent findings against their claims, identify any unsupported assumptions or missed defects, and produce the final confirmed findings list.\n\n",
+        "Your Stage-1 independent assessment has been recorded. Below are the previous engineering team's handover narrative and any prior open findings for reconciliation.\n\
+         Compare your independent Stage-1 findings against prior claims and historical findings, preserve all valid confirmed defects, resolve or confirm any suspected findings, and submit the final authoritative Stage-2 structured result.\n\n",
     );
     out.push_str("## Your Recorded Stage-1 Independent Assessment\n");
-    out.push_str(&truncate_utf8(
-        &redactor.redact(stage1_assessment.trim()),
-        16 * 1024,
-    ));
+    if let Some(rec) = stage1_record {
+        out.push_str(&truncate_utf8(
+            &redactor.redact(&rec.synthesized_stage1_summary()),
+            12 * 1024,
+        ));
+        if !stage1_assessment.trim().is_empty()
+            && !rec
+                .raw_narrative_excerpt
+                .trim()
+                .eq(stage1_assessment.trim())
+        {
+            out.push_str("\n\n### Stage-1 Final Response Notes\n");
+            out.push_str(&truncate_utf8(
+                &redactor.redact(stage1_assessment.trim()),
+                8 * 1024,
+            ));
+        }
+    } else {
+        out.push_str(&truncate_utf8(
+            &redactor.redact(stage1_assessment.trim()),
+            16 * 1024,
+        ));
+    }
+    if !prior_unresolved_defects.is_empty() {
+        out.push_str("\n\n## Prior Unresolved Audit Findings (Reconcile in Stage 2)\n");
+        for defect in prior_unresolved_defects.iter().take(25) {
+            out.push_str(&format!("- {}\n", redactor.redact(defect)));
+        }
+    }
     out.push_str("\n\n## Previous Engineering Team Narrative\n");
     if let Some(narrative) = &previous_handover.narrative {
         if let Ok(pretty) = serde_json::to_string_pretty(narrative) {
@@ -854,7 +901,7 @@ pub fn build_audit_stage2_prompt(
     }
     out.push_str("\n\n");
     out.push_str(&audit_result_contract_instructions(
-        "audit-current",
+        effective_audit_id,
         2,
         previous_handover.authoritative.git_commit.trim(),
     ));

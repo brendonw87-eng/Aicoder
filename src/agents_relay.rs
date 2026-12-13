@@ -148,6 +148,7 @@ pub struct Relay {
     address: SocketAddr,
     token: String,
     sessions: Sessions,
+    local_advisor: Option<Arc<Mutex<Option<Advisor>>>>,
 }
 
 /// Keeps a session registered; dropping it lets go.
@@ -165,11 +166,30 @@ impl Drop for Registration {
 impl Relay {
     /// Starts listening on a loopback port of the system's choosing.
     pub fn start() -> std::io::Result<Arc<Self>> {
+        Self::start_inner(None)
+    }
+
+    #[cfg(test)]
+    fn start_isolated_advisor() -> std::io::Result<Arc<Self>> {
+        Self::start_inner(Some(Arc::new(Mutex::new(None))))
+    }
+
+    #[cfg(test)]
+    fn set_local_advisor(&self, advisor: Option<Advisor>) {
+        if let Some(ref slot) = self.local_advisor {
+            *lock(slot) = advisor;
+        }
+    }
+
+    fn start_inner(
+        local_advisor: Option<Arc<Mutex<Option<Advisor>>>>,
+    ) -> std::io::Result<Arc<Self>> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let relay = Arc::new(Self {
             address: listener.local_addr()?,
             token: crate::oauth::random_state(),
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            local_advisor,
         });
         let serving = Arc::clone(&relay);
         thread::spawn(move || {
@@ -242,7 +262,11 @@ impl Relay {
         }
         // A session with nobody to put a question to can still consult or submit audit results.
         let asked = lock(&self.sessions).get(&said("session")).cloned();
-        if asked.is_none() && !advises() && !has_auto_tool() {
+        let relay_advises = self
+            .local_advisor
+            .as_ref()
+            .map_or_else(advises, |slot| lock(slot).is_some());
+        if asked.is_none() && !relay_advises && !has_auto_tool() {
             return;
         }
         // What was asked and has no answer yet.
@@ -291,10 +315,14 @@ impl Relay {
                 lock(&consulting).insert(id, cancellation.clone());
                 let writer = Arc::clone(&writer);
                 let consulting = Arc::clone(&consulting);
+                let local_advisor = self.local_advisor.clone();
                 // A consultation takes as long as a model takes: not on the
                 // thread that listens.
                 thread::spawn(move || {
-                    let advisor = lock(advisor_slot()).clone();
+                    let advisor = match local_advisor {
+                        Some(ref slot) => lock(slot).clone(),
+                        None => lock(advisor_slot()).clone(),
+                    };
                     let advice = match advisor {
                         Some(advisor) => advisor(&request, &cancellation),
                         None => Advice {
@@ -888,8 +916,8 @@ mod tests {
     /// tool's result.
     #[test]
     fn a_coding_agent_consults_the_advisor_through_the_helper() {
-        let relay = Relay::start().expect("a relay");
-        set_advisor(Some(Arc::new(|request, _| Advice {
+        let relay = Relay::start_isolated_advisor().expect("a relay");
+        relay.set_local_advisor(Some(Arc::new(|request, _| Advice {
             text: format!(
                 "advice on: {}",
                 request["objective"].as_str().unwrap_or_default()
@@ -931,7 +959,7 @@ mod tests {
         );
 
         // With the advisor off nothing is asked, and that is said.
-        set_advisor(None);
+        relay.set_local_advisor(None);
         client.send(consult(4));
         let result = client.hear();
         assert_eq!(result["result"]["isError"], true);

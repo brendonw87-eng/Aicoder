@@ -153,6 +153,65 @@ impl Permissions {
     }
 }
 
+/// Truthful classification of how read-only execution is enforced during an
+/// Independent Audit for a given provider. Textual instructions alone are NEVER
+/// described as an enforced sandbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuditReadOnlyEnforcement {
+    /// Provider exposes an official enforced read-only sandbox/tool allow-list.
+    Enforced(&'static str),
+    /// Provider exposes a read-only/plan mode over ACP and GoshCoder declines
+    /// write approval prompts where routed through ACP.
+    ModeRequested(&'static str),
+    /// Provider does not enforce read-only execution from outside the agent;
+    /// GoshCoder retains the user's explicit permissions policy and discloses
+    /// the limitation honestly.
+    Unavailable(&'static str),
+}
+
+impl AuditReadOnlyEnforcement {
+    pub const fn uses_read_only_permission(self) -> bool {
+        matches!(self, Self::Enforced(_) | Self::ModeRequested(_))
+    }
+
+    pub const fn is_enforced(self) -> bool {
+        matches!(self, Self::Enforced(_))
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Enforced(desc) | Self::ModeRequested(desc) | Self::Unavailable(desc) => desc,
+        }
+    }
+}
+
+/// Returns the truthful read-only audit enforcement posture for an external
+/// coding-agent provider.
+pub fn audit_read_only_enforcement(provider: &str) -> AuditReadOnlyEnforcement {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "codex-cli" => AuditReadOnlyEnforcement::Enforced(
+            "Codex CLI official sandboxPolicy=readOnly + approvalPolicy=never",
+        ),
+        "claude-code" => AuditReadOnlyEnforcement::Enforced(
+            "Claude Code official --tools read-only allow-list + --strict-mcp-config",
+        ),
+        "muse-code" => AuditReadOnlyEnforcement::Enforced(
+            "Muse Code official :read-only permissionProfile + approvalMode=denyUnmatched",
+        ),
+        "copilot-cli" | "opencode" | "kimi-cli" | "mistral-vibe" | "devin" | "grok-cli" => {
+            AuditReadOnlyEnforcement::ModeRequested(
+                "ACP read-only/plan mode requested where offered by the agent; write approvals declined",
+            )
+        }
+        "antigravity" | "kiro-cli" => AuditReadOnlyEnforcement::Unavailable(
+            "Provider does not guarantee external read-only enforcement; retaining user's explicit permissions policy (audit prompt read-only rule is advisory only)",
+        ),
+        _ => AuditReadOnlyEnforcement::Unavailable(
+            "External read-only sandbox unavailable for this provider; retaining user's explicit permissions policy",
+        ),
+    }
+}
+
 /// What a session is opened with.
 #[derive(Clone, Debug)]
 pub struct Spec {
@@ -2750,6 +2809,9 @@ pub struct Bridge {
     advises: AtomicBool,
     /// Whether Auto Mode structured audit/hardening tools are active for coding agents.
     auto_tools: AtomicBool,
+    /// Whether Auto Mode is currently executing an Independent Audit phase so
+    /// external coding agents with official read-only enforcement run read-only.
+    audit_read_only: AtomicBool,
     advisor_helper: Mutex<Option<McpServer>>,
     windows: Windows,
     /// How long an interrupted agent is given to end its turn.
@@ -2788,6 +2850,7 @@ impl Bridge {
             told_of_mcp: Mutex::new(BTreeSet::new()),
             advises: AtomicBool::new(false),
             auto_tools: AtomicBool::new(false),
+            audit_read_only: AtomicBool::new(false),
             advisor_helper: Mutex::new(None),
             windows: Arc::default(),
             interrupt_grace: INTERRUPT_GRACE,
@@ -2924,6 +2987,13 @@ impl Bridge {
     /// `resolve_audit_findings`) should be offered to coding agents over the MCP helper.
     pub fn set_auto_tools(&self, enabled: bool) {
         self.auto_tools.store(enabled, Ordering::Release);
+    }
+
+    /// Says whether Auto Mode is currently in an Independent Audit phase so
+    /// coding agents that support official read-only enforcement use it while
+    /// preserving GoshCoder's read-only/submission MCP relay tools.
+    pub fn set_audit_read_only(&self, enabled: bool) {
+        self.audit_read_only.store(enabled, Ordering::Release);
     }
 
     /// The helper as a server to give an agent: this program started as
@@ -3134,14 +3204,18 @@ impl Bridge {
             Role::Coding
         };
         // Planner's planning phase is the one in which a plan can be
-        // submitted; nothing may be changed in it.
+        // submitted; nothing may be changed in it. Independent Audit phases
+        // likewise use official read-only enforcement where the agent supports
+        // it, while retaining the user's explicit permissions where unavailable.
         let planning = context
             .tools
             .iter()
             .any(|tool| tool.name == crate::plannotator::SUBMIT_TOOL_NAME);
+        let audit_ro = self.audit_read_only.load(Ordering::Acquire)
+            && audit_read_only_enforcement(&model.provider).uses_read_only_permission();
         let permissions = match role {
             Role::Consult => Permissions::ReadOnly,
-            Role::Coding if planning => Permissions::ReadOnly,
+            Role::Coding if planning || audit_ro => Permissions::ReadOnly,
             Role::Coding => self.permissions(),
         };
         let session_key = if options.session_id.is_empty() {
@@ -3812,8 +3886,12 @@ impl Bridge {
         };
         // With the advisor or Auto Mode structured audit/hardening tools on,
         // the GoshCoder MCP helper goes with coding turns (including read-only
-        // audits for structured result submission, never for advisor consultations).
-        let include_advisor = acts && self.advises.load(Ordering::Acquire);
+        // audits for structured result submission and read-only advisor review,
+        // never for advisor consultations and never carrying user write MCPs).
+        let audit_relay = role == Role::Coding
+            && self.auto_tools.load(Ordering::Acquire)
+            && self.audit_read_only.load(Ordering::Acquire);
+        let include_advisor = (acts || audit_relay) && self.advises.load(Ordering::Acquire);
         let include_auto_tools = role == Role::Coding && self.auto_tools.load(Ordering::Acquire);
         let advised = driver.takes_mcp_servers()
             && self
@@ -4032,9 +4110,15 @@ impl Bridge {
             text = format!("{text}\n\n{ADVISOR_NOTE}");
         }
         // An agent has no plan-submission tool: it is told to answer with
-        // the plan, which GoshCoder then puts up for review (except during internal
-        // Auto Mode audit prompts, which use their own structured audit contract).
+        // the plan, which GoshCoder then puts up for review — ONLY when
+        // Planner planning mode is actually active (never during read-only
+        // Independent Audit turns, which use their own structured contract).
+        let is_planning = context
+            .tools
+            .iter()
+            .any(|tool| tool.name == crate::plannotator::SUBMIT_TOOL_NAME);
         if role == Role::Coding
+            && is_planning
             && permissions == Permissions::ReadOnly
             && !crate::auto_lifecycle::is_internal_auto_prompt(&text)
         {

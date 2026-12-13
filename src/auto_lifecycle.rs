@@ -589,6 +589,170 @@ pub struct StructuredAuditFinding {
     pub resolution_evidence: String,
 }
 
+/// Explicit fine-grained lifecycle progression state within an active stage
+/// so runtime reconciliation, TUI, and external CLI status never conflate a
+/// finished model turn with a satisfied stage exit gate.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StageLifecycleState {
+    #[default]
+    Incomplete,
+    ResultSubmitted,
+    ResultValidated,
+    AdvisorReviewPending,
+    AdvisorRevisionRequired,
+    AdvisorReviewApproved,
+    StageCompleted,
+    TransitionPending,
+    TransitionCommitted,
+    NextStageDispatched,
+    PausedOrBlocked,
+}
+
+impl StageLifecycleState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Incomplete => "incomplete",
+            Self::ResultSubmitted => "result-submitted",
+            Self::ResultValidated => "result-validated",
+            Self::AdvisorReviewPending => "advisor-review-pending",
+            Self::AdvisorRevisionRequired => "advisor-revision-required",
+            Self::AdvisorReviewApproved => "advisor-review-approved",
+            Self::StageCompleted => "stage-completed",
+            Self::TransitionPending => "transition-pending",
+            Self::TransitionCommitted => "transition-committed",
+            Self::NextStageDispatched => "next-stage-dispatched",
+            Self::PausedOrBlocked => "paused-or-blocked",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Incomplete => "Incomplete stage",
+            Self::ResultSubmitted => "Result submitted",
+            Self::ResultValidated => "Result validated",
+            Self::AdvisorReviewPending => "Waiting for mandatory review",
+            Self::AdvisorRevisionRequired => "Advisor revision required",
+            Self::AdvisorReviewApproved => "Advisor review approved",
+            Self::StageCompleted => "Stage completed",
+            Self::TransitionPending => "Transition pending",
+            Self::TransitionCommitted => "Transition committed",
+            Self::NextStageDispatched => "Next-stage execution dispatched",
+            Self::PausedOrBlocked => "Paused or blocked",
+        }
+    }
+}
+
+/// Authoritative independent advisor approval bound to an exact audit ID,
+/// stage, result revision, content hash, consultation ID, and review purpose.
+///
+/// A general engineering `proceed` verdict NEVER satisfies a mandatory
+/// audit-specific review unless bound with concrete matching evidence.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AdvisorAuditApproval {
+    pub audit_id: String,
+    pub stage: u8,
+    pub result_revision: u32,
+    pub content_hash: String,
+    pub advisor_identity: String,
+    pub consultation_id: u64,
+    pub review_purpose: String,
+    pub verdict: String,
+    pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outstanding_objections: Vec<String>,
+}
+
+impl AdvisorAuditApproval {
+    pub fn is_approved_verdict(&self) -> bool {
+        (self.verdict.eq_ignore_ascii_case("proceed")
+            || self.verdict.eq_ignore_ascii_case("arbitrated-proceed"))
+            && self.outstanding_objections.is_empty()
+    }
+}
+
+/// Durable next-stage prompt dispatch record for crash recovery and
+/// exactly-once dispatch semantics across restarts and duplicate events.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PendingStageDispatch {
+    pub dispatch_id: String,
+    pub transition_id: String,
+    pub target_phase: LifecyclePhase,
+    pub target_profile: String,
+    pub prompt: String,
+    pub reason: String,
+    pub created_at_ms: i64,
+    pub dispatched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_at_ms: Option<i64>,
+    pub dispatch_attempts: u32,
+}
+
+/// Explicit Ralph mission status distinguishing every lifecycle state rather
+/// than collapsing suspended, uncreated, disabled, and damaged loops into `"inactive"`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RalphLifecycleStatus {
+    Active {
+        name: String,
+        iteration: u64,
+        max_iterations: u64,
+        #[serde(default)]
+        owned_by_other_session: bool,
+    },
+    Suspended {
+        name: String,
+        iteration: u64,
+        max_iterations: u64,
+    },
+    NotYetCreated,
+    DisabledByConfig,
+    MissingOrDamaged {
+        detail: String,
+    },
+}
+
+impl RalphLifecycleStatus {
+    pub fn summary_text(&self) -> String {
+        match self {
+            Self::Active {
+                name,
+                iteration,
+                max_iterations,
+                owned_by_other_session,
+            } => {
+                let limit = if *max_iterations > 0 {
+                    format!("/{max_iterations}")
+                } else {
+                    String::new()
+                };
+                if *owned_by_other_session {
+                    format!("{name} (active in prior session, iter {iteration}{limit})")
+                } else {
+                    format!("{name} (iter {iteration}{limit})")
+                }
+            }
+            Self::Suspended {
+                name,
+                iteration,
+                max_iterations,
+            } => {
+                let limit = if *max_iterations > 0 {
+                    format!("/{max_iterations}")
+                } else {
+                    String::new()
+                };
+                format!("suspended: {name} (iter {iteration}{limit})")
+            }
+            Self::NotYetCreated => "not yet created (will activate on sustained)".to_owned(),
+            Self::DisabledByConfig => "disabled by profile config".to_owned(),
+            Self::MissingOrDamaged { detail } => format!("missing/damaged ({detail})"),
+        }
+    }
+}
+
 /// Authoritative persisted record of an independent engineering audit cycle.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -619,6 +783,14 @@ pub struct AuditResultRecord {
     pub advisor_review_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisor_review_consultation_id: Option<u64>,
+    /// Deterministic SHA-256 hex digest of the validated structured audit payload
+    /// used for idempotent duplicate rejection and exact advisor review binding.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+    /// Structured advisor review approval bound to this exact audit ID, stage,
+    /// revision number, and content hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_approval: Option<AdvisorAuditApproval>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw_narrative_excerpt: String,
     pub clarification_attempts: u32,
@@ -638,6 +810,167 @@ impl AuditResultRecord {
             status: AuditCompletionStatus::InProgress,
             ..Self::default()
         }
+    }
+
+    /// Computes a deterministic SHA-256 content hash over the authoritative
+    /// structured audit findings, scope, status, and corrective requirements.
+    pub fn compute_content_hash(&self) -> String {
+        let canonical = json!({
+            "auditId": self.audit_id,
+            "stage": self.stage,
+            "sourceRevision": self.source_revision,
+            "status": self.status.as_str(),
+            "requiresHardening": self.requires_hardening,
+            "scopeReviewed": self.scope_reviewed,
+            "confirmedFindings": self.confirmed_findings.iter().map(|f| json!({
+                "findingId": f.finding_id,
+                "severity": f.severity.as_str(),
+                "summary": f.summary,
+                "affectedComponents": f.affected_components,
+                "evidence": f.evidence,
+                "requiredCorrectiveWork": f.required_corrective_work,
+                "verificationRequirements": f.verification_requirements,
+                "confirmed": f.confirmed,
+                "blocking": f.blocking,
+            })).collect::<Vec<_>>(),
+            "suspectedFindings": self.suspected_findings.iter().map(|f| json!({
+                "findingId": f.finding_id,
+                "severity": f.severity.as_str(),
+                "summary": f.summary,
+                "affectedComponents": f.affected_components,
+                "evidence": f.evidence,
+            })).collect::<Vec<_>>(),
+            "roadmapRecommendations": self.roadmap_recommendations,
+            "requiredCorrectiveWork": self.required_corrective_work,
+            "verificationRequirements": self.verification_requirements,
+        });
+        let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+        let digest = Sha256::digest(&bytes);
+        digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn effective_content_hash(&self) -> String {
+        if self.content_hash.trim().is_empty() {
+            self.compute_content_hash()
+        } else {
+            self.content_hash.clone()
+        }
+    }
+
+    /// Returns true iff this record holds an authoritative advisor approval
+    /// matching this exact audit ID, stage, revision, and content hash with
+    /// zero unresolved objections.
+    pub fn has_valid_advisor_approval(&self) -> bool {
+        if !self.advisor_review_completed || !self.outstanding_review_requirements.is_empty() {
+            return false;
+        }
+        if let Some(ref approval) = self.advisor_approval {
+            let expected_hash = self.effective_content_hash();
+            let hash_matches =
+                approval.content_hash.is_empty() || approval.content_hash == expected_hash;
+            return approval.audit_id == self.audit_id
+                && approval.stage == self.stage
+                && approval.result_revision == self.revision_number
+                && hash_matches
+                && approval.is_approved_verdict();
+        }
+        // Backward compatibility with pre-2.3.5 records that already recorded
+        // `advisor_review_completed = true` with a consultation ID.
+        self.advisor_review_consultation_id.is_some()
+    }
+
+    /// Returns true when a valid structured Stage 1 result has been submitted.
+    pub fn is_completed_stage1(&self) -> bool {
+        self.stage == 1
+            && !self.submitted_via.is_empty()
+            && matches!(
+                self.status,
+                AuditCompletionStatus::CompletedClean
+                    | AuditCompletionStatus::CompletedWithConfirmedFindings
+                    | AuditCompletionStatus::CompletedWithSuspectedFindings
+                    | AuditCompletionStatus::AwaitingReview
+            )
+    }
+
+    /// Returns true when a valid structured Stage 2 result has been submitted.
+    pub fn is_completed_stage2(&self) -> bool {
+        self.stage == 2
+            && !self.submitted_via.is_empty()
+            && matches!(
+                self.status,
+                AuditCompletionStatus::CompletedClean
+                    | AuditCompletionStatus::CompletedWithConfirmedFindings
+                    | AuditCompletionStatus::CompletedWithSuspectedFindings
+                    | AuditCompletionStatus::AwaitingReview
+            )
+    }
+
+    /// Synthesizes a structured text summary of this Stage 1 record so Stage 2
+    /// comparison retains full Stage 1 evidence even across restarts/resumes.
+    pub fn synthesized_stage1_summary(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Authoritative Stage 1 Audit Record: auditId={}, stage={}, rev={}, status={}, requiresHardening={}, submittedVia={}\n",
+            self.audit_id,
+            self.stage,
+            self.revision_number.max(1),
+            self.status.as_str(),
+            self.requires_hardening,
+            if self.submitted_via.is_empty() { "structured" } else { &self.submitted_via }
+        ));
+        if !self.scope_reviewed.is_empty() {
+            out.push_str(&format!(
+                "Scope reviewed: {}\n",
+                self.scope_reviewed.join(", ")
+            ));
+        }
+        if !self.confirmed_findings.is_empty() {
+            out.push_str(&format!(
+                "\nConfirmed findings ({}, blocking={}):\n",
+                self.confirmed_findings.len(),
+                self.open_blocking_count()
+            ));
+            for f in &self.confirmed_findings {
+                out.push_str(&format!(
+                    "- [{}] ({}{}) {}: {}\n",
+                    f.finding_id,
+                    f.severity.as_str(),
+                    if f.blocking { ", blocking" } else { "" },
+                    f.summary,
+                    f.evidence
+                ));
+            }
+        }
+        if !self.suspected_findings.is_empty() {
+            out.push_str(&format!(
+                "\nSuspected findings ({}):\n",
+                self.suspected_findings.len()
+            ));
+            for f in &self.suspected_findings {
+                out.push_str(&format!(
+                    "- [{}] ({}) {}: {}\n",
+                    f.finding_id,
+                    f.severity.as_str(),
+                    f.summary,
+                    f.evidence
+                ));
+            }
+        }
+        if let Some(ref approval) = self.advisor_approval {
+            out.push_str(&format!(
+                "\nStage 1 advisor approval: consultation #{} by {} ({}, verdict={})\n",
+                approval.consultation_id,
+                approval.advisor_identity,
+                approval.review_purpose,
+                approval.verdict
+            ));
+        }
+        if !self.raw_narrative_excerpt.trim().is_empty() {
+            out.push_str("\nStage 1 narrative excerpt:\n");
+            out.push_str(self.raw_narrative_excerpt.trim());
+            out.push('\n');
+        }
+        out
     }
 
     pub fn open_blocking_count(&self) -> usize {
@@ -1034,7 +1367,7 @@ pub fn validate_audit_result_submission(
         .map(str::to_owned)
         .unwrap_or_else(|| actual_source_revision.to_owned());
 
-    Ok(AuditResultRecord {
+    let mut record = AuditResultRecord {
         audit_id,
         stage,
         source_revision,
@@ -1079,15 +1412,47 @@ pub fn validate_audit_result_submission(
         status: effective_status,
         submitted_via: submitted_via.to_owned(),
         validation_errors: Vec::new(),
-        advisor_review_completed: prior_record.is_some_and(|p| p.advisor_review_completed),
-        advisor_review_consultation_id: prior_record.and_then(|p| p.advisor_review_consultation_id),
+        // A new or revised audit result ALWAYS invalidates any earlier advisor
+        // approval until fresh review approves this exact revision & content hash.
+        advisor_review_completed: false,
+        advisor_review_consultation_id: None,
+        content_hash: String::new(),
+        advisor_approval: None,
         raw_narrative_excerpt: prior_record
             .map(|p| p.raw_narrative_excerpt.clone())
             .unwrap_or_default(),
         clarification_attempts: prior_record.map_or(0, |p| p.clarification_attempts),
         revision_number: prior_record.map_or(1, |p| p.revision_number.saturating_add(1)),
         submitted_at_ms: now_millis(),
-    })
+    };
+    let computed_hash = record.compute_content_hash();
+    record.content_hash = computed_hash.clone();
+
+    // Idempotent duplicate submission detection: if an identical validated
+    // payload for the same (audit_id, stage, content_hash) was already recorded,
+    // preserve revision_number and any existing bound advisor approval without
+    // creating duplicate revisions or findings.
+    if let Some(prior) = prior_record
+        && prior.audit_id == record.audit_id
+        && prior.stage == record.stage
+        && !prior.submitted_via.is_empty()
+        && matches!(
+            prior.status,
+            AuditCompletionStatus::CompletedClean
+                | AuditCompletionStatus::CompletedWithConfirmedFindings
+                | AuditCompletionStatus::CompletedWithSuspectedFindings
+                | AuditCompletionStatus::AwaitingReview
+        )
+        && prior.effective_content_hash() == computed_hash
+    {
+        let mut deduped = prior.clone();
+        if deduped.content_hash.is_empty() {
+            deduped.content_hash = computed_hash;
+        }
+        return Ok(deduped);
+    }
+
+    Ok(record)
 }
 
 /// Extracts the last fenced structured JSON payload with the given fence tag
@@ -1935,6 +2300,25 @@ pub struct PersistedAutoState {
     /// interrupted auditor or restarting an audit cleanly.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub archived_audit_attempts: VecDeque<ArchivedAuditAttempt>,
+    /// Explicit fine-grained progression state within the current lifecycle phase.
+    #[serde(default)]
+    pub stage_state: StageLifecycleState,
+    /// Preserved Stage 1 validated structured audit record when advancing to Stage 2
+    /// so Stage 1 evidence and advisor approvals are never lost on transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_stage1_result: Option<AuditResultRecord>,
+    /// Durable pending next-stage dispatch for crash recovery and exactly-once dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_stage_dispatch: Option<PendingStageDispatch>,
+    /// Last committed transition ID whose next-stage execution was dispatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dispatched_transition_id: Option<String>,
+    /// Bounded queue of processed lifecycle event keys for idempotent event handling.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub processed_event_ids: VecDeque<String>,
+    /// Bound independent advisor approval for the current hardening cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardening_advisor_approval: Option<AdvisorAuditApproval>,
     pub audit_findings: Vec<AuditFinding>,
     pub archived_sessions: VecDeque<ArchivedSessionRecord>,
     pub history: VecDeque<DecisionHistoryEntry>,
@@ -2116,6 +2500,12 @@ impl Default for PersistedAutoState {
             triggered_milestone_keys: BTreeSet::new(),
             triggered_release_readiness_commits: BTreeSet::new(),
             archived_audit_attempts: VecDeque::new(),
+            stage_state: StageLifecycleState::Incomplete,
+            audit_stage1_result: None,
+            pending_stage_dispatch: None,
+            last_dispatched_transition_id: None,
+            processed_event_ids: VecDeque::new(),
+            hardening_advisor_approval: None,
             audit_findings: Vec::new(),
             archived_sessions: VecDeque::new(),
             history: VecDeque::new(),
@@ -2147,6 +2537,170 @@ impl PersistedAutoState {
             self.archived_audit_attempts.pop_front();
         }
         self.archived_audit_attempts.push_back(attempt);
+    }
+
+    /// Records a durable lifecycle event identifier for idempotent handling.
+    /// Returns `true` if the event is newly seen, or `false` if already processed.
+    pub fn record_processed_event(&mut self, event_id: &str) -> bool {
+        let key = event_id.trim();
+        if key.is_empty() {
+            return true;
+        }
+        if self
+            .processed_event_ids
+            .iter()
+            .any(|existing| existing == key)
+        {
+            return false;
+        }
+        while self.processed_event_ids.len() >= MAX_HISTORY_ENTRIES {
+            self.processed_event_ids.pop_front();
+        }
+        self.processed_event_ids.push_back(key.to_owned());
+        true
+    }
+
+    /// Detects a persisted state (including GoshCoder 2.3.4 sessions) where
+    /// Independent Audit Stage 1 already has a validated structured result on
+    /// disk while the lifecycle phase has not yet advanced to Stage 2.
+    pub fn detect_completed_stage1_recovery(&self) -> Option<String> {
+        let effective_phase = match (self.phase, self.pre_pause_phase) {
+            (LifecyclePhase::Paused | LifecyclePhase::Blocked, Some(prev)) => prev,
+            (p, _) => p,
+        };
+        if effective_phase != LifecyclePhase::IndependentAuditStage1 {
+            return None;
+        }
+        let rec = self.active_audit.as_ref()?;
+        if !rec.is_completed_stage1() {
+            return None;
+        }
+        let review_note = if rec.has_valid_advisor_approval() {
+            "mandatory advisor approval recorded; ready to advance deterministically to Stage 2"
+        } else {
+            "awaiting mandatory audit-specific advisor review before advancing deterministically to Stage 2"
+        };
+        Some(format!(
+            "Completed Stage 1 audit `{}` ({}, confirmed={}, suspected={}, blocking={}) is persisted on disk ({review_note}). Run `/auto resume` (or `goshcoder auto resume`) to advance without repeating Stage 1.",
+            rec.audit_id,
+            rec.status.as_str(),
+            rec.confirmed_findings.len(),
+            rec.suspected_findings.len(),
+            rec.open_blocking_count()
+        ))
+    }
+
+    /// Detects a persisted state where Independent Audit Stage 2 already has a
+    /// validated structured result awaiting deterministic transition to Hardening
+    /// or Sustained development.
+    pub fn detect_completed_stage2_recovery(&self) -> Option<String> {
+        let effective_phase = match (self.phase, self.pre_pause_phase) {
+            (LifecyclePhase::Paused | LifecyclePhase::Blocked, Some(prev)) => prev,
+            (p, _) => p,
+        };
+        if effective_phase != LifecyclePhase::IndependentAuditStage2 {
+            return None;
+        }
+        let rec = self.active_audit.as_ref()?;
+        if !rec.is_completed_stage2() {
+            return None;
+        }
+        let next_step = if rec.has_blocking_findings() || self.open_blocking_findings_count() > 0 {
+            "enter Hardening"
+        } else if rec.open_suspected_count() > 0 {
+            "resolve suspected findings"
+        } else {
+            "return to sustained development"
+        };
+        Some(format!(
+            "Completed Stage 2 audit `{}` ({}, confirmed={}, blocking={}) is persisted on disk and ready to {next_step}. Run `/auto resume` to advance without repeating Stage 2.",
+            rec.audit_id,
+            rec.status.as_str(),
+            rec.confirmed_findings.len(),
+            rec.open_blocking_count()
+        ))
+    }
+
+    /// Computes the accurate current [`StageLifecycleState`] from authoritative
+    /// persisted state and advisor gate signals.
+    pub fn effective_stage_state(
+        &self,
+        settings: &AutoSettings,
+        advisor_paused: bool,
+    ) -> StageLifecycleState {
+        if self.paused || self.phase.is_terminal_or_halted() || advisor_paused {
+            return StageLifecycleState::PausedOrBlocked;
+        }
+        if self.pending_transition.is_some() {
+            return StageLifecycleState::TransitionPending;
+        }
+        if let Some(ref dispatch) = self.pending_stage_dispatch
+            && dispatch.target_phase == self.phase
+            && !dispatch.dispatched
+        {
+            return StageLifecycleState::TransitionCommitted;
+        }
+        let audit_advisor_required = settings
+            .profiles
+            .get(&self.active_profile)
+            .is_some_and(|p| p.advisor_enabled);
+        match self.phase {
+            LifecyclePhase::IndependentAuditStage1 => {
+                if let Some(ref rec) = self.active_audit
+                    && rec.is_completed_stage1()
+                {
+                    if !rec.outstanding_review_requirements.is_empty() {
+                        return StageLifecycleState::AdvisorRevisionRequired;
+                    }
+                    if audit_advisor_required && !rec.has_valid_advisor_approval() {
+                        return StageLifecycleState::AdvisorReviewPending;
+                    }
+                    return StageLifecycleState::StageCompleted;
+                }
+                if self.stage_state == StageLifecycleState::NextStageDispatched {
+                    StageLifecycleState::NextStageDispatched
+                } else {
+                    StageLifecycleState::Incomplete
+                }
+            }
+            LifecyclePhase::IndependentAuditStage2 => {
+                if let Some(ref rec) = self.active_audit
+                    && rec.is_completed_stage2()
+                {
+                    if !rec.outstanding_review_requirements.is_empty() {
+                        return StageLifecycleState::AdvisorRevisionRequired;
+                    }
+                    if audit_advisor_required && !rec.has_valid_advisor_approval() {
+                        return StageLifecycleState::AdvisorReviewPending;
+                    }
+                    return StageLifecycleState::StageCompleted;
+                }
+                if self.stage_state == StageLifecycleState::NextStageDispatched {
+                    StageLifecycleState::NextStageDispatched
+                } else {
+                    StageLifecycleState::Incomplete
+                }
+            }
+            LifecyclePhase::Hardening => {
+                let open_blk = self.open_blocking_findings_count().max(
+                    self.active_audit
+                        .as_ref()
+                        .map_or(0, AuditResultRecord::open_blocking_count),
+                );
+                if open_blk == 0 && self.hardening_resolution_submitted {
+                    if audit_advisor_required && !self.hardening_advisor_reviewed {
+                        return StageLifecycleState::AdvisorReviewPending;
+                    }
+                    return StageLifecycleState::StageCompleted;
+                }
+                if self.stage_state == StageLifecycleState::NextStageDispatched {
+                    StageLifecycleState::NextStageDispatched
+                } else {
+                    StageLifecycleState::Incomplete
+                }
+            }
+            _ => self.stage_state,
+        }
     }
 
     /// Returns the most recent epoch timestamp representing completion of the
@@ -2242,6 +2796,28 @@ impl PersistedAutoState {
                 .retain(|existing| existing.audit_id != result.audit_id || existing.resolved);
         }
         for finding in &result.confirmed_findings {
+            // Also deduplicate by explicit finding_id across legacy/reconciled open
+            // findings so Stage 2 reconciliation never duplicates an existing open
+            // finding even if its persisted record omitted `auditId`.
+            if !finding.finding_id.trim().is_empty()
+                && let Some(existing) = self.audit_findings.iter_mut().find(|e| {
+                    !e.resolved
+                        && !e.finding_id.trim().is_empty()
+                        && e.finding_id.eq_ignore_ascii_case(finding.finding_id.trim())
+                })
+            {
+                existing.audit_id = result.audit_id.clone();
+                existing.severity = finding.severity.as_str().to_owned();
+                existing.summary = finding.summary.clone();
+                existing.evidence = finding.evidence.clone();
+                existing.affected_components = finding.affected_components.clone();
+                existing.required_corrective_work = finding.required_corrective_work.clone();
+                existing.verification_requirements = finding.verification_requirements.clone();
+                existing.blocking = finding.blocking;
+                existing.resolved = finding.resolved;
+                existing.resolution_evidence = finding.resolution_evidence.clone();
+                continue;
+            }
             if self.audit_findings.len() >= MAX_AUDIT_FINDINGS {
                 if let Some(idx) = self.audit_findings.iter().position(|f| f.resolved) {
                     self.audit_findings.remove(idx);
@@ -2518,6 +3094,12 @@ pub struct LiveSessionSnapshot {
     pub profile_drift: Option<ProfileDriftReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_audit_schedule: Option<NextAuditSchedule>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stage_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmet_prerequisite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ralph_status: Option<RalphLifecycleStatus>,
 }
 
 impl LiveSessionSnapshot {
@@ -4540,10 +5122,12 @@ pub fn build_deterministic_hardening_complete_plan(
         .and_then(|name| settings.profiles.get(name));
     let enable_advisor = resolved_prof.is_some_and(|p| p.advisor_enabled);
     let dest_ralph_enabled = resolved_prof.is_some_and(|p| p.ralph_enabled);
+    let dest_is_sustained = resolved_prof.is_some_and(|p| p.role == ProfileRole::Sustained);
     let activate_ralph = dest_ralph_enabled
         && (input.ralph_active
             || state.suspended_ralph_loop.is_some()
-            || state.ralph_mission_authorized);
+            || state.ralph_mission_authorized
+            || dest_is_sustained);
     let (context_strategy, rot_reason) = evaluate_context_rotation(
         ContextRotationInputs {
             active_occupancy_pct: input.active_context_percent,
@@ -4620,6 +5204,215 @@ pub fn build_deterministic_hardening_complete_plan(
         jev_duration_ms,
         jev_input_tokens,
         jev_cost_usd,
+    }
+}
+
+/// Builds a deterministic `IndependentAudit -> Hardening` [`OrchestrationPlan`]
+/// when confirmed blocking findings exist, ensuring mandatory hardening entry
+/// is NEVER blocked or postponed by Jev unavailability, timeouts, malformed
+/// responses, HTTP 429/503, low confidence, or decision budget limits.
+#[allow(clippy::too_many_arguments)]
+pub fn build_deterministic_audit_hardening_plan(
+    state: &PersistedAutoState,
+    settings: &AutoSettings,
+    catalog: &Catalog,
+    input: &ClassificationInput,
+    advisory_jev_note: Option<&str>,
+) -> OrchestrationPlan {
+    let mut warnings = Vec::new();
+    let mut rejections = Vec::new();
+    let blocking_findings_count = state.open_blocking_findings_count().max(
+        state
+            .active_audit
+            .as_ref()
+            .map_or(0, AuditResultRecord::open_blocking_count),
+    );
+    let mut target_phase = state.phase;
+    let mut target_profile =
+        (!state.active_profile.is_empty()).then(|| state.active_profile.clone());
+    let mut pause_required = false;
+    let mut jev_status = "deterministic-audit-hardening".to_owned();
+    let mut rationale_parts = Vec::new();
+
+    if state.hardening_cycles_in_task >= settings.audit.max_hardening_cycles {
+        pause_required = true;
+        jev_status = "paused-max-hardening-cycles".to_owned();
+        rejections.push(format!(
+            "max hardening cycles reached ({}/{}) while {blocking_findings_count} blocking audit finding(s) remain unresolved; pausing instead of returning to feature development",
+            state.hardening_cycles_in_task, settings.audit.max_hardening_cycles
+        ));
+        rationale_parts.push(
+            "deterministic policy: paused at max hardening cycles with unresolved blocking findings"
+                .to_owned(),
+        );
+    } else if let Some(hp) = settings.resolved_hardening_profile() {
+        match resolve_authorized_profile_with_fallback_opts(
+            hp,
+            settings,
+            catalog,
+            state,
+            true,
+            &mut warnings,
+            &mut rejections,
+        ) {
+            Some(resolved) => {
+                target_phase = LifecyclePhase::Hardening;
+                target_profile = Some(resolved);
+                rationale_parts.push(format!(
+                    "deterministic policy: entering mandatory hardening ({blocking_findings_count} unresolved blocking audit finding(s))"
+                ));
+            }
+            None => {
+                pause_required = true;
+                jev_status = "paused-hardening-unavailable".to_owned();
+                rationale_parts.push(
+                    "deterministic policy: paused because hardening profile and fallbacks failed validation/budget checks"
+                        .to_owned(),
+                );
+            }
+        }
+    } else {
+        pause_required = true;
+        jev_status = "paused-hardening-unavailable".to_owned();
+        rejections.push(
+            "mandatory hardening required for unresolved blocking audit findings, but no hardening profile is configured; refusing to fall back to ordinary feature development"
+                .to_owned(),
+        );
+        rationale_parts.push(
+            "deterministic policy: paused because no hardening profile is configured".to_owned(),
+        );
+    }
+    if let Some(note) = advisory_jev_note {
+        rationale_parts.push(format!("advisory Jev: {note}"));
+    }
+
+    let (context_strategy, rot_reason) = if pause_required {
+        (
+            ContextStrategy::Continue,
+            "deferred context rotation while paused".to_owned(),
+        )
+    } else {
+        evaluate_context_rotation(
+            ContextRotationInputs {
+                active_occupancy_pct: input.active_context_percent,
+                cumulative_session_tokens: state.budgets.total_tokens(),
+                current_turn: state.turn_counter,
+                now_ms: now_millis(),
+                phase_changed: target_phase != state.phase,
+                profile_changed: target_profile
+                    .as_deref()
+                    .is_some_and(|p| p != state.active_profile),
+                entering_audit: false,
+                stale_debugging_turns: 0,
+                jev_recommendation: None,
+            },
+            state,
+            &settings.rotation,
+        )
+    };
+    if context_strategy != ContextStrategy::Continue {
+        rationale_parts.push(rot_reason);
+    }
+
+    let resolved_prof = target_profile
+        .as_deref()
+        .and_then(|name| settings.profiles.get(name));
+    let enable_advisor = resolved_prof.is_some_and(|p| p.advisor_enabled);
+    let consequential = !pause_required && target_phase != state.phase;
+    let requires_user_approval = settings.mode == OperatingMode::Assisted && consequential;
+
+    OrchestrationPlan {
+        trigger: DecisionTrigger::AuditComplete,
+        is_continuation: true,
+        is_substantive: true,
+        category: state
+            .current_category
+            .unwrap_or(TaskCategory::FeatureFreezeHardening),
+        complexity: state.current_complexity.unwrap_or(4),
+        risk: state.current_risk.unwrap_or(RiskLevel::High),
+        overall_confidence: 0.0,
+        jev_confidence: None,
+        jev_recommendation: advisory_jev_note
+            .unwrap_or("bypassed-deterministic")
+            .to_owned(),
+        category_confidence: 0.0,
+        complexity_confidence: 0.0,
+        profile_confidence: None,
+        context_confidence: None,
+        decision_authority: DecisionAuthority::DeterministicPolicy,
+        jev_recommendation_status: jev_status,
+        confidence_kind: "deterministic-policy".to_owned(),
+        applied_threshold: None,
+        recommended_profile: target_profile.clone(),
+        effective_profile: target_profile,
+        target_phase,
+        activate_ralph: false,
+        enable_advisor,
+        context_strategy,
+        trigger_audit: false,
+        escalate_specialist: false,
+        requires_user_approval,
+        pause_required,
+        accepted_by_policy: !pause_required && rejections.is_empty(),
+        warnings,
+        rejections,
+        rationale: rationale_parts.join("; "),
+        jev_model: settings.decision.model.clone(),
+        jev_cached: false,
+        jev_duration_ms: 0,
+        jev_input_tokens: 0,
+        jev_cost_usd: 0.0,
+    }
+}
+
+/// Builds a deterministic `IndependentAuditStage1 -> IndependentAuditStage2`
+/// [`OrchestrationPlan`] (used for Assisted Auto approval staging and unified
+/// audit-stage transition reporting without ever asking Jev to retain Stage 1).
+pub fn build_deterministic_stage1_to_stage2_plan(
+    state: &PersistedAutoState,
+    settings: &AutoSettings,
+) -> OrchestrationPlan {
+    let active_prof = (!state.active_profile.is_empty()).then(|| state.active_profile.clone());
+    let enable_advisor = active_prof
+        .as_deref()
+        .and_then(|n| settings.profiles.get(n))
+        .is_some_and(|p| p.advisor_enabled);
+    OrchestrationPlan {
+        trigger: DecisionTrigger::AuditStage1Complete,
+        is_continuation: true,
+        is_substantive: true,
+        category: state
+            .current_category
+            .unwrap_or(TaskCategory::IndependentAudit),
+        complexity: state.current_complexity.unwrap_or(4),
+        risk: state.current_risk.unwrap_or(RiskLevel::High),
+        overall_confidence: 0.0,
+        jev_confidence: None,
+        jev_recommendation: "deterministic-stage-progression".to_owned(),
+        decision_authority: DecisionAuthority::DeterministicPolicy,
+        jev_recommendation_status: "deterministic-stage-progression".to_owned(),
+        confidence_kind: "deterministic-stage-progression".to_owned(),
+        applied_threshold: None,
+        recommended_profile: active_prof.clone(),
+        effective_profile: active_prof,
+        target_phase: LifecyclePhase::IndependentAuditStage2,
+        activate_ralph: false,
+        enable_advisor,
+        context_strategy: ContextStrategy::Continue,
+        trigger_audit: false,
+        escalate_specialist: false,
+        requires_user_approval: settings.mode == OperatingMode::Assisted,
+        pause_required: false,
+        accepted_by_policy: true,
+        warnings: Vec::new(),
+        rejections: Vec::new(),
+        rationale: "deterministic policy: Stage 1 independent audit validated and approved; advancing to Stage 2 reconciliation".to_owned(),
+        jev_model: settings.decision.model.clone(),
+        jev_cached: false,
+        jev_duration_ms: 0,
+        jev_input_tokens: 0,
+        jev_cost_usd: 0.0,
+        ..OrchestrationPlan::default()
     }
 }
 
@@ -5362,10 +6155,14 @@ pub fn validate_checkpoint_response(
         .and_then(|name| settings.profiles.get(name));
     let enable_advisor = resolved_prof.is_some_and(|p| p.advisor_enabled);
     let dest_ralph_enabled = resolved_prof.is_some_and(|p| p.ralph_enabled);
+    let dest_is_sustained = resolved_prof.is_some_and(|p| p.role == ProfileRole::Sustained);
     let activate_ralph = if !dest_ralph_enabled || pause_required || !rejections.is_empty() {
         false
     } else if target_phase == LifecyclePhase::Implementation {
-        input.ralph_active || state.suspended_ralph_loop.is_some() || state.ralph_mission_authorized
+        input.ralph_active
+            || state.suspended_ralph_loop.is_some()
+            || state.ralph_mission_authorized
+            || dest_is_sustained
     } else {
         input.ralph_active
     };

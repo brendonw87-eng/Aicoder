@@ -38,15 +38,17 @@ use crate::{
         PortableAutoBundle, ProfileRole, RoleTarget, ValidationIssue, validate_settings,
     },
     auto_lifecycle::{
-        AUDIT_RESULT_TOOL_NAME, ArchivedAuditAttempt, ArchivedSessionRecord, AuditCompletionStatus,
-        AuditEvaluationContext, AuditResultRecord, AuditResultSubmission, CUSTOM_TYPE,
-        ClassificationInput, ContinuationAction, DecisionAuthority, DecisionHistoryEntry,
-        DecisionTrigger, HARDENING_RESOLUTION_TOOL_NAME, HardeningResolutionSubmission,
-        LifecyclePhase, LiveAccountingSnapshot, LiveRoleStatus, LiveSessionSnapshot,
-        MAX_AUDIT_CLARIFICATION_ATTEMPTS, NextAuditSchedule, OrchestrationPlan, PendingTransition,
-        PersistedAutoState, ProfileDriftReport, RecoveryOutcome, RoleAssignmentDiff,
-        TransitionStage, TransitionTransaction, audit_result_tool_parameters,
-        build_deterministic_hardening_complete_plan, check_budget, check_decision_gate,
+        AUDIT_RESULT_TOOL_NAME, AdvisorAuditApproval, ArchivedAuditAttempt, ArchivedSessionRecord,
+        AuditCompletionStatus, AuditEvaluationContext, AuditResultRecord, AuditResultSubmission,
+        CUSTOM_TYPE, ClassificationInput, ContinuationAction, DecisionAuthority,
+        DecisionHistoryEntry, DecisionTrigger, HARDENING_RESOLUTION_TOOL_NAME,
+        HardeningResolutionSubmission, LifecyclePhase, LiveAccountingSnapshot, LiveRoleStatus,
+        LiveSessionSnapshot, MAX_AUDIT_CLARIFICATION_ATTEMPTS, NextAuditSchedule,
+        OrchestrationPlan, PendingStageDispatch, PendingTransition, PersistedAutoState,
+        ProfileDriftReport, RalphLifecycleStatus, RecoveryOutcome, RoleAssignmentDiff,
+        StageLifecycleState, TransitionStage, TransitionTransaction, audit_result_tool_parameters,
+        build_deterministic_audit_hardening_plan, build_deterministic_hardening_complete_plan,
+        build_deterministic_stage1_to_stage2_plan, check_budget, check_decision_gate,
         check_total_budget, classify_and_plan_checkpoint, classify_and_plan_initial,
         compute_next_audit_schedule, evaluate_hardening_acceptance, explain_history_entry,
         extract_fenced_audit_result, extract_fenced_hardening_resolution,
@@ -70,7 +72,8 @@ use crate::{
     summarizer::{
         AuthoritativeRalph, AuthoritativeState, HandoverV1, SummarizerService,
         audit_result_contract_instructions, build_audit_clarification_prompt,
-        build_audit_stage1_prompt, build_audit_stage2_prompt, build_hardening_kickoff_prompt,
+        build_audit_stage1_prompt, build_audit_stage2_prompt_with_evidence,
+        build_hardening_kickoff_prompt,
     },
 };
 
@@ -98,12 +101,44 @@ pub enum AuditIngestionOutcome {
     },
 }
 
+/// Source triggering the unified authoritative lifecycle reconciler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReconcileSource {
+    PostTurn { turn_failed: bool },
+    Resume,
+    ManualAuditSubmission,
+    ApprovalCommitted,
+    ProfileReapplied,
+    BackgroundJobCompleted,
+    ContextRotated,
+    StartupRecovery,
+}
+
+/// Unified authoritative outcome returned by [`AutoRuntime::reconcile_lifecycle`].
+#[derive(Clone, Debug, Default)]
+pub struct ReconcileOutcome {
+    pub rotated: bool,
+    pub transitioned: bool,
+    pub transitioned_to_implementation: bool,
+    pub notices: Vec<String>,
+    pub follow_up_prompt: Option<String>,
+    /// Durable dispatch identifier to mark dispatched once execution starts.
+    pub dispatch_id: Option<String>,
+    pub waiting_for_background: bool,
+    pub awaiting_user_approval: bool,
+    pub paused: bool,
+    pub stage_state: StageLifecycleState,
+    pub summary: String,
+}
+
 /// Result of resuming Auto Mode with live session/advisor/Ralph context.
 #[derive(Clone, Debug)]
 pub struct ResumeOutcome {
     pub message: String,
     pub continuation: ContinuationAction,
     pub transitioned_to_implementation: bool,
+    pub dispatch_id: Option<String>,
+    pub notices: Vec<String>,
 }
 
 /// Result of safely validating and reapplying a configured engineering profile
@@ -148,6 +183,12 @@ pub struct AutoOverview {
     pub blocking_audit_findings: usize,
     pub suspected_audit_findings: usize,
     pub active_audit_status: Option<String>,
+    pub stage_state: StageLifecycleState,
+    pub unmet_prerequisite: Option<String>,
+    pub audit_advisor_approval_summary: Option<String>,
+    pub completed_stage1_recovery_notice: Option<String>,
+    pub completed_stage2_recovery_notice: Option<String>,
+    pub ralph_status: RalphLifecycleStatus,
     pub inconsistent_audit_notice: Option<String>,
     pub paused_verified_hardening_notice: Option<String>,
     pub hardening_cycles: u32,
@@ -492,6 +533,93 @@ impl AutoRuntime {
         lock(&self.state).detect_paused_verified_hardening_recovery()
     }
 
+    /// Returns a recovery notice if workspace state has a completed Stage 1
+    /// structured audit awaiting deterministic progression to Stage 2.
+    pub fn completed_stage1_recovery_notice(&self) -> Option<String> {
+        lock(&self.state).detect_completed_stage1_recovery()
+    }
+
+    /// Returns a recovery notice if workspace state has a completed Stage 2
+    /// structured audit awaiting deterministic transition.
+    pub fn completed_stage2_recovery_notice(&self) -> Option<String> {
+        lock(&self.state).detect_completed_stage2_recovery()
+    }
+
+    /// Returns `true` when Full Auto is active, unpaused, and persisted state
+    /// contains a deterministic continuation (an undispatched committed stage
+    /// transition or a completed Stage 1 / Stage 2 audit result) that should
+    /// reconcile automatically upon `-continue` / `-resume` / application restart.
+    pub fn should_auto_reconcile_on_startup(&self) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        if self.settings().mode != OperatingMode::Full {
+            return false;
+        }
+        let st = lock(&self.state);
+        if st.paused || st.phase.is_terminal_or_halted() {
+            return false;
+        }
+        st.pending_stage_dispatch
+            .as_ref()
+            .is_some_and(|d| !d.dispatched && d.target_phase == st.phase)
+            || st.detect_completed_stage1_recovery().is_some()
+            || st.detect_completed_stage2_recovery().is_some()
+    }
+
+    /// Atomically marks a durable [`PendingStageDispatch`] as dispatched so a
+    /// committed transition dispatches its next-stage execution at most once.
+    /// Returns `false` if this `dispatch_id` was already marked dispatched.
+    pub fn mark_stage_dispatched(&self, dispatch_id: &str) -> bool {
+        let mut st = lock(&self.state);
+        if let Some(ref mut pending) = st.pending_stage_dispatch
+            && pending.dispatch_id == dispatch_id
+        {
+            if pending.dispatched {
+                return false;
+            }
+            pending.dispatched = true;
+            pending.dispatched_at_ms = Some(now_millis());
+            pending.dispatch_attempts = pending.dispatch_attempts.saturating_add(1);
+            st.last_dispatched_transition_id = Some(pending.transition_id.clone());
+            st.stage_state = StageLifecycleState::NextStageDispatched;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            return true;
+        }
+        false
+    }
+
+    /// Persists a durable [`PendingStageDispatch`] for the current phase so
+    /// crashes between transition commit and next-stage prompt dispatch recover
+    /// cleanly without repeating the transition or losing the prompt.
+    pub fn stage_pending_dispatch(
+        &self,
+        transition_id: String,
+        target_phase: LifecyclePhase,
+        target_profile: String,
+        prompt: String,
+        reason: String,
+    ) -> String {
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        let dispatch_id = format!("disp-{}-{seq}-{}", now_millis(), target_phase.as_str());
+        let mut st = lock(&self.state);
+        st.pending_stage_dispatch = Some(PendingStageDispatch {
+            dispatch_id: dispatch_id.clone(),
+            transition_id,
+            target_phase,
+            target_profile,
+            prompt,
+            reason,
+            created_at_ms: now_millis(),
+            dispatched: false,
+            dispatched_at_ms: None,
+            dispatch_attempts: 0,
+        });
+        st.stage_state = StageLifecycleState::TransitionCommitted;
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        dispatch_id
+    }
+
     /// Records that an independent advisor returned `proceed` for hardening
     /// resolution in the current hardening cycle.
     pub fn mark_hardening_advisor_reviewed(&self, consultation_id: Option<u64>) {
@@ -506,6 +634,1533 @@ impl AutoRuntime {
             let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         }
         self.invalidate_cache();
+    }
+
+    /// Records a structured, bound independent advisor approval for the current
+    /// hardening cycle.
+    pub fn mark_hardening_advisor_approved(&self, approval: AdvisorAuditApproval) {
+        let mut st = lock(&self.state);
+        if st.phase == LifecyclePhase::Hardening
+            || st.pre_pause_phase == Some(LifecyclePhase::Hardening)
+        {
+            st.hardening_advisor_reviewed = true;
+            st.hardening_advisor_consultation_id = Some(approval.consultation_id);
+            st.hardening_advisor_approval = Some(approval);
+            st.stage_state = StageLifecycleState::AdvisorReviewApproved;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        self.invalidate_cache();
+    }
+
+    /// Consumes an undelivered [`PendingStageDispatch`] if its target phase
+    /// matches the current lifecycle phase, marking it dispatched atomically.
+    pub fn consume_pending_dispatch_if_phase_matches(&self) -> Option<(String, String)> {
+        let (dispatch_id, prompt) = {
+            let st = lock(&self.state);
+            let pending = st.pending_stage_dispatch.as_ref()?;
+            if pending.dispatched || pending.target_phase != st.phase {
+                return None;
+            }
+            (pending.dispatch_id.clone(), pending.prompt.clone())
+        };
+        if self.mark_stage_dispatched(&dispatch_id) {
+            Some((dispatch_id, prompt))
+        } else {
+            None
+        }
+    }
+
+    /// Builds a Ralph continuation prompt for the currently active Ralph loop,
+    /// if any.
+    pub fn build_ralph_continuation_prompt(
+        &self,
+        session: &SessionRuntime,
+        ralph: Option<&RalphRuntime>,
+    ) -> Option<String> {
+        let ralph_rt = ralph?;
+        let loop_state = ralph_rt.current().ok()??;
+        if loop_state.status != LoopStatus::Active {
+            return None;
+        }
+        let task_content = ralph_rt.store().read_task(&loop_state).unwrap_or_default();
+        let (model, _, _, _) = session.agent().model_and_streaming_meta();
+        let by_agent = agents::is_agent_provider(&model.provider);
+        Some(format!(
+            "{}\n{}",
+            crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
+            ralph::build_prompt_for(&loop_state, &task_content, false, by_agent)
+        ))
+    }
+
+    /// Distinguishes all 5 Ralph lifecycle states cleanly without inventing
+    /// historical iteration counts or silently ignoring suspended/paused loops.
+    pub fn inspect_ralph_status(
+        &self,
+        ralph: Option<&RalphRuntime>,
+        st: &PersistedAutoState,
+        settings: &AutoSettings,
+    ) -> RalphLifecycleStatus {
+        let Some(ralph_rt) = ralph else {
+            let return_prof_ralph = settings
+                .profiles
+                .get(&st.active_profile)
+                .or_else(|| {
+                    settings
+                        .resolved_return_profile()
+                        .and_then(|n| settings.profiles.get(n))
+                })
+                .is_some_and(|p| p.ralph_enabled);
+            return if !return_prof_ralph {
+                RalphLifecycleStatus::DisabledByConfig
+            } else if let Some(ref name) = st.suspended_ralph_loop {
+                RalphLifecycleStatus::Suspended {
+                    name: name.clone(),
+                    iteration: st.last_audit_ralph_iteration,
+                    max_iterations: 0,
+                }
+            } else {
+                RalphLifecycleStatus::NotYetCreated
+            };
+        };
+        match ralph_rt.current() {
+            Ok(Some(lp)) if lp.status == LoopStatus::Active => {
+                return RalphLifecycleStatus::Active {
+                    name: lp.name,
+                    iteration: lp.iteration,
+                    max_iterations: lp.max_iterations.max(0) as u64,
+                    owned_by_other_session: false,
+                };
+            }
+            Ok(Some(lp)) if lp.status == LoopStatus::Paused => {
+                return RalphLifecycleStatus::Suspended {
+                    name: lp.name,
+                    iteration: lp.iteration,
+                    max_iterations: lp.max_iterations.max(0) as u64,
+                };
+            }
+            Err(err) => {
+                return RalphLifecycleStatus::MissingOrDamaged {
+                    detail: format!("failed reading active Ralph state: {err}"),
+                };
+            }
+            _ => {}
+        }
+        if let Some(ref name) = st.suspended_ralph_loop {
+            match ralph_rt.store().named(name) {
+                Ok(lp) => {
+                    return RalphLifecycleStatus::Suspended {
+                        name: lp.name,
+                        iteration: lp.iteration,
+                        max_iterations: lp.max_iterations.max(0) as u64,
+                    };
+                }
+                Err(err) => {
+                    return RalphLifecycleStatus::MissingOrDamaged {
+                        detail: format!(
+                            "suspended Ralph loop `{name}` missing or unreadable: {err}"
+                        ),
+                    };
+                }
+            }
+        }
+        match ralph_rt.store().list(false) {
+            Ok(loops) => {
+                if let Some(lp) = loops.iter().find(|l| l.status == LoopStatus::Paused) {
+                    return RalphLifecycleStatus::Suspended {
+                        name: lp.name.clone(),
+                        iteration: lp.iteration,
+                        max_iterations: lp.max_iterations.max(0) as u64,
+                    };
+                }
+                if let Some(lp) = loops.iter().find(|l| l.status == LoopStatus::Active) {
+                    return RalphLifecycleStatus::Active {
+                        name: lp.name.clone(),
+                        iteration: lp.iteration,
+                        max_iterations: lp.max_iterations.max(0) as u64,
+                        owned_by_other_session: true,
+                    };
+                }
+            }
+            Err(err) => {
+                return RalphLifecycleStatus::MissingOrDamaged {
+                    detail: format!("workspace `.ralph/` store damaged or unreadable: {err}"),
+                };
+            }
+        }
+        let any_ralph_configured = settings
+            .profiles
+            .get(&st.active_profile)
+            .is_some_and(|p| p.ralph_enabled)
+            || settings
+                .resolved_return_profile()
+                .and_then(|n| settings.profiles.get(n))
+                .is_some_and(|p| p.ralph_enabled);
+        if any_ralph_configured {
+            RalphLifecycleStatus::NotYetCreated
+        } else {
+            RalphLifecycleStatus::DisabledByConfig
+        }
+    }
+
+    fn is_audit_advisor_required(
+        &self,
+        settings: &AutoSettings,
+        st: &PersistedAutoState,
+        advisor: &AdvisorRuntime,
+    ) -> bool {
+        let adv_ov = advisor.overview();
+        settings
+            .profiles
+            .get(&st.active_profile)
+            .is_some_and(|p| p.advisor_enabled)
+            && adv_ov.settings.enabled
+            && adv_ov.settings.target().is_configured()
+    }
+
+    fn stage_assisted_plan(
+        &self,
+        plan: &OrchestrationPlan,
+        prompt_summary: &str,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+    ) -> String {
+        let summary = format_plan_approval_summary(plan);
+        {
+            let mut st = lock(&self.state);
+            st.pending_transition = Some(PendingTransition {
+                created_at_ms: now_millis(),
+                plan: plan.clone(),
+                prompt_summary: prompt_summary.to_owned(),
+            });
+            st.stage_state = StageLifecycleState::TransitionPending;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        self.record_history(plan, false, "awaiting-approval");
+        self.activity.set_role(
+            RoleId::Lifecycle,
+            ActivityState::WaitingForUserApproval,
+            "Auto Mode",
+            "Awaiting transition approval",
+            Some("Run /auto approve or /auto reject".to_owned()),
+            None,
+        );
+        self.sync_live_snapshot(session, advisor, ralph);
+        summary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_audit_advisor_review(
+        &self,
+        settings: &AutoSettings,
+        st_snap: &mut PersistedAutoState,
+        audit_rec: &AuditResultRecord,
+        last_assistant_text: &str,
+        review_purpose: &str,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        cancel: &CancellationToken,
+        notices: &mut Vec<String>,
+    ) -> Result<bool, ReconcileOutcome> {
+        if !self.is_audit_advisor_required(settings, st_snap, advisor) {
+            return Ok(true);
+        }
+        if audit_rec.has_valid_advisor_approval() {
+            return Ok(true);
+        }
+        // Check if an existing audit-specific advisor approval already matches
+        // this exact `(audit_id, stage, revision_number, content_hash)` (e.g.,
+        // from an external bridge MCP `consult_advisor` call reviewing these findings).
+        // Unrelated general `proceed` verdicts are strictly rejected!
+        if let Some(approval) = advisor.find_matching_audit_approval(
+            audit_rec,
+            st_snap.last_audit_at_ms,
+            review_purpose,
+        ) {
+            notices.push(format!(
+                "Associated audit-specific advisor approval (#{} by {}, verdict={}) with `{}` stage {} rev {}.",
+                approval.consultation_id,
+                approval.advisor_identity,
+                approval.verdict,
+                approval.audit_id,
+                approval.stage,
+                approval.result_revision
+            ));
+            self.mark_audit_advisor_approved(approval);
+            *st_snap = lock(&self.state).clone();
+            return Ok(true);
+        }
+        // Only genuine blocking advisor gates (standoff or paused) block mandatory review.
+        if advisor.has_blocking_audit_gate() {
+            let reason = advisor.paused().unwrap_or_else(|| {
+                "Advisor standoff or blocking gate requires operator resolution before advancing the audit."
+                    .to_owned()
+            });
+            self.pause(Some(reason.clone()));
+            self.sync_session_label(session);
+            self.sync_live_snapshot(session, advisor, ralph);
+            notices.push(format!("Auto Mode paused: {reason}"));
+            return Err(ReconcileOutcome {
+                paused: true,
+                notices: std::mem::take(notices),
+                ..ReconcileOutcome::default()
+            });
+        }
+        // Mandatory review is genuinely missing for this audit result revision:
+        // initiate it automatically now!
+        self.mark_audit_awaiting_review();
+        let narrative = if !last_assistant_text.trim().is_empty() {
+            last_assistant_text.to_owned()
+        } else if !audit_rec.raw_narrative_excerpt.trim().is_empty() {
+            audit_rec.raw_narrative_excerpt.clone()
+        } else {
+            audit_rec.synthesized_stage1_summary()
+        };
+        match advisor.review_audit_phase_with_purpose(audit_rec, &narrative, review_purpose, cancel)
+        {
+            crate::advisor_runtime::AuditAdvisorReviewOutcome::Approved {
+                consultation_id,
+                summary,
+                advisor_identity,
+                timestamp_ms,
+                verdict,
+                review_purpose: purpose,
+            } => {
+                let approval = AdvisorAuditApproval {
+                    audit_id: audit_rec.audit_id.clone(),
+                    stage: audit_rec.stage,
+                    result_revision: audit_rec.revision_number,
+                    content_hash: audit_rec.effective_content_hash(),
+                    advisor_identity,
+                    consultation_id,
+                    review_purpose: purpose,
+                    verdict,
+                    timestamp_ms,
+                    outstanding_objections: Vec::new(),
+                };
+                self.mark_audit_advisor_approved(approval);
+                *st_snap = lock(&self.state).clone();
+                notices.push(format!(
+                    "Audit-phase advisor review (#{consultation_id}) approved: {summary}"
+                ));
+                Ok(true)
+            }
+            crate::advisor_runtime::AuditAdvisorReviewOutcome::Revise {
+                consultation_id,
+                prompt,
+                summary,
+            } => {
+                self.record_audit_advisor_revision(
+                    consultation_id,
+                    advisor.consultation_count(),
+                    &summary,
+                );
+                self.sync_live_snapshot(session, advisor, ralph);
+                notices.push(format!(
+                    "Audit-phase advisor review (#{consultation_id}) requested revisions before advancing (full feedback delivered to executor; inspect with `/advisor history {consultation_id}`): {summary}"
+                ));
+                Err(ReconcileOutcome {
+                    follow_up_prompt: Some(prompt),
+                    notices: std::mem::take(notices),
+                    ..ReconcileOutcome::default()
+                })
+            }
+            crate::advisor_runtime::AuditAdvisorReviewOutcome::Paused { reason } => {
+                self.pause(Some(reason.clone()));
+                self.sync_session_label(session);
+                self.sync_live_snapshot(session, advisor, ralph);
+                notices.push(reason);
+                Err(ReconcileOutcome {
+                    paused: true,
+                    notices: std::mem::take(notices),
+                    ..ReconcileOutcome::default()
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_final_audit_exit(
+        &self,
+        active_ctx_pct: Option<u8>,
+        effective_code_changes: usize,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_runtime: &dyn Fn(),
+        mut notices: Vec<String>,
+    ) -> ReconcileOutcome {
+        let prev_sid = session.agent().session_id();
+        let prev_phase = lock(&self.state).phase;
+        let checkpoint_res = self.on_checkpoint(
+            DecisionTrigger::AuditComplete,
+            active_ctx_pct,
+            effective_code_changes,
+            false,
+            false,
+            session,
+            advisor,
+            ralph,
+            sync_runtime,
+        );
+        if let Err(err) = checkpoint_res {
+            notices.push(format!("Audit completion checkpoint error: {err}"));
+        }
+        let rotated = session.agent().session_id() != prev_sid;
+        let st_after = lock(&self.state).clone();
+        if st_after.paused || st_after.phase.is_terminal_or_halted() {
+            if let Some(ref reason) = st_after.pause_reason
+                && !notices.iter().any(|n| n.contains(reason.as_str()))
+            {
+                notices.push(format!("Auto Mode paused: {reason}"));
+            }
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                rotated,
+                paused: true,
+                notices,
+                ..ReconcileOutcome::default()
+            };
+        }
+        if st_after.pending_transition.is_some() {
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                rotated,
+                awaiting_user_approval: true,
+                notices,
+                ..ReconcileOutcome::default()
+            };
+        }
+        if st_after.phase == LifecyclePhase::Hardening && prev_phase != LifecyclePhase::Hardening {
+            let prompt = self
+                .build_hardening_kickoff_for_active_audit()
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} Enter feature-freeze hardening now: resolve the confirmed audit findings without adding unrelated scope, and run fresh verification checks.",
+                        crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                    )
+                });
+            let tx_id = st_after
+                .history
+                .back()
+                .map(|h| format!("h-{}", h.id))
+                .unwrap_or_else(|| format!("hardening-{}", now_millis()));
+            let dispatch_id = self.stage_pending_dispatch(
+                tx_id,
+                LifecyclePhase::Hardening,
+                st_after.active_profile.clone(),
+                prompt.clone(),
+                "entering targeted hardening for confirmed blocking audit findings".to_owned(),
+            );
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                rotated,
+                transitioned: true,
+                follow_up_prompt: Some(prompt),
+                dispatch_id: Some(dispatch_id),
+                notices,
+                ..ReconcileOutcome::default()
+            };
+        }
+        if st_after.phase == LifecyclePhase::Implementation && prev_phase.is_audit() {
+            let prompt = self.build_ralph_continuation_prompt(session, ralph);
+            let dispatch_id = prompt.as_ref().map(|p| {
+                let tx_id = st_after
+                    .history
+                    .back()
+                    .map(|h| format!("h-{}", h.id))
+                    .unwrap_or_else(|| format!("impl-{}", now_millis()));
+                self.stage_pending_dispatch(
+                    tx_id,
+                    LifecyclePhase::Implementation,
+                    st_after.active_profile.clone(),
+                    p.clone(),
+                    "returning to sustained development after clean audit".to_owned(),
+                )
+            });
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                rotated,
+                transitioned: true,
+                transitioned_to_implementation: true,
+                follow_up_prompt: prompt,
+                dispatch_id,
+                notices,
+                ..ReconcileOutcome::default()
+            };
+        }
+        self.sync_live_snapshot(session, advisor, ralph);
+        ReconcileOutcome {
+            rotated,
+            notices,
+            ..ReconcileOutcome::default()
+        }
+    }
+
+    /// Unified authoritative lifecycle reconciliation checkpoint (2.3.5).
+    ///
+    /// Called across all execution paths: post-turn (native, Codex/Claude/Muse/ACP
+    /// bridges, MCP relay), `/auto resume`, `goshcoder auto resume`, `/auto approve`,
+    /// `/auto audit submit`, `/auto profile reapply`, background verification
+    /// completion, and startup/restart recovery.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_lifecycle(
+        &self,
+        source: ReconcileSource,
+        last_assistant_text: &str,
+        made_progress_hint: bool,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_runtime: &dyn Fn(),
+        cancel: &CancellationToken,
+    ) -> ReconcileOutcome {
+        if !self.is_active() {
+            return ReconcileOutcome::default();
+        }
+        self.sync_advisor_usage(advisor, &session.agent().session_id());
+        let hardening_proceed_arrived = advisor.last_hardening_proceed_id().is_some();
+        if let Some(cid) = advisor.last_hardening_proceed_id() {
+            self.mark_hardening_advisor_reviewed(Some(cid));
+            advisor.clear_hardening_proceed_marker();
+        }
+        self.reconcile_unmonitored_external_jobs_if_verified(advisor);
+
+        if cancel.is_cancelled() {
+            return ReconcileOutcome::default();
+        }
+
+        let settings = self.settings();
+        let mut st_snap = lock(&self.state).clone();
+        if st_snap.paused || st_snap.phase.is_terminal_or_halted() {
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                paused: st_snap.paused,
+                ..ReconcileOutcome::default()
+            };
+        }
+        if let Some(adv_pause) = advisor.paused() {
+            {
+                let mut st = lock(&self.state);
+                st.stage_state = StageLifecycleState::PausedOrBlocked;
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            }
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                paused: true,
+                notices: vec![format!("Advisor paused active mission: {adv_pause}")],
+                ..ReconcileOutcome::default()
+            };
+        }
+        if st_snap.pending_transition.is_some() {
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                awaiting_user_approval: true,
+                ..ReconcileOutcome::default()
+            };
+        }
+
+        let turn_failed = matches!(source, ReconcileSource::PostTurn { turn_failed: true });
+        if turn_failed && settings.rate_limit_recovery.never_fallback_to_metered {
+            let last_err_rl = session
+                .agent()
+                .state()
+                .messages
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    llm::Message::Assistant(a) if a.stop_reason == stream::STOP_ERROR => {
+                        Some(crate::turns::is_rate_limit_error(a))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if last_err_rl {
+                let reason = "Provider rate limit persisted after bounded recovery; paused without silently switching providers or metered API billing. Run `/auto resume` when ready.".to_owned();
+                self.pause(Some(reason.clone()));
+                self.sync_session_label(session);
+                self.sync_live_snapshot(session, advisor, ralph);
+                return ReconcileOutcome {
+                    paused: true,
+                    notices: vec![reason],
+                    ..ReconcileOutcome::default()
+                };
+            }
+        }
+
+        // Durable PendingStageDispatch recovery: if a prior transition committed
+        // and crashed before the next-stage prompt was dispatched, deliver that
+        // exact prompt without repeating the transition (unless the stage already
+        // finished in the meantime).
+        if let Some(pending) = st_snap.pending_stage_dispatch.clone() {
+            if pending.target_phase != st_snap.phase {
+                let mut st = lock(&self.state);
+                st.pending_stage_dispatch = None;
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                st_snap = st.clone();
+            } else if !pending.dispatched {
+                let stage_already_done = match st_snap.phase {
+                    LifecyclePhase::IndependentAuditStage1 => st_snap
+                        .active_audit
+                        .as_ref()
+                        .is_some_and(AuditResultRecord::is_completed_stage1),
+                    LifecyclePhase::IndependentAuditStage2 => st_snap
+                        .active_audit
+                        .as_ref()
+                        .is_some_and(AuditResultRecord::is_completed_stage2),
+                    _ => false,
+                };
+                if stage_already_done
+                    || matches!(
+                        source,
+                        ReconcileSource::PostTurn { .. } | ReconcileSource::ManualAuditSubmission
+                    )
+                {
+                    self.mark_stage_dispatched(&pending.dispatch_id);
+                    st_snap = lock(&self.state).clone();
+                } else {
+                    self.sync_live_snapshot(session, advisor, ralph);
+                    return ReconcileOutcome {
+                        follow_up_prompt: Some(pending.prompt),
+                        dispatch_id: Some(pending.dispatch_id),
+                        notices: vec![format!(
+                            "Delivering pending {} dispatch ({}).",
+                            pending.target_phase.title(),
+                            pending.reason
+                        )],
+                        ..ReconcileOutcome::default()
+                    };
+                }
+            }
+        }
+
+        let active_ctx_pct = self.compute_active_context_percent(session);
+        let ralph_cur = ralph.and_then(|r| r.current().ok().flatten());
+        let ralph_iter = ralph_cur.as_ref().map_or(0, |l| l.iteration);
+        let (git_code_changes, cur_git_commit, unchanged_since_audit) =
+            substantive_changed_code_files_since(
+                &self.workspace_root,
+                st_snap.last_audit_git_commit.as_deref(),
+            );
+        let adv_ov = advisor.overview();
+        let effective_code_changes = if cur_git_commit.is_some() {
+            git_code_changes
+        } else {
+            adv_ov.snapshot.changes as usize
+        };
+
+        let mut notices = Vec::new();
+
+        // -------------------------------------------------------------------
+        // Phase 1: Independent Audit Stage 1
+        if st_snap.phase == LifecyclePhase::IndependentAuditStage1 {
+            // Ingest fenced JSON fallback on successful PostTurn if Stage 1 isn't registered yet.
+            if matches!(source, ReconcileSource::PostTurn { turn_failed: false })
+                && !st_snap
+                    .active_audit
+                    .as_ref()
+                    .is_some_and(AuditResultRecord::is_completed_stage1)
+                && let Some(fenced) = extract_fenced_audit_result(last_assistant_text)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(fenced)
+                && let Ok(rec) = self.submit_audit_result_from_value(&val, "fenced-json")
+            {
+                if rec.status == AuditCompletionStatus::Incomplete {
+                    let reason = "Auditor explicitly reported `completionStatus: \"incomplete\"`; pausing with findings/narrative preserved.".to_owned();
+                    self.pause(Some(reason.clone()));
+                    self.sync_session_label(session);
+                    self.sync_live_snapshot(session, advisor, ralph);
+                    return ReconcileOutcome {
+                        paused: true,
+                        notices: vec![reason],
+                        ..ReconcileOutcome::default()
+                    };
+                }
+                st_snap = lock(&self.state).clone();
+            }
+
+            // Refresh Stage 1 redacted narrative excerpt if new assistant prose arrived.
+            if !last_assistant_text.trim().is_empty() {
+                let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
+                let excerpt: String = redactor
+                    .redact(last_assistant_text.trim())
+                    .chars()
+                    .take(4_000)
+                    .collect();
+                if !excerpt.is_empty() {
+                    let mut st = lock(&self.state);
+                    if let Some(ref mut rec) = st.active_audit {
+                        rec.raw_narrative_excerpt = excerpt;
+                        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                    }
+                    st_snap = st.clone();
+                }
+            }
+
+            // Case 1A: Completed valid Stage 1 result exists on disk (MCP relay, native tool,
+            // Claude/Muse bridge, fenced JSON, manual `/auto audit submit`, or 2.3.4 migration).
+            if let Some(audit_rec) = st_snap
+                .active_audit
+                .clone()
+                .filter(AuditResultRecord::is_completed_stage1)
+            {
+                if let Err(early) = self.ensure_audit_advisor_review(
+                    &settings,
+                    &mut st_snap,
+                    &audit_rec,
+                    last_assistant_text,
+                    "audit-stage-1-review",
+                    session,
+                    advisor,
+                    ralph,
+                    cancel,
+                    &mut notices,
+                ) {
+                    return early;
+                }
+
+                if settings.audit.two_stage_independent {
+                    if self.mode() == OperatingMode::Assisted {
+                        let plan = build_deterministic_stage1_to_stage2_plan(&st_snap, &settings);
+                        let summary = self.stage_assisted_plan(
+                            &plan,
+                            "Advance completed Stage 1 to Stage 2",
+                            session,
+                            advisor,
+                            ralph,
+                        );
+                        notices.push(summary);
+                        return ReconcileOutcome {
+                            awaiting_user_approval: true,
+                            notices,
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                    let narrative = if !last_assistant_text.trim().is_empty() {
+                        last_assistant_text.to_owned()
+                    } else if !audit_rec.raw_narrative_excerpt.trim().is_empty() {
+                        audit_rec.raw_narrative_excerpt.clone()
+                    } else {
+                        audit_rec.synthesized_stage1_summary()
+                    };
+                    match self.complete_audit_stage1_with_dispatch(
+                        narrative,
+                        Some(session),
+                        advisor.consultation_count(),
+                    ) {
+                        Ok((stage2_prompt, dispatch_id)) => {
+                            sync_runtime();
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            let cycles = lock(&self.state).audits_in_task;
+                            notices.push(format!(
+                                "Independent Audit Stage 1 (`{}`) validated and approved; deterministically advancing to Stage 2 reconciliation (unique audit cycles preserved at {cycles}).",
+                                audit_rec.audit_id
+                            ));
+                            return ReconcileOutcome {
+                                transitioned: true,
+                                follow_up_prompt: Some(stage2_prompt),
+                                dispatch_id: Some(dispatch_id),
+                                notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                        Err(err) => {
+                            notices.push(format!("Stage 1 -> Stage 2 transition error: {err}"));
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            return ReconcileOutcome {
+                                notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                    }
+                } else {
+                    // Single-stage independent audit: advance directly through final audit exit!
+                    return self.reconcile_final_audit_exit(
+                        active_ctx_pct,
+                        effective_code_changes,
+                        session,
+                        advisor,
+                        ralph,
+                        sync_runtime,
+                        notices,
+                    );
+                }
+            }
+
+            // Case 1B: Stage 1 is genuinely incomplete.
+            if turn_failed {
+                let reason = "Independent Audit Stage 1 failed or was interrupted before completing; pausing without declaring audit clean.".to_owned();
+                {
+                    let mut st = lock(&self.state);
+                    if let Some(ref mut rec) = st.active_audit {
+                        rec.status = AuditCompletionStatus::Interrupted;
+                    }
+                    let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                }
+                self.pause(Some(reason.clone()));
+                self.sync_session_label(session);
+                self.sync_live_snapshot(session, advisor, ralph);
+                return ReconcileOutcome {
+                    paused: true,
+                    notices: vec![reason],
+                    ..ReconcileOutcome::default()
+                };
+            }
+            if matches!(source, ReconcileSource::PostTurn { turn_failed: false }) {
+                if settings.audit.two_stage_independent {
+                    if advisor.has_blocking_audit_gate() {
+                        let reason = advisor.paused().unwrap_or_else(|| {
+                            "Independent Audit Stage 1 waiting on blocking advisor gate before advancing to Stage 2.".to_owned()
+                        });
+                        self.pause(Some(reason.clone()));
+                        self.sync_session_label(session);
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            paused: true,
+                            notices: vec![reason],
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                    if !last_assistant_text.trim().is_empty() {
+                        if self.mode() == OperatingMode::Assisted {
+                            let plan =
+                                build_deterministic_stage1_to_stage2_plan(&st_snap, &settings);
+                            let summary = self.stage_assisted_plan(
+                                &plan,
+                                "Advance Stage 1 assessment to Stage 2",
+                                session,
+                                advisor,
+                                ralph,
+                            );
+                            notices.push(summary);
+                            return ReconcileOutcome {
+                                awaiting_user_approval: true,
+                                notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                        if let Ok((stage2_prompt, dispatch_id)) = self
+                            .complete_audit_stage1_with_dispatch(
+                                last_assistant_text.to_owned(),
+                                Some(session),
+                                advisor.consultation_count(),
+                            )
+                        {
+                            sync_runtime();
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            notices.push(
+                                "Independent Audit Stage 1 recorded; executing Stage 2 comparison and structured result submission."
+                                    .to_owned(),
+                            );
+                            return ReconcileOutcome {
+                                transitioned: true,
+                                follow_up_prompt: Some(stage2_prompt),
+                                dispatch_id: Some(dispatch_id),
+                                notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                    }
+                } else {
+                    match self.ingest_audit_turn_output(last_assistant_text, false) {
+                        AuditIngestionOutcome::NeedsClarification {
+                            prompt,
+                            attempt,
+                            errors,
+                        } => {
+                            let err_detail = if errors.is_empty() {
+                                "narrative prose without structured audit result".to_owned()
+                            } else {
+                                errors.join("; ")
+                            };
+                            notices.push(format!(
+                                "Audit result not yet registered ({err_detail}); requesting structured submission (attempt {attempt}/{}).",
+                                MAX_AUDIT_CLARIFICATION_ATTEMPTS
+                            ));
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            return ReconcileOutcome {
+                                follow_up_prompt: Some(prompt),
+                                notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                        AuditIngestionOutcome::PauseUnavailable { reason, .. } => {
+                            self.pause(Some(reason.clone()));
+                            self.sync_session_label(session);
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            return ReconcileOutcome {
+                                paused: true,
+                                notices: vec![reason],
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                        AuditIngestionOutcome::Validated(audit_rec) => {
+                            st_snap = lock(&self.state).clone();
+                            if let Err(early) = self.ensure_audit_advisor_review(
+                                &settings,
+                                &mut st_snap,
+                                &audit_rec,
+                                last_assistant_text,
+                                "audit-stage-1-review",
+                                session,
+                                advisor,
+                                ralph,
+                                cancel,
+                                &mut notices,
+                            ) {
+                                return early;
+                            }
+                            return self.reconcile_final_audit_exit(
+                                active_ctx_pct,
+                                effective_code_changes,
+                                session,
+                                advisor,
+                                ralph,
+                                sync_runtime,
+                                notices,
+                            );
+                        }
+                    }
+                }
+            } else if matches!(source, ReconcileSource::Resume) {
+                let prompt = format!(
+                    "{} Continue Independent Audit Stage 1 now. Inspect the repository directly and complete your independent engineering assessment.",
+                    crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                );
+                self.sync_live_snapshot(session, advisor, ralph);
+                return ReconcileOutcome {
+                    follow_up_prompt: Some(prompt),
+                    notices: vec!["Continuing incomplete Independent Audit Stage 1.".to_owned()],
+                    ..ReconcileOutcome::default()
+                };
+            }
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                notices,
+                ..ReconcileOutcome::default()
+            };
+        }
+
+        // -------------------------------------------------------------------
+        // Phase 2: Independent Audit Stage 2
+        if st_snap.phase == LifecyclePhase::IndependentAuditStage2 {
+            let already_valid_s2 = st_snap
+                .active_audit
+                .clone()
+                .filter(AuditResultRecord::is_completed_stage2);
+            let validated_rec = if let Some(mut rec) = already_valid_s2 {
+                if !last_assistant_text.trim().is_empty() {
+                    let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
+                    let excerpt: String = redactor
+                        .redact(last_assistant_text.trim())
+                        .chars()
+                        .take(4_000)
+                        .collect();
+                    if !excerpt.is_empty() {
+                        let mut st = lock(&self.state);
+                        if let Some(ref mut active) = st.active_audit {
+                            active.raw_narrative_excerpt = excerpt.clone();
+                            let _ =
+                                save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                        }
+                        rec.raw_narrative_excerpt = excerpt;
+                        st_snap = st.clone();
+                    }
+                }
+                Some(rec)
+            } else if matches!(source, ReconcileSource::PostTurn { .. }) {
+                match self.ingest_audit_turn_output(last_assistant_text, turn_failed) {
+                    AuditIngestionOutcome::NeedsClarification {
+                        prompt,
+                        attempt,
+                        errors,
+                    } => {
+                        let err_detail = if errors.is_empty() {
+                            "narrative prose without structured audit result".to_owned()
+                        } else {
+                            errors.join("; ")
+                        };
+                        notices.push(format!(
+                            "Audit result not yet registered ({err_detail}); requesting structured submission (attempt {attempt}/{}).",
+                            MAX_AUDIT_CLARIFICATION_ATTEMPTS
+                        ));
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            follow_up_prompt: Some(prompt),
+                            notices,
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                    AuditIngestionOutcome::PauseUnavailable { reason, .. } => {
+                        self.pause(Some(reason.clone()));
+                        self.sync_session_label(session);
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            paused: true,
+                            notices: vec![reason],
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                    AuditIngestionOutcome::Validated(rec) => {
+                        st_snap = lock(&self.state).clone();
+                        Some(*rec)
+                    }
+                }
+            } else if matches!(source, ReconcileSource::Resume) {
+                let audit_id = st_snap
+                    .active_audit
+                    .as_ref()
+                    .map(|a| a.audit_id.clone())
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "audit-{}-{}",
+                            st_snap.task_id.max(1),
+                            st_snap.audits_in_task.max(1)
+                        )
+                    });
+                let (_, git_commit, _) = read_git_snapshot(&self.workspace_root);
+                let contract = audit_result_contract_instructions(&audit_id, 2, &git_commit);
+                let stage1_note = st_snap
+                    .audit_stage1_result
+                    .as_ref()
+                    .map(|s1| {
+                        format!(
+                            "\n\nPreserved Stage 1 evidence:\n{}",
+                            s1.synthesized_stage1_summary()
+                        )
+                    })
+                    .or_else(|| {
+                        st_snap
+                            .audit_stage1_report
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| {
+                                format!(
+                                    "\n\nPreserved Stage 1 assessment:\n{}",
+                                    s.chars().take(1_500).collect::<String>()
+                                )
+                            })
+                    })
+                    .unwrap_or_default();
+                let prompt = format!(
+                    "{} Continue Independent Audit Stage 2 reconciliation now (Stage 1 is already complete — do NOT repeat Stage 1). Reconcile findings and submit the authoritative Stage 2 structured audit result via `{}` (or fenced JSON).{stage1_note}\n\n{contract}",
+                    crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
+                    AUDIT_RESULT_TOOL_NAME
+                );
+                self.sync_live_snapshot(session, advisor, ralph);
+                return ReconcileOutcome {
+                    follow_up_prompt: Some(prompt),
+                    notices: vec![
+                        "Continuing incomplete Independent Audit Stage 2 reconciliation without repeating Stage 1.".to_owned(),
+                    ],
+                    ..ReconcileOutcome::default()
+                };
+            } else {
+                None
+            };
+
+            if let Some(audit_rec) = validated_rec {
+                if let Err(early) = self.ensure_audit_advisor_review(
+                    &settings,
+                    &mut st_snap,
+                    &audit_rec,
+                    last_assistant_text,
+                    "audit-stage-2-review",
+                    session,
+                    advisor,
+                    ralph,
+                    cancel,
+                    &mut notices,
+                ) {
+                    return early;
+                }
+                return self.reconcile_final_audit_exit(
+                    active_ctx_pct,
+                    effective_code_changes,
+                    session,
+                    advisor,
+                    ralph,
+                    sync_runtime,
+                    notices,
+                );
+            }
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                notices,
+                ..ReconcileOutcome::default()
+            };
+        }
+
+        // -------------------------------------------------------------------
+        // Phase 3: Hardening
+        let mut made_progress = made_progress_hint || hardening_proceed_arrived;
+        if st_snap.phase == LifecyclePhase::Hardening {
+            if matches!(source, ReconcileSource::PostTurn { turn_failed: false }) {
+                let open_before = st_snap.open_audit_findings_count();
+                if let Some(res) = self.ingest_hardening_turn_output(last_assistant_text) {
+                    match res {
+                        Ok(msg) => {
+                            st_snap = lock(&self.state).clone();
+                            if st_snap.open_audit_findings_count() < open_before {
+                                made_progress = true;
+                            }
+                            notices.push(msg);
+                        }
+                        Err(err) => notices.push(format!("Hardening resolution rejected: {err}")),
+                    }
+                }
+            }
+
+            if !turn_failed {
+                let mut input = self.build_classification_input(
+                    "Evaluate hardening completion",
+                    DecisionTrigger::HardeningComplete,
+                    &st_snap,
+                    session,
+                    advisor,
+                    ralph,
+                    Some(effective_code_changes),
+                );
+                input.active_context_percent = active_ctx_pct;
+                input.current_git_commit = cur_git_commit.clone();
+                input.unchanged_since_last_audit = unchanged_since_audit;
+                let mut acceptance = evaluate_hardening_acceptance(
+                    &st_snap,
+                    &settings,
+                    &self.catalog,
+                    &input,
+                    false,
+                );
+
+                // If ALL other hardening exit criteria are satisfied and only mandatory
+                // hardening advisor approval is outstanding, invoke advisor automatically!
+                let hardening_advisor_enabled =
+                    self.is_audit_advisor_required(&settings, &st_snap, advisor);
+                let only_missing_hardening_advisor = !acceptance.satisfied
+                    && !acceptance.pause_required
+                    && hardening_advisor_enabled
+                    && !st_snap.hardening_advisor_reviewed
+                    && st_snap.open_blocking_findings_count() == 0
+                    && st_snap.hardening_resolution_submitted
+                    && input.active_background_jobs_count == 0
+                    && input.has_fresh_passing_checks
+                    && !input.has_failed_checks
+                    && !input.has_unresolved_objections
+                    && !input.advisor_paused;
+                if only_missing_hardening_advisor {
+                    match advisor.review_hardening_phase(&st_snap, last_assistant_text, cancel) {
+                        crate::advisor_runtime::AuditAdvisorReviewOutcome::Approved {
+                            consultation_id,
+                            summary,
+                            advisor_identity,
+                            timestamp_ms,
+                            verdict,
+                            review_purpose,
+                        } => {
+                            let audit_id = st_snap
+                                .active_audit
+                                .as_ref()
+                                .or(st_snap.last_audit_result.as_ref())
+                                .map(|a| a.audit_id.clone())
+                                .unwrap_or_else(|| {
+                                    format!("hardening-{}", st_snap.hardening_cycles_in_task)
+                                });
+                            let approval = AdvisorAuditApproval {
+                                audit_id,
+                                stage: 0,
+                                result_revision: st_snap.hardening_cycles_in_task,
+                                content_hash: format!(
+                                    "hardening-cycle-{}",
+                                    st_snap.hardening_cycles_in_task
+                                ),
+                                advisor_identity,
+                                consultation_id,
+                                review_purpose,
+                                verdict,
+                                timestamp_ms,
+                                outstanding_objections: Vec::new(),
+                            };
+                            self.mark_hardening_advisor_approved(approval);
+                            st_snap = lock(&self.state).clone();
+                            notices.push(format!(
+                                "Hardening advisor review (#{consultation_id}) approved: {summary}"
+                            ));
+                            acceptance = evaluate_hardening_acceptance(
+                                &st_snap,
+                                &settings,
+                                &self.catalog,
+                                &input,
+                                false,
+                            );
+                        }
+                        crate::advisor_runtime::AuditAdvisorReviewOutcome::Revise {
+                            consultation_id,
+                            prompt,
+                            summary,
+                        } => {
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            notices.push(format!(
+                                "Hardening advisor review (#{consultation_id}) requested revisions before returning to sustained development: {summary}"
+                            ));
+                            return ReconcileOutcome {
+                                follow_up_prompt: Some(prompt),
+                                notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                        crate::advisor_runtime::AuditAdvisorReviewOutcome::Paused { reason } => {
+                            self.pause(Some(reason.clone()));
+                            self.sync_session_label(session);
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            notices.push(reason);
+                            return ReconcileOutcome {
+                                paused: true,
+                                notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                    }
+                }
+
+                if acceptance.satisfied {
+                    let prev_sid = session.agent().session_id();
+                    if let Err(err) = self.on_checkpoint(
+                        DecisionTrigger::HardeningComplete,
+                        active_ctx_pct,
+                        effective_code_changes,
+                        false,
+                        false,
+                        session,
+                        advisor,
+                        ralph,
+                        sync_runtime,
+                    ) {
+                        notices.push(format!("Hardening completion checkpoint error: {err}"));
+                    }
+                    let rotated = session.agent().session_id() != prev_sid;
+                    let st_after = lock(&self.state).clone();
+                    if st_after.phase == LifecyclePhase::Implementation {
+                        let prompt = self.build_ralph_continuation_prompt(session, ralph);
+                        let dispatch_id = prompt.as_ref().map(|p| {
+                            let tx_id = st_after
+                                .history
+                                .back()
+                                .map(|h| format!("h-{}", h.id))
+                                .unwrap_or_else(|| format!("impl-{}", now_millis()));
+                            self.stage_pending_dispatch(
+                                tx_id,
+                                LifecyclePhase::Implementation,
+                                st_after.active_profile.clone(),
+                                p.clone(),
+                                "returning to sustained development after verified hardening"
+                                    .to_owned(),
+                            )
+                        });
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            rotated,
+                            transitioned: true,
+                            transitioned_to_implementation: true,
+                            follow_up_prompt: prompt,
+                            dispatch_id,
+                            notices,
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                    if st_after.pending_transition.is_some() {
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            rotated,
+                            awaiting_user_approval: true,
+                            notices,
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                    if st_after.paused {
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            rotated,
+                            paused: true,
+                            notices,
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                }
+
+                // Hardening still incomplete: plan continuation (background wait, bounded follow-up, or pause).
+                match self.plan_phase_continuation(session, advisor, ralph, made_progress) {
+                    ContinuationAction::ContinuePhase { prompt, reason } => {
+                        notices.push(format!("Auto Mode continuing Hardening: {reason}"));
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            follow_up_prompt: Some(prompt),
+                            notices,
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                    ContinuationAction::WaitForBackground { reason, .. } => {
+                        notices.push(reason);
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            waiting_for_background: true,
+                            notices,
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                    ContinuationAction::PauseWithReason { reason } => {
+                        notices.push(format!("Auto Mode paused: {reason}"));
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            paused: true,
+                            notices,
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                    ContinuationAction::PhaseComplete => {
+                        let prev_sid = session.agent().session_id();
+                        let _ = self.on_checkpoint(
+                            DecisionTrigger::HardeningComplete,
+                            active_ctx_pct,
+                            effective_code_changes,
+                            false,
+                            false,
+                            session,
+                            advisor,
+                            ralph,
+                            sync_runtime,
+                        );
+                        let rotated = session.agent().session_id() != prev_sid;
+                        if lock(&self.state).phase == LifecyclePhase::Implementation {
+                            let prompt = self.build_ralph_continuation_prompt(session, ralph);
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            return ReconcileOutcome {
+                                rotated,
+                                transitioned: true,
+                                transitioned_to_implementation: true,
+                                follow_up_prompt: prompt,
+                                notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                    }
+                    ContinuationAction::Idle => {}
+                }
+            }
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                notices,
+                ..ReconcileOutcome::default()
+            };
+        }
+
+        // -------------------------------------------------------------------
+        // Phase 4: Implementation / Planning / Architecture / SpecialistEscalation
+        if matches!(
+            source,
+            ReconcileSource::Resume
+                | ReconcileSource::ApprovalCommitted
+                | ReconcileSource::ProfileReapplied
+        ) {
+            if st_snap.phase == LifecyclePhase::Implementation
+                && let Some(ralph_rt) = ralph
+                && let Some(prof) = settings.profiles.get(&st_snap.active_profile)
+            {
+                let ralph_st = self.inspect_ralph_status(Some(ralph_rt), &st_snap, &settings);
+                let should_restore = matches!(
+                    ralph_st,
+                    RalphLifecycleStatus::Suspended { .. }
+                        | RalphLifecycleStatus::Active {
+                            owned_by_other_session: true,
+                            ..
+                        }
+                ) || (prof.ralph_enabled
+                    && matches!(ralph_st, RalphLifecycleStatus::NotYetCreated));
+                if should_restore {
+                    let obj = st_snap.original_objective.clone();
+                    if let Ok((created, resumed)) = self.ensure_ralph_loop(
+                        ralph_rt,
+                        prof,
+                        &session.agent().session_id(),
+                        &obj,
+                        &mut notices,
+                    ) && (created.is_some() || resumed.is_some())
+                    {
+                        let mut st = lock(&self.state);
+                        st.suspended_ralph_loop = None;
+                        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                        self.invalidate_ralph_cache();
+                    }
+                }
+            }
+            let prompt = self.build_ralph_continuation_prompt(session, ralph);
+            let dispatch_id = prompt.as_ref().map(|p| {
+                self.stage_pending_dispatch(
+                    format!("resume-impl-{}", now_millis()),
+                    st_snap.phase,
+                    st_snap.active_profile.clone(),
+                    p.clone(),
+                    "continuing active Ralph mission".to_owned(),
+                )
+            });
+            self.sync_live_snapshot(session, advisor, ralph);
+            return ReconcileOutcome {
+                follow_up_prompt: prompt,
+                dispatch_id,
+                notices,
+                ..ReconcileOutcome::default()
+            };
+        }
+
+        if matches!(source, ReconcileSource::PostTurn { .. }) {
+            let audit_due = is_periodic_audit_due_with_context(
+                &settings,
+                &st_snap,
+                &AuditEvaluationContext {
+                    ralph_iteration: ralph_iter,
+                    verified_changed_code_files: effective_code_changes,
+                    milestone_completed: false,
+                    milestone_key: cur_git_commit.as_deref(),
+                    release_readiness: false,
+                    current_git_commit: cur_git_commit.as_deref(),
+                    unchanged_since_last_audit: unchanged_since_audit,
+                    has_critical_finding: st_snap
+                        .audit_findings
+                        .iter()
+                        .any(|f| !f.resolved && f.severity.eq_ignore_ascii_case("critical")),
+                    now_ms: now_millis(),
+                },
+            );
+            let trigger = if audit_due.is_some() {
+                Some(DecisionTrigger::AuditTriggered)
+            } else if st_snap.consecutive_failures
+                >= settings.escalation.consecutive_failures_threshold
+                || st_snap.unproductive_turns >= settings.escalation.unproductive_turns_threshold
+            {
+                Some(DecisionTrigger::RepeatedFailure)
+            } else if active_ctx_pct.is_some_and(|p| p >= settings.rotation.compact_at_percent) {
+                Some(DecisionTrigger::ContextPressure)
+            } else if ralph_cur
+                .as_ref()
+                .is_some_and(|l| l.status == LoopStatus::Active)
+            {
+                Some(DecisionTrigger::RalphIterationComplete)
+            } else {
+                None
+            };
+            if let Some(trigger) = trigger {
+                let prev_sid = session.agent().session_id();
+                let prev_phase = st_snap.phase;
+                if let Err(err) = self.on_checkpoint(
+                    trigger,
+                    active_ctx_pct,
+                    effective_code_changes,
+                    false,
+                    false,
+                    session,
+                    advisor,
+                    ralph,
+                    sync_runtime,
+                ) {
+                    notices.push(format!("Auto Mode checkpoint skipped: {err}"));
+                }
+                let rotated = session.agent().session_id() != prev_sid;
+                let st_after = lock(&self.state).clone();
+                if st_after.paused || st_after.phase.is_terminal_or_halted() {
+                    self.sync_live_snapshot(session, advisor, ralph);
+                    return ReconcileOutcome {
+                        rotated,
+                        paused: st_after.paused,
+                        notices,
+                        ..ReconcileOutcome::default()
+                    };
+                }
+                if st_after.pending_transition.is_some() {
+                    self.sync_live_snapshot(session, advisor, ralph);
+                    return ReconcileOutcome {
+                        rotated,
+                        awaiting_user_approval: true,
+                        notices,
+                        ..ReconcileOutcome::default()
+                    };
+                }
+                if st_after.phase == LifecyclePhase::IndependentAuditStage1
+                    && prev_phase != LifecyclePhase::IndependentAuditStage1
+                {
+                    let prompt = format!(
+                        "{} Begin Independent Audit Stage 1 now. Follow the isolated Stage 1 audit brief above and report your independent engineering assessment grounded in direct inspection of the repository.",
+                        crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                    );
+                    let tx_id = st_after
+                        .history
+                        .back()
+                        .map(|h| format!("h-{}", h.id))
+                        .unwrap_or_else(|| format!("audit1-{}", now_millis()));
+                    let dispatch_id = self.stage_pending_dispatch(
+                        tx_id,
+                        LifecyclePhase::IndependentAuditStage1,
+                        st_after.active_profile.clone(),
+                        prompt.clone(),
+                        "starting Independent Audit Stage 1".to_owned(),
+                    );
+                    self.sync_live_snapshot(session, advisor, ralph);
+                    return ReconcileOutcome {
+                        rotated,
+                        transitioned: true,
+                        follow_up_prompt: Some(prompt),
+                        dispatch_id: Some(dispatch_id),
+                        notices,
+                        ..ReconcileOutcome::default()
+                    };
+                }
+                if st_after.phase == LifecyclePhase::Hardening
+                    && prev_phase != LifecyclePhase::Hardening
+                {
+                    let prompt = self
+                        .build_hardening_kickoff_for_active_audit()
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{} Enter feature-freeze hardening now: resolve the confirmed audit findings without adding unrelated scope, and run fresh verification checks.",
+                                crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                            )
+                        });
+                    let tx_id = st_after
+                        .history
+                        .back()
+                        .map(|h| format!("h-{}", h.id))
+                        .unwrap_or_else(|| format!("hardening-{}", now_millis()));
+                    let dispatch_id = self.stage_pending_dispatch(
+                        tx_id,
+                        LifecyclePhase::Hardening,
+                        st_after.active_profile.clone(),
+                        prompt.clone(),
+                        "entering hardening".to_owned(),
+                    );
+                    self.sync_live_snapshot(session, advisor, ralph);
+                    return ReconcileOutcome {
+                        rotated,
+                        transitioned: true,
+                        follow_up_prompt: Some(prompt),
+                        dispatch_id: Some(dispatch_id),
+                        notices,
+                        ..ReconcileOutcome::default()
+                    };
+                }
+                self.sync_live_snapshot(session, advisor, ralph);
+                return ReconcileOutcome {
+                    rotated,
+                    transitioned: st_after.phase != prev_phase,
+                    notices,
+                    ..ReconcileOutcome::default()
+                };
+            }
+        }
+
+        self.sync_live_snapshot(session, advisor, ralph);
+        ReconcileOutcome {
+            notices,
+            ..ReconcileOutcome::default()
+        }
     }
 
     /// Injects a custom [`DecisionBackend`] (used by tests and offline simulations).
@@ -1123,7 +2778,17 @@ impl AutoRuntime {
             (p, _) => p,
         };
         let in_audit = effective_phase.is_audit();
-        let needs_independent_restart = in_audit && (executor_changed || force_restart_audit);
+        // If Stage 1 is ALREADY validly completed on disk, reassigning the
+        // executor without `--restart-audit` preserves the completed Stage 1
+        // result and applies the new auditor for Stage 2 reconciliation rather
+        // than discarding completed Stage 1 work!
+        let stage1_already_completed = effective_phase == LifecyclePhase::IndependentAuditStage1
+            && st_before
+                .active_audit
+                .as_ref()
+                .is_some_and(AuditResultRecord::is_completed_stage1);
+        let needs_independent_restart =
+            in_audit && (force_restart_audit || (executor_changed && !stage1_already_completed));
 
         if needs_independent_restart {
             let source_session_id = session.agent().session_id();
@@ -1229,6 +2894,9 @@ impl AutoRuntime {
                 st.audit_attempts_in_task = st.audit_attempts_in_task.saturating_add(1);
                 st.audit_restarts_in_task = st.audit_restarts_in_task.saturating_add(1);
                 st.audit_stage1_report = None;
+                st.audit_stage1_result = None;
+                st.pending_stage_dispatch = None;
+                st.stage_state = StageLifecycleState::Incomplete;
                 st.active_audit = Some(AuditResultRecord::new_in_progress(
                     reuse_audit_id,
                     1,
@@ -1421,6 +3089,7 @@ impl AutoRuntime {
         let mut st = lock(&self.state);
         st.paused = true;
         st.pause_reason = reason.or_else(|| Some("paused by user".to_owned()));
+        st.stage_state = StageLifecycleState::PausedOrBlocked;
         if !st.phase.is_terminal_or_halted() {
             st.pre_pause_phase = Some(st.phase);
             st.phase = LifecyclePhase::Paused;
@@ -1434,6 +3103,7 @@ impl AutoRuntime {
         let mut st = lock(&self.state);
         st.paused = true;
         st.pause_reason = Some(reason.clone());
+        st.stage_state = StageLifecycleState::PausedOrBlocked;
         if !st.phase.is_terminal_or_halted() {
             st.pre_pause_phase = Some(st.phase);
             st.phase = LifecyclePhase::Blocked;
@@ -1511,6 +3181,10 @@ impl AutoRuntime {
     }
 
     /// Resumes Auto Mode with optional explicit profile reapplication (`--reapply-profile`).
+    ///
+    /// Reconciles authoritative persisted state BEFORE dispatching work so
+    /// already-completed stages (such as a completed Stage 1 awaiting advisor
+    /// review or Stage 2 transition) are NEVER repeated or redispatched.
     pub fn resume_with_options(
         &self,
         reapply_profile: bool,
@@ -1529,27 +3203,78 @@ impl AutoRuntime {
                 ralph,
                 sync_advisor,
             )?;
-            let continuation = match outcome.follow_up_prompt {
-                Some(prompt) => ContinuationAction::ContinuePhase {
-                    prompt,
-                    reason: format!(
+            if let Some(prompt) = outcome.follow_up_prompt {
+                let phase_now = lock(&self.state).phase;
+                let prof_now = lock(&self.state).active_profile.clone();
+                let did = self.stage_pending_dispatch(
+                    format!("reapply-{}", now_millis()),
+                    phase_now,
+                    prof_now,
+                    prompt.clone(),
+                    format!(
                         "profile `{}` reapplied ({})",
                         outcome.profile_name, outcome.new_executor
                     ),
-                },
-                None => {
-                    let phase_now = lock(&self.state).phase;
-                    if phase_now == LifecyclePhase::Hardening {
-                        self.plan_phase_continuation(session, advisor, ralph, true)
-                    } else {
-                        ContinuationAction::Idle
-                    }
+                );
+                return Ok(ResumeOutcome {
+                    message: outcome.message,
+                    continuation: ContinuationAction::ContinuePhase {
+                        prompt,
+                        reason: format!(
+                            "profile `{}` reapplied ({})",
+                            outcome.profile_name, outcome.new_executor
+                        ),
+                    },
+                    transitioned_to_implementation: false,
+                    dispatch_id: Some(did),
+                    notices: Vec::new(),
+                });
+            }
+            let (cancel, _cancel_guard) = self.arm_cancellation();
+            let rec = self.reconcile_lifecycle(
+                ReconcileSource::ProfileReapplied,
+                "",
+                true,
+                session,
+                advisor,
+                ralph,
+                sync_advisor,
+                &cancel,
+            );
+            let continuation = if let Some(prompt) = rec.follow_up_prompt {
+                ContinuationAction::ContinuePhase {
+                    prompt,
+                    reason: format!(
+                        "reconciled {} after profile reapply",
+                        lock(&self.state).phase.title()
+                    ),
                 }
+            } else if rec.waiting_for_background {
+                ContinuationAction::WaitForBackground {
+                    job_ids: self
+                        .background
+                        .monitored_running_jobs()
+                        .into_iter()
+                        .map(|j| j.id)
+                        .collect(),
+                    reason: "Waiting for background verification".to_owned(),
+                }
+            } else if rec.paused {
+                ContinuationAction::PauseWithReason {
+                    reason: lock(&self.state)
+                        .pause_reason
+                        .clone()
+                        .unwrap_or_else(|| "paused".to_owned()),
+                }
+            } else {
+                ContinuationAction::Idle
             };
             return Ok(ResumeOutcome {
                 message: outcome.message,
                 continuation,
-                transitioned_to_implementation: false,
+                transitioned_to_implementation: rec.transitioned_to_implementation,
+                dispatch_id: rec.dispatch_id,
+                notices: rec.notices,
             });
         }
 
@@ -1619,14 +3344,28 @@ impl AutoRuntime {
                     message: summary,
                     continuation: ContinuationAction::PhaseComplete,
                     transitioned_to_implementation: true,
+                    dispatch_id: None,
+                    notices: Vec::new(),
                 });
             }
         }
 
         // Guard audit independence: if the configured audit profile's executor changed
-        // since this audit session started, do NOT silently mix models or keep the old one.
+        // during an INCOMPLETE audit session, do NOT silently mix models or keep the old one.
+        // If Stage 1 is already validly completed on disk, preserve it and apply the updated
+        // executor cleanly for Stage 2 reconciliation!
+        let effective_phase_before = match (st_snap.phase, st_snap.pre_pause_phase) {
+            (LifecyclePhase::Paused | LifecyclePhase::Blocked, Some(prev)) => prev,
+            (p, _) => p,
+        };
+        let stage1_already_completed = effective_phase_before
+            == LifecyclePhase::IndependentAuditStage1
+            && st_snap
+                .active_audit
+                .as_ref()
+                .is_some_and(AuditResultRecord::is_completed_stage1);
         let drift = self.detect_profile_drift(session, advisor);
-        if drift.affects_audit_independence() {
+        if drift.affects_audit_independence() && !stage1_already_completed {
             let reason = format!(
                 "Profile drift detected during active audit (configured: {}, effective session: {}). Run `/auto profile reapply --resume` (or `/auto resume --reapply-profile`) to archive incomplete audit evidence and restart Independent Audit Stage 1 cleanly on the updated auditor.",
                 drift.configured_executor, drift.effective_executor
@@ -1638,6 +3377,8 @@ impl AutoRuntime {
                 message: reason.clone(),
                 continuation: ContinuationAction::PauseWithReason { reason },
                 transitioned_to_implementation: false,
+                dispatch_id: None,
+                notices: Vec::new(),
             });
         }
 
@@ -1654,6 +3395,8 @@ impl AutoRuntime {
                 message: reason.clone(),
                 continuation: ContinuationAction::PauseWithReason { reason },
                 transitioned_to_implementation: false,
+                dispatch_id: None,
+                notices: Vec::new(),
             });
         }
 
@@ -1661,72 +3404,94 @@ impl AutoRuntime {
         self.sync_session_label(session);
         sync_advisor();
         self.invalidate_ralph_cache();
-        let st_now = lock(&self.state).clone();
-        let phase_now = st_now.phase;
-        let continuation = if phase_now == LifecyclePhase::Hardening {
-            self.plan_phase_continuation(session, advisor, ralph, true)
-        } else if phase_now == LifecyclePhase::IndependentAuditStage1 {
-            ContinuationAction::ContinuePhase {
-                prompt: format!(
-                    "{} Continue Independent Audit Stage 1 now. Inspect the repository directly and complete your independent engineering assessment.",
-                    crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
-                ),
-                reason: "continuing resumed Independent Audit Stage 1".to_owned(),
+
+        // Unified deterministic lifecycle reconciliation: never blindly re-dispatch
+        // an already-completed stage!
+        let (cancel, _cancel_guard) = self.arm_cancellation();
+        let rec = self.reconcile_lifecycle(
+            ReconcileSource::Resume,
+            "",
+            true,
+            session,
+            advisor,
+            ralph,
+            sync_advisor,
+            &cancel,
+        );
+        let phase_now = lock(&self.state).phase;
+        let continuation = if rec.transitioned_to_implementation {
+            if let Some(prompt) = rec.follow_up_prompt {
+                ContinuationAction::ContinuePhase {
+                    prompt,
+                    reason: format!("transitioned to {} and restored mission", phase_now.title()),
+                }
+            } else {
+                ContinuationAction::PhaseComplete
             }
-        } else if phase_now == LifecyclePhase::IndependentAuditStage2 {
-            let audit_id = st_now
-                .active_audit
-                .as_ref()
-                .map(|a| a.audit_id.clone())
-                .filter(|id| !id.is_empty())
-                .unwrap_or_else(|| {
-                    format!(
-                        "audit-{}-{}",
-                        st_now.task_id.max(1),
-                        st_now.audits_in_task.max(1)
-                    )
-                });
-            let (_, git_commit, _) = read_git_snapshot(&self.workspace_root);
-            let contract = audit_result_contract_instructions(&audit_id, 2, &git_commit);
-            ContinuationAction::ContinuePhase {
-                prompt: format!(
-                    "{} Continue Independent Audit Stage 2 now and submit the authoritative structured audit result via `{}` (or fenced JSON).\n\n{contract}",
-                    crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
-                    AUDIT_RESULT_TOOL_NAME
-                ),
-                reason: "continuing resumed Independent Audit Stage 2 structured submission"
-                    .to_owned(),
+        } else if let Some(prompt) = rec.follow_up_prompt {
+            let reason = if rec.transitioned {
+                format!("advanced deterministically to {}", phase_now.title())
+            } else {
+                format!("continuing resumed {}", phase_now.title())
+            };
+            ContinuationAction::ContinuePhase { prompt, reason }
+        } else if rec.waiting_for_background {
+            ContinuationAction::WaitForBackground {
+                job_ids: self
+                    .background
+                    .monitored_running_jobs()
+                    .into_iter()
+                    .map(|j| j.id)
+                    .collect(),
+                reason: "Waiting for monitored background verification job(s)".to_owned(),
+            }
+        } else if rec.paused {
+            ContinuationAction::PauseWithReason {
+                reason: lock(&self.state)
+                    .pause_reason
+                    .clone()
+                    .or_else(|| rec.notices.last().cloned())
+                    .unwrap_or_else(|| "paused awaiting operator resolution".to_owned()),
             }
         } else {
             ContinuationAction::Idle
         };
-        self.sync_live_snapshot(session, advisor, ralph);
-        let msg = match &continuation {
-            ContinuationAction::ContinuePhase { reason, .. } => {
-                format!(
-                    "Auto Mode resumed in {} ({reason}); continuing active mission without repeating completed work.",
-                    phase_now.title()
-                )
-            }
-            ContinuationAction::WaitForBackground { job_ids, reason } => {
-                format!(
-                    "Auto Mode resumed in {}; waiting for {} active background job(s) ({}): {reason}",
-                    phase_now.title(),
-                    job_ids.len(),
-                    job_ids.join(", ")
-                )
-            }
-            ContinuationAction::PauseWithReason { reason } => {
-                format!("Auto Mode paused: {reason}")
-            }
-            ContinuationAction::PhaseComplete | ContinuationAction::Idle => {
-                format!("Auto Mode resumed in {}.", phase_now.title())
+
+        let msg = if rec.awaiting_user_approval {
+            format!(
+                "Auto Mode reconciled in {} (Assisted Auto transition staged; run `/auto approve` or `/auto reject`).",
+                phase_now.title()
+            )
+        } else {
+            match &continuation {
+                ContinuationAction::ContinuePhase { reason, .. } => {
+                    format!(
+                        "Auto Mode resumed in {} ({reason}); continuing active mission without repeating completed work.",
+                        phase_now.title()
+                    )
+                }
+                ContinuationAction::WaitForBackground { job_ids, reason } => {
+                    format!(
+                        "Auto Mode resumed in {}; waiting for {} active background job(s) ({}): {reason}",
+                        phase_now.title(),
+                        job_ids.len(),
+                        job_ids.join(", ")
+                    )
+                }
+                ContinuationAction::PauseWithReason { reason } => {
+                    format!("Auto Mode paused: {reason}")
+                }
+                ContinuationAction::PhaseComplete | ContinuationAction::Idle => {
+                    format!("Auto Mode resumed in {}.", phase_now.title())
+                }
             }
         };
         Ok(ResumeOutcome {
             message: msg,
             continuation,
-            transitioned_to_implementation: false,
+            transitioned_to_implementation: rec.transitioned_to_implementation,
+            dispatch_id: rec.dispatch_id,
+            notices: rec.notices,
         })
     }
 
@@ -2220,6 +3985,9 @@ impl AutoRuntime {
             },
             profile_drift: Some(ov.profile_drift.clone()),
             next_audit_schedule: Some(self.compute_live_audit_schedule(ralph)),
+            stage_state: ov.stage_state.title().to_owned(),
+            unmet_prerequisite: ov.unmet_prerequisite.clone(),
+            ralph_status: Some(ov.ralph_status.clone()),
         };
         let _ = save_live_session_snapshot(&self.agent_dir, &self.workspace_root, &snapshot);
     }
@@ -2254,29 +4022,14 @@ impl AutoRuntime {
     fn read_ralph_summary_cached(
         &self,
         ralph: Option<&RalphRuntime>,
-        suspended_name: Option<&str>,
-    ) -> String {
+        st: &PersistedAutoState,
+        settings: &AutoSettings,
+    ) -> (String, RalphLifecycleStatus) {
+        let status = self.inspect_ralph_status(ralph, st, settings);
         let now = now_millis();
-        {
-            let cache = lock(&self.ralph_summary_cache);
-            if cache.0 > 0 && now.saturating_sub(cache.0) < 750 {
-                return cache.1.clone();
-            }
-        }
-        let summary = ralph
-            .and_then(|r| r.current().ok().flatten())
-            .map(|loop_state| loop_state.summary())
-            .or_else(|| {
-                suspended_name.map(|name| {
-                    ralph
-                        .and_then(|r| r.store().named(name).ok())
-                        .map(|l| format!("suspended: {}", l.summary()))
-                        .unwrap_or_else(|| format!("suspended ({name})"))
-                })
-            })
-            .unwrap_or_else(|| "inactive".to_owned());
+        let summary = status.summary_text();
         *lock(&self.ralph_summary_cache) = (now, summary.clone());
-        summary
+        (summary, status)
     }
 
     /// Produces an [`AutoOverview`] for sidebar and `/auto status` without
@@ -2317,8 +4070,7 @@ impl AutoRuntime {
         } else {
             "off".to_owned()
         };
-        let ralph_summary =
-            self.read_ralph_summary_cached(ralph, st.suspended_ralph_loop.as_deref());
+        let (ralph_summary, ralph_status) = self.read_ralph_summary_cached(ralph, &st, &settings);
         let decision_engine = format!(
             "{}/{}",
             settings.decision.provider.as_str(),
@@ -2335,12 +4087,11 @@ impl AutoRuntime {
         let jobs = self.background.list();
         let active_background_jobs = jobs.iter().filter(|j| j.status.is_active()).count();
         let completed_background_jobs = jobs.iter().filter(|j| j.status.is_terminal()).count();
-        let ralph_iter_fast = ralph_summary
-            .split("iter ")
-            .nth(1)
-            .and_then(|s| s.split('/').next())
-            .and_then(|n| n.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        let ralph_iter_fast = match &ralph_status {
+            RalphLifecycleStatus::Active { iteration, .. }
+            | RalphLifecycleStatus::Suspended { iteration, .. } => *iteration,
+            _ => 0,
+        };
         let next_audit_schedule = compute_next_audit_schedule(
             &settings,
             &st,
@@ -2350,16 +4101,119 @@ impl AutoRuntime {
             now_millis(),
         );
         let profile_drift = self.detect_profile_drift(session, advisor);
+        let stage_state = st.effective_stage_state(&settings, advisor.paused().is_some());
+        let audit_advisor_enabled = self.is_audit_advisor_required(&settings, &st, advisor);
+        let unmet_prerequisite = if st.paused {
+            st.pause_reason.clone()
+        } else if st.pending_transition.is_some() {
+            Some("Waiting for user approval (/auto approve or /auto reject)".to_owned())
+        } else if active_background_jobs > 0 {
+            Some(format!(
+                "Waiting for {active_background_jobs} active background verification job(s)"
+            ))
+        } else if st.phase == LifecyclePhase::IndependentAuditStage1
+            && st
+                .active_audit
+                .as_ref()
+                .is_some_and(AuditResultRecord::is_completed_stage1)
+        {
+            let rec = st.active_audit.as_ref().expect("checked");
+            if audit_advisor_enabled && !rec.has_valid_advisor_approval() {
+                Some(format!(
+                    "Waiting for mandatory advisor review on Stage 1 `{}` rev {} before Stage 2 transition",
+                    rec.audit_id, rec.revision_number
+                ))
+            } else {
+                Some(format!(
+                    "Transition pending: completed Stage 1 `{}` ready to advance to Stage 2",
+                    rec.audit_id
+                ))
+            }
+        } else if st.phase == LifecyclePhase::IndependentAuditStage2
+            && st
+                .active_audit
+                .as_ref()
+                .is_some_and(AuditResultRecord::is_completed_stage2)
+        {
+            let rec = st.active_audit.as_ref().expect("checked");
+            if audit_advisor_enabled && !rec.has_valid_advisor_approval() {
+                Some(format!(
+                    "Waiting for mandatory advisor review on Stage 2 `{}` rev {}",
+                    rec.audit_id, rec.revision_number
+                ))
+            } else {
+                Some(format!(
+                    "Transition pending: completed Stage 2 `{}` ready to reconcile",
+                    rec.audit_id
+                ))
+            }
+        } else if st
+            .pending_stage_dispatch
+            .as_ref()
+            .is_some_and(|p| !p.dispatched && p.target_phase == st.phase)
+        {
+            Some(format!(
+                "Transition pending: next-stage dispatch for {} queued",
+                st.phase.title()
+            ))
+        } else if st.phase == LifecyclePhase::Hardening {
+            let open_blk = st.open_blocking_findings_count();
+            if open_blk > 0 {
+                Some(format!(
+                    "{open_blk} open blocking audit finding(s) remain in hardening"
+                ))
+            } else if !st.hardening_resolution_submitted {
+                Some(
+                    "Waiting for structured hardening resolution (`resolve_audit_findings`)"
+                        .to_owned(),
+                )
+            } else if audit_advisor_enabled && !st.hardening_advisor_reviewed {
+                Some("Waiting for mandatory hardening advisor review".to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let next_checkpoint = if st.pending_transition.is_some() {
             "awaiting approval (/auto approve)".to_owned()
         } else if st.paused {
             "paused (/auto resume)".to_owned()
+        } else if st.phase == LifecyclePhase::Completed {
+            "mission completed".to_owned()
         } else if active_background_jobs > 0 {
-            format!("waiting on {active_background_jobs} background job(s)")
+            format!("waiting for background verification ({active_background_jobs} job(s))")
+        } else if stage_state == StageLifecycleState::AdvisorReviewPending {
+            "waiting for mandatory review".to_owned()
+        } else if stage_state == StageLifecycleState::TransitionPending
+            || st
+                .pending_stage_dispatch
+                .as_ref()
+                .is_some_and(|p| !p.dispatched && p.target_phase == st.phase)
+        {
+            "transition pending".to_owned()
+        } else if st.phase == LifecyclePhase::IndependentAuditStage1
+            && st
+                .active_audit
+                .as_ref()
+                .is_some_and(AuditResultRecord::is_completed_stage1)
+        {
+            if audit_advisor_enabled
+                && !st
+                    .active_audit
+                    .as_ref()
+                    .is_some_and(AuditResultRecord::has_valid_advisor_approval)
+            {
+                "waiting for mandatory review (Stage 1 -> Stage 2)".to_owned()
+            } else {
+                "transition pending (Stage 1 -> Stage 2)".to_owned()
+            }
         } else if st.phase == LifecyclePhase::Hardening {
             let open_blk = st.open_blocking_findings_count();
             if open_blk > 0 {
                 format!("hardening ({open_blk} blocking left)")
+            } else if audit_advisor_enabled && !st.hardening_advisor_reviewed {
+                "waiting for mandatory review (hardening)".to_owned()
             } else {
                 "hardening completion gate".to_owned()
             }
@@ -2382,12 +4236,32 @@ impl AutoRuntime {
             .active_audit
             .as_ref()
             .map_or(0, AuditResultRecord::open_suspected_count);
-        let active_audit_status = st
-            .active_audit
-            .as_ref()
-            .map(|a| format!("{} (stage {})", a.status.as_str(), a.stage));
+        let active_audit_status = st.active_audit.as_ref().map(|a| {
+            format!(
+                "{} (stage {}, rev {}, advisor_reviewed={})",
+                a.status.as_str(),
+                a.stage,
+                a.revision_number,
+                a.has_valid_advisor_approval()
+            )
+        });
+        let audit_advisor_approval_summary = st.active_audit.as_ref().and_then(|a| {
+            a.advisor_approval.as_ref().map(|ap| {
+                format!(
+                    "#{} {} ({}, audit={} stage {} rev {})",
+                    ap.consultation_id,
+                    ap.verdict,
+                    ap.advisor_identity,
+                    ap.audit_id,
+                    ap.stage,
+                    ap.result_revision
+                )
+            })
+        });
         let inconsistent_audit_notice = st.inconsistent_audit_notice.clone();
         let paused_verified_hardening_notice = st.detect_paused_verified_hardening_recovery();
+        let completed_stage1_recovery_notice = st.detect_completed_stage1_recovery();
+        let completed_stage2_recovery_notice = st.detect_completed_stage2_recovery();
         let archived_sessions_count = st.archived_sessions.len();
         let last_decision = st.history.back().cloned();
         let audit_attempts = st.audit_attempts_in_task.max(st.audits_in_task);
@@ -2396,6 +4270,8 @@ impl AutoRuntime {
             mode: settings.mode,
             mode_source,
             phase: st.phase,
+            stage_state,
+            unmet_prerequisite,
             paused: st.paused,
             pause_reason: st.pause_reason,
             active_profile: st.active_profile,
@@ -2405,6 +4281,7 @@ impl AutoRuntime {
             active_advisor,
             active_arbitrator,
             ralph_summary,
+            ralph_status,
             decision_engine,
             summarizer,
             last_decision,
@@ -2417,8 +4294,11 @@ impl AutoRuntime {
             blocking_audit_findings,
             suspected_audit_findings,
             active_audit_status,
+            audit_advisor_approval_summary,
             inconsistent_audit_notice,
             paused_verified_hardening_notice,
+            completed_stage1_recovery_notice,
+            completed_stage2_recovery_notice,
             hardening_cycles: st.hardening_cycles_in_task,
             hardening_continuation_turns: st.hardening_continuation_turns,
             hardening_resolution_submitted: st.hardening_resolution_submitted,
@@ -2825,6 +4705,55 @@ impl AutoRuntime {
                 plan: None,
             };
         }
+        // Deterministic lifecycle invariant (Section 6 & 7): if a completed
+        // Stage 1 or Stage 2 audit result is already persisted, reconcile it
+        // deterministically BEFORE consulting Jev so Jev's discretionary
+        // `task-continuation` retention NEVER pins or repeats a completed stage!
+        let has_completed_audit_stage = (st_snapshot.phase
+            == LifecyclePhase::IndependentAuditStage1
+            && st_snapshot
+                .active_audit
+                .as_ref()
+                .is_some_and(AuditResultRecord::is_completed_stage1))
+            || (st_snapshot.phase == LifecyclePhase::IndependentAuditStage2
+                && st_snapshot
+                    .active_audit
+                    .as_ref()
+                    .is_some_and(AuditResultRecord::is_completed_stage2));
+        if has_completed_audit_stage {
+            let (cancel, _cancel_guard) = self.arm_cancellation();
+            let rec = self.reconcile_lifecycle(
+                ReconcileSource::StartupRecovery,
+                "",
+                true,
+                session,
+                advisor,
+                ralph,
+                sync_advisor,
+                &cancel,
+            );
+            if rec.paused {
+                let reason = lock(&self.state)
+                    .pause_reason
+                    .clone()
+                    .or_else(|| rec.notices.last().cloned())
+                    .unwrap_or_else(|| "Auto Mode paused during audit reconciliation.".to_owned());
+                return PromptHookResult::Paused { reason, plan: None };
+            }
+            if rec.awaiting_user_approval
+                && let Some(pending) = lock(&self.state).pending_transition.clone()
+            {
+                let summary = format_plan_approval_summary(&pending.plan);
+                return PromptHookResult::AwaitingApproval {
+                    plan: pending.plan,
+                    summary,
+                };
+            }
+            return PromptHookResult::Proceed {
+                applied_plan: None,
+                notices: rec.notices,
+            };
+        }
         let in_protected_phase = st_snapshot.phase.is_audit()
             || st_snapshot.phase == LifecyclePhase::Hardening
             || st_snapshot.active_audit.is_some();
@@ -3084,20 +5013,130 @@ impl AutoRuntime {
         ralph: Option<&RalphRuntime>,
         sync_advisor: &dyn Fn(),
     ) -> Result<Vec<String>, String> {
+        let (notices, _, _) =
+            self.approve_pending_with_dispatch(session, advisor, ralph, sync_advisor)?;
+        Ok(notices)
+    }
+
+    /// Approves a staged Assisted Auto [`PendingTransition`] and returns
+    /// `(notices, optional_follow_up_prompt, optional_dispatch_id)` so the
+    /// frontend dispatches the next lifecycle stage immediately without idling.
+    #[allow(clippy::type_complexity)]
+    pub fn approve_pending_with_dispatch(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_advisor: &dyn Fn(),
+    ) -> Result<(Vec<String>, Option<String>, Option<String>), String> {
         let pending = lock(&self.state)
             .pending_transition
             .take()
             .ok_or_else(|| "No pending Auto Mode transition awaits approval.".to_owned())?;
         let mut plan = pending.plan;
         plan.requires_user_approval = false;
-        let result = self.execute_plan(&plan, session, advisor, ralph, sync_advisor);
-        if result.is_err() {
-            // Preserve state cleanly.
-            let st = lock(&self.state);
-            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        let prev_phase = lock(&self.state).phase;
+
+        // Special deterministic Stage 1 -> Stage 2 progression path preserving
+        // Stage 1 evidence and building the authoritative Stage 2 prompt.
+        if prev_phase == LifecyclePhase::IndependentAuditStage1
+            && plan.target_phase == LifecyclePhase::IndependentAuditStage2
+        {
+            let st_now = lock(&self.state).clone();
+            let narrative = st_now
+                .audit_stage1_report
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    st_now.active_audit.as_ref().map(|r| {
+                        if !r.raw_narrative_excerpt.trim().is_empty() {
+                            r.raw_narrative_excerpt.clone()
+                        } else {
+                            r.synthesized_stage1_summary()
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            let (prompt, dispatch_id) = self.complete_audit_stage1_with_dispatch(
+                narrative,
+                Some(session),
+                advisor.consultation_count(),
+            )?;
+            sync_advisor();
+            self.sync_live_snapshot(session, advisor, ralph);
+            return Ok((
+                vec![
+                    "Approved Assisted Auto transition: advancing from Independent Audit Stage 1 to Stage 2 reconciliation."
+                        .to_owned(),
+                ],
+                Some(prompt),
+                Some(dispatch_id),
+            ));
         }
-        self.sync_live_snapshot(session, advisor, ralph);
-        result
+
+        let result = self.execute_plan(&plan, session, advisor, ralph, sync_advisor);
+        match result {
+            Ok(notices) => {
+                let st_after = lock(&self.state).clone();
+                let next_prompt = if st_after.phase == LifecyclePhase::IndependentAuditStage1
+                    && prev_phase != LifecyclePhase::IndependentAuditStage1
+                {
+                    Some((
+                        format!(
+                            "{} Begin Independent Audit Stage 1 now. Follow the isolated Stage 1 audit brief above and report your independent engineering assessment grounded in direct inspection of the repository.",
+                            crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                        ),
+                        "approved transition into Independent Audit Stage 1".to_owned(),
+                    ))
+                } else if st_after.phase == LifecyclePhase::Hardening
+                    && prev_phase != LifecyclePhase::Hardening
+                {
+                    Some((
+                        self.build_hardening_kickoff_for_active_audit()
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{} Enter feature-freeze hardening now: resolve the confirmed audit findings without adding unrelated scope, and run fresh verification checks.",
+                                    crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                                )
+                            }),
+                        "approved transition into targeted hardening".to_owned(),
+                    ))
+                } else if st_after.phase == LifecyclePhase::Implementation
+                    && (prev_phase.is_audit() || prev_phase == LifecyclePhase::Hardening)
+                {
+                    self.build_ralph_continuation_prompt(session, ralph)
+                        .map(|p| (p, "approved return to sustained development".to_owned()))
+                } else {
+                    None
+                };
+                let (follow_up, dispatch_id) = match next_prompt {
+                    Some((prompt, reason)) => {
+                        let tx_id = st_after
+                            .history
+                            .back()
+                            .map(|h| format!("h-{}", h.id))
+                            .unwrap_or_else(|| format!("approve-{}", now_millis()));
+                        let did = self.stage_pending_dispatch(
+                            tx_id,
+                            st_after.phase,
+                            st_after.active_profile.clone(),
+                            prompt.clone(),
+                            reason,
+                        );
+                        (Some(prompt), Some(did))
+                    }
+                    None => (None, None),
+                };
+                self.sync_live_snapshot(session, advisor, ralph);
+                Ok((notices, follow_up, dispatch_id))
+            }
+            Err(err) => {
+                let st = lock(&self.state);
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                self.sync_live_snapshot(session, advisor, ralph);
+                Err(err)
+            }
+        }
     }
 
     /// Rejects a staged Assisted Auto [`PendingTransition`], retaining current profile.
@@ -3289,6 +5328,15 @@ impl AutoRuntime {
             effective_trigger
         };
 
+        let audit_blocking_mandatory = eval_trigger == DecisionTrigger::AuditComplete
+            && st_snap.phase.is_audit()
+            && st_snap.active_audit.as_ref().is_some_and(|a| {
+                a.status.is_valid_submitted_outcome()
+                    && (a.has_blocking_findings() || a.requires_hardening)
+            })
+            && !(settings.audit.two_stage_independent
+                && st_snap.phase == LifecyclePhase::IndependentAuditStage1);
+
         let decision_gate_ok =
             check_decision_gate(eval_trigger, &settings, &st_snap, now_millis()).is_ok();
         if !decision_gate_ok {
@@ -3307,6 +5355,50 @@ impl AutoRuntime {
                     0,
                     0.0,
                 );
+                let notices = self.execute_plan(&plan, session, advisor, ralph, sync_advisor)?;
+                for n in notices {
+                    self.notices.push(NOTICE_KIND, n);
+                }
+                self.sync_live_snapshot(session, advisor, ralph);
+                return Ok(Some(plan));
+            }
+            if audit_blocking_mandatory {
+                let plan = build_deterministic_audit_hardening_plan(
+                    &st_snap,
+                    &settings,
+                    &self.catalog,
+                    &input,
+                    Some("skipped due to Jev decision cooldown/budget gate"),
+                );
+                if plan.pause_required {
+                    let reason = if !plan.rejections.is_empty() {
+                        plan.rejections.join("; ")
+                    } else {
+                        plan.rationale.clone()
+                    };
+                    self.record_history_with_phases(
+                        &plan,
+                        st_snap.phase,
+                        LifecyclePhase::Paused,
+                        false,
+                        plan.canonical_policy_outcome(),
+                    );
+                    self.pause(Some(reason));
+                    self.sync_session_label(session);
+                    self.sync_live_snapshot(session, advisor, ralph);
+                    return Ok(Some(plan));
+                }
+                if plan.requires_user_approval {
+                    let summary = self.stage_assisted_plan(
+                        &plan,
+                        eval_trigger.as_str(),
+                        session,
+                        advisor,
+                        ralph,
+                    );
+                    self.notices.push(NOTICE_KIND, summary);
+                    return Ok(Some(plan));
+                }
                 let notices = self.execute_plan(&plan, session, advisor, ralph, sync_advisor)?;
                 for n in notices {
                     self.notices.push(NOTICE_KIND, n);
@@ -3457,6 +5549,17 @@ impl AutoRuntime {
                             ..OrchestrationPlan::default()
                         }
                     }
+                } else if audit_blocking_mandatory {
+                    // Validated blocking audit findings MUST enter Hardening (or pause
+                    // explicitly if no hardening profile / max cycles) even when Jev
+                    // times out, returns 429/503, or produces malformed output!
+                    build_deterministic_audit_hardening_plan(
+                        &st_snap,
+                        &settings,
+                        &self.catalog,
+                        &input,
+                        Some(&format!("unavailable ({msg})")),
+                    )
                 } else {
                     if settings.decision.on_failure
                         == crate::auto_config::DecisionFailurePolicy::Pause
@@ -3479,6 +5582,7 @@ impl AutoRuntime {
                 && plan.jev_recommendation_status != "jev-unavailable"
                 && plan.jev_recommendation_status
                     != "deterministic-hardening-complete-jev-unavailable"
+                && plan.jev_recommendation_status != "deterministic-audit-hardening-jev-unavailable"
             {
                 st.decisions_in_task = st.decisions_in_task.saturating_add(1);
                 st.decisions_in_session = st.decisions_in_session.saturating_add(1);
@@ -4159,10 +6263,36 @@ impl AutoRuntime {
             st.active_audit.as_ref(),
         ) {
             Ok(record) => {
+                let is_duplicate = st.active_audit.as_ref().is_some_and(|prior| {
+                    prior.audit_id == record.audit_id
+                        && prior.stage == record.stage
+                        && prior.revision_number == record.revision_number
+                        && !prior.submitted_via.is_empty()
+                        && prior.effective_content_hash() == record.effective_content_hash()
+                });
+                let event_key = format!(
+                    "audit-submit:{}:{}:{}:{}",
+                    record.audit_id,
+                    record.stage,
+                    record.revision_number,
+                    record.effective_content_hash()
+                );
+                if is_duplicate {
+                    let _ = st.record_processed_event(&event_key);
+                    let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                    drop(st);
+                    return Ok(record);
+                }
+                let _ = st.record_processed_event(&event_key);
                 st.sync_audit_findings_from_result(&record);
                 st.active_audit = Some(record.clone());
                 st.last_audit_result = Some(record.clone());
                 st.inconsistent_audit_notice = None;
+                st.stage_state = if record.has_valid_advisor_approval() {
+                    StageLifecycleState::AdvisorReviewApproved
+                } else {
+                    StageLifecycleState::ResultValidated
+                };
                 let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
                 drop(st);
                 self.invalidate_cache();
@@ -4172,6 +6302,7 @@ impl AutoRuntime {
                         "auditId": record.audit_id,
                         "stage": record.stage,
                         "revision": record.revision_number,
+                        "contentHash": record.content_hash,
                         "status": record.status.as_str(),
                         "confirmedFindings": record.confirmed_findings.len(),
                         "blockingFindings": record.open_blocking_count(),
@@ -4501,15 +6632,29 @@ impl AutoRuntime {
         let mut st = lock(&self.state);
         if let Some(ref mut rec) = st.active_audit {
             rec.status = AuditCompletionStatus::AwaitingReview;
+            st.stage_state = StageLifecycleState::AdvisorReviewPending;
             let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         }
     }
 
-    pub fn mark_audit_advisor_reviewed(&self, consultation_id: Option<u64>) {
+    /// Associates a structured, verified [`AdvisorAuditApproval`] with the active
+    /// audit record (binding exact `audit_id`, `stage`, `result_revision`, and
+    /// `content_hash`). Idempotent on duplicate completion events.
+    pub fn mark_audit_advisor_approved(&self, approval: AdvisorAuditApproval) {
         let mut st = lock(&self.state);
-        if let Some(ref mut rec) = st.active_audit {
+        let event_key = format!(
+            "advisor-approval:{}:{}:{}:{}",
+            approval.audit_id, approval.stage, approval.result_revision, approval.consultation_id
+        );
+        let _ = st.record_processed_event(&event_key);
+        let updated = if let Some(ref mut rec) = st.active_audit
+            && rec.audit_id == approval.audit_id
+            && rec.stage == approval.stage
+            && rec.revision_number == approval.result_revision
+        {
             rec.advisor_review_completed = true;
-            rec.advisor_review_consultation_id = consultation_id;
+            rec.advisor_review_consultation_id = Some(approval.consultation_id);
+            rec.advisor_approval = Some(approval);
             rec.outstanding_review_requirements.clear();
             if rec.status == AuditCompletionStatus::AwaitingReview {
                 rec.status = if !rec.confirmed_findings.is_empty() {
@@ -4520,7 +6665,60 @@ impl AutoRuntime {
                     AuditCompletionStatus::CompletedClean
                 };
             }
-            st.last_audit_result = Some(rec.clone());
+            Some(rec.clone())
+        } else {
+            None
+        };
+        if let Some(rec) = updated {
+            st.stage_state = StageLifecycleState::AdvisorReviewApproved;
+            st.last_audit_result = Some(rec);
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        self.invalidate_cache();
+    }
+
+    pub fn mark_audit_advisor_reviewed(&self, consultation_id: Option<u64>) {
+        let mut st = lock(&self.state);
+        let updated = if let Some(ref mut rec) = st.active_audit {
+            rec.advisor_review_completed = true;
+            rec.advisor_review_consultation_id = consultation_id;
+            if let Some(cid) = consultation_id {
+                let hash = rec.effective_content_hash();
+                rec.advisor_approval
+                    .get_or_insert_with(|| AdvisorAuditApproval {
+                        audit_id: rec.audit_id.clone(),
+                        stage: rec.stage,
+                        result_revision: rec.revision_number,
+                        content_hash: hash,
+                        advisor_identity: "configured-advisor".to_owned(),
+                        consultation_id: cid,
+                        review_purpose: if rec.stage == 1 {
+                            "audit-stage-1-review".to_owned()
+                        } else {
+                            "audit-stage-2-review".to_owned()
+                        },
+                        verdict: "proceed".to_owned(),
+                        timestamp_ms: now_millis(),
+                        outstanding_objections: Vec::new(),
+                    });
+            }
+            rec.outstanding_review_requirements.clear();
+            if rec.status == AuditCompletionStatus::AwaitingReview {
+                rec.status = if !rec.confirmed_findings.is_empty() {
+                    AuditCompletionStatus::CompletedWithConfirmedFindings
+                } else if !rec.suspected_findings.is_empty() {
+                    AuditCompletionStatus::CompletedWithSuspectedFindings
+                } else {
+                    AuditCompletionStatus::CompletedClean
+                };
+            }
+            Some(rec.clone())
+        } else {
+            None
+        };
+        if let Some(rec) = updated {
+            st.stage_state = StageLifecycleState::AdvisorReviewApproved;
+            st.last_audit_result = Some(rec);
             let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         }
         self.invalidate_cache();
@@ -4537,9 +6735,11 @@ impl AutoRuntime {
     ) {
         let mut st = lock(&self.state);
         st.audit_start_advisor_consultations = consultations_now;
+        st.stage_state = StageLifecycleState::AdvisorRevisionRequired;
         if let Some(ref mut rec) = st.active_audit {
             rec.advisor_review_completed = false;
             rec.advisor_review_consultation_id = Some(consultation_id);
+            rec.advisor_approval = None;
             rec.submitted_via.clear();
             rec.status = AuditCompletionStatus::InProgress;
             let trimmed = summary.trim();
@@ -4676,9 +6876,11 @@ impl AutoRuntime {
 
     /// Records Stage-1 independent audit output and advances to Stage-2 comparison
     /// (Section 13/15 two-stage audit), restoring the pre-audit handover that was
-    /// withheld during Stage 1 isolation.
+    /// withheld during Stage 1 isolation and preserving any structured Stage 1
+    /// evidence.
     pub fn complete_audit_stage1(&self, stage1_assessment: String) -> Result<String, String> {
-        self.complete_audit_stage1_inner(stage1_assessment, None, 0)
+        let (prompt, _) = self.complete_audit_stage1_with_dispatch(stage1_assessment, None, 0)?;
+        Ok(prompt)
     }
 
     /// Live runtime variant of [`Self::complete_audit_stage1`] that also updates
@@ -4689,22 +6891,30 @@ impl AutoRuntime {
         session: &SessionRuntime,
         advisor_consultations_now: u32,
     ) -> Result<String, String> {
-        self.complete_audit_stage1_inner(
+        let (prompt, _) = self.complete_audit_stage1_with_dispatch(
             stage1_assessment,
             Some(session),
             advisor_consultations_now,
-        )
+        )?;
+        Ok(prompt)
     }
 
-    fn complete_audit_stage1_inner(
+    /// Deterministic Stage 1 -> Stage 2 progression returning `(stage2_prompt, dispatch_id)`.
+    ///
+    /// Preserves structured Stage 1 findings and advisor approval in
+    /// `audit_stage1_result`, passes the real `audit_id` (never `"audit-current"`)
+    /// into the Stage 2 contract, persists a durable [`PendingStageDispatch`] for
+    /// crash recovery, and never double-increments `audits_in_task`.
+    pub fn complete_audit_stage1_with_dispatch(
         &self,
         stage1_assessment: String,
         session: Option<&SessionRuntime>,
         advisor_consultations_now: u32,
-    ) -> Result<String, String> {
+    ) -> Result<(String, String), String> {
         let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
         let (_, git_commit, _) = read_git_snapshot(&self.workspace_root);
-        let (prompt, st_snap) = {
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        let (prompt, dispatch_id, st_snap) = {
             let mut st = lock(&self.state);
             if st.phase != LifecyclePhase::IndependentAuditStage1 {
                 return Err(format!(
@@ -4712,18 +6922,47 @@ impl AutoRuntime {
                     st.phase.as_str()
                 ));
             }
-            let audit_id = st
-                .active_audit
+            let stage1_record = st.active_audit.clone().filter(|a| a.stage == 1);
+            let audit_id = stage1_record
                 .as_ref()
                 .map(|a| a.audit_id.clone())
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| {
                     format!("audit-{}-{}", st.task_id.max(1), st.audits_in_task.max(1))
                 });
-            st.audit_stage1_report = Some(stage1_assessment.clone());
+            let effective_assessment = if !stage1_assessment.trim().is_empty() {
+                stage1_assessment
+            } else if let Some(ref s1) = stage1_record {
+                s1.synthesized_stage1_summary()
+            } else {
+                "Stage 1 independent assessment completed.".to_owned()
+            };
+            let prior_unresolved_defects: Vec<String> = st
+                .audit_findings
+                .iter()
+                .filter(|f| !f.resolved)
+                .map(|f| {
+                    let blk = if f.blocking {
+                        "blocking"
+                    } else {
+                        "non-blocking"
+                    };
+                    format!("[{}] ({}, {blk}) {}", f.finding_id, f.severity, f.summary)
+                })
+                .collect();
+            st.audit_stage1_report = Some(effective_assessment.clone());
+            if let Some(ref s1) = stage1_record
+                && s1.is_completed_stage1()
+            {
+                st.audit_stage1_result = Some(s1.clone());
+            }
             st.phase = LifecyclePhase::IndependentAuditStage2;
             st.audit_start_advisor_consultations = advisor_consultations_now;
-            st.active_audit = Some(AuditResultRecord::new_in_progress(audit_id, 2, git_commit));
+            st.active_audit = Some(AuditResultRecord::new_in_progress(
+                audit_id.clone(),
+                2,
+                git_commit,
+            ));
             let handover = st
                 .audit_prior_handover
                 .take()
@@ -4741,6 +6980,29 @@ impl AutoRuntime {
                     )
                 });
             let profile_name = st.active_profile.clone();
+            let prompt = build_audit_stage2_prompt_with_evidence(
+                &audit_id,
+                &effective_assessment,
+                st.audit_stage1_result.as_ref(),
+                &prior_unresolved_defects,
+                &handover,
+                &redactor,
+            );
+            let transition_id = format!("tx-stage1-to-2-{}-{seq}", now_millis());
+            let dispatch_id = format!("disp-{}-{seq}-stage2", now_millis());
+            st.pending_stage_dispatch = Some(PendingStageDispatch {
+                dispatch_id: dispatch_id.clone(),
+                transition_id,
+                target_phase: LifecyclePhase::IndependentAuditStage2,
+                target_profile: profile_name.clone(),
+                prompt: prompt.clone(),
+                reason: format!("Stage 1 `{audit_id}` completed; reconciling in Stage 2"),
+                created_at_ms: now_millis(),
+                dispatched: false,
+                dispatched_at_ms: None,
+                dispatch_attempts: 0,
+            });
+            st.stage_state = StageLifecycleState::TransitionCommitted;
             let stage_entry = DecisionHistoryEntry {
                 id: 0,
                 timestamp_ms: now_millis(),
@@ -4766,20 +7028,20 @@ impl AutoRuntime {
                 to_profile: profile_name,
                 context_strategy: "continue".to_owned(),
                 succeeded: true,
-                rationale:
-                    "Stage 1 unanchored independent audit recorded; advancing to Stage 2 comparison and structured result submission."
-                        .to_owned(),
+                rationale: format!(
+                    "Stage 1 independent audit `{audit_id}` recorded and approved; deterministically advancing to Stage 2 reconciliation (Stage 1 evidence preserved; unique audit cycle count unchanged at {}).",
+                    st.audits_in_task
+                ),
                 budget_note: String::new(),
             };
             st.push_history(stage_entry);
             let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
-            let prompt = build_audit_stage2_prompt(&stage1_assessment, &handover, &redactor);
-            (prompt, st.clone())
+            (prompt, dispatch_id, st.clone())
         };
         if let Some(sess) = session {
             self.sync_session_label_for_state(sess, &st_snap);
         }
-        Ok(prompt)
+        Ok((prompt, dispatch_id))
     }
 
     /// Records a confirmed audit finding to drive feature-freeze hardening.
@@ -5310,6 +7572,7 @@ impl AutoRuntime {
             let should_ensure_ralph = !to_phase.is_audit()
                 && ((dest_ralph_enabled
                     && (plan.activate_ralph
+                        || returning_from_audit_or_hardening
                         || (to_phase == LifecyclePhase::Implementation
                             && (has_suspended_ralph || mission_authorized || has_paused_ralph))))
                     || allow_resume_only_existing_ralph);
@@ -5382,6 +7645,8 @@ impl AutoRuntime {
                     if let Some(rec) = st.active_audit.take() {
                         st.last_audit_result = Some(rec);
                     }
+                    st.audit_stage1_result = None;
+                    st.audit_stage1_report = None;
                     // Reset periodic audit timers, Ralph iteration checkpoints,
                     // development turn counter, and baseline Git commit so hardening
                     // or clean audit completion NEVER triggers an immediate follow-up audit!
@@ -5399,13 +7664,21 @@ impl AutoRuntime {
                         || plan.context_strategy != ContextStrategy::Continue
                         || st.active_audit.is_none())
                 {
-                    let is_restart = from_phase.is_audit()
-                        || (from_phase == LifecyclePhase::Paused
-                            && st
-                                .active_audit
-                                .as_ref()
-                                .is_some_and(|a| !a.status.is_valid_submitted_outcome()));
-                    if is_restart {
+                    let lazy_init_same_stage = from_phase == LifecyclePhase::IndependentAuditStage1
+                        && plan.context_strategy == ContextStrategy::Continue
+                        && st.active_audit.is_none()
+                        && st.audits_in_task > 0;
+                    let is_restart = !lazy_init_same_stage
+                        && (from_phase.is_audit()
+                            || (from_phase == LifecyclePhase::Paused
+                                && st
+                                    .active_audit
+                                    .as_ref()
+                                    .is_some_and(|a| !a.status.is_valid_submitted_outcome())));
+                    if lazy_init_same_stage {
+                        // Already inside an active Stage 1 audit cycle; initialize
+                        // `active_audit` without counting a second audit or restart.
+                    } else if is_restart {
                         if st.audits_in_task == 0 {
                             st.audits_in_task = 1;
                         }
@@ -5442,6 +7715,8 @@ impl AutoRuntime {
                         st.audit_prior_handover = Some(prior);
                     }
                     let audit_id = format!("audit-{}-{}", st.task_id.max(1), st.audits_in_task);
+                    st.audit_stage1_result = None;
+                    st.audit_stage1_report = None;
                     st.active_audit = Some(AuditResultRecord::new_in_progress(
                         audit_id,
                         1,
@@ -5457,6 +7732,7 @@ impl AutoRuntime {
                     st.hardening_resolution_submitted = false;
                     st.hardening_advisor_reviewed = false;
                     st.hardening_advisor_consultation_id = None;
+                    st.hardening_advisor_approval = None;
                 }
                 if let Some(ref loop_name) = suspended_ralph_loop {
                     st.suspended_ralph_loop = Some(loop_name.clone());
@@ -5493,6 +7769,8 @@ impl AutoRuntime {
                 st.active_profile = to_profile_name.clone();
                 st.phase = to_phase;
                 st.pending_transition = None;
+                st.pending_stage_dispatch = None;
+                st.stage_state = StageLifecycleState::TransitionCommitted;
                 st.in_flight_tx = None;
                 // Never clobber an existing narrative handover with an Audit Stage 1 isolated placeholder.
                 if let Some(ho) = handover_opt
@@ -5884,37 +8162,58 @@ impl AutoRuntime {
             let st = lock(&self.state);
             (st.task_id.max(1), st.suspended_ralph_loop.clone())
         };
-        let fallback_paused_name = if suspended_name.is_none() {
+        let fallback_existing_name = if suspended_name.is_none() {
             ralph_rt.store().list(false).ok().and_then(|loops| {
                 loops
-                    .into_iter()
+                    .iter()
                     .find(|l| l.status == LoopStatus::Paused)
-                    .map(|l| l.name)
+                    .or_else(|| loops.iter().find(|l| l.status == LoopStatus::Active))
+                    .map(|l| l.name.clone())
             })
         } else {
             None
         };
         let loop_name = suspended_name
-            .or(fallback_paused_name)
+            .clone()
+            .or(fallback_existing_name)
             .unwrap_or_else(|| format!("auto-task-{task_id}"));
-        // If a paused/suspended loop for this mission exists, resume it preserving
-        // its exact iteration count (do NOT call RalphCommand::Resume which adds +1!).
-        if let Ok(existing) = ralph_rt.store().named(&loop_name) {
-            if existing.status == LoopStatus::Paused {
-                let resumed = ralph_rt
-                    .store()
-                    .resume_preserving_iteration(&loop_name, current_session_id)
-                    .map_err(|e| {
-                        format!("failed resuming suspended Ralph loop {loop_name:?}: {e}")
-                    })?;
-                ralph_rt.sync_agent_reporting();
-                notices.push(format!(
-                    "Resumed existing Ralph loop {loop_name:?} at iteration {}/{} (progress preserved).",
-                    resumed.iteration, resumed.max_iterations
-                ));
-                return Ok((None, Some(loop_name)));
+        // If a paused/suspended loop (or prior-session active loop) for this mission exists,
+        // restore it preserving its exact iteration count (never call RalphCommand::Resume which adds +1!).
+        match ralph_rt.store().named(&loop_name) {
+            Ok(existing) => {
+                if existing.status == LoopStatus::Paused {
+                    let resumed = ralph_rt
+                        .store()
+                        .resume_preserving_iteration(&loop_name, current_session_id)
+                        .map_err(|e| {
+                            format!("failed resuming suspended Ralph loop {loop_name:?}: {e}")
+                        })?;
+                    ralph_rt.sync_agent_reporting();
+                    notices.push(format!(
+                        "Resumed existing Ralph loop {loop_name:?} at iteration {}/{} (progress preserved).",
+                        resumed.iteration, resumed.max_iterations
+                    ));
+                    return Ok((None, Some(loop_name)));
+                }
+                if existing.status == LoopStatus::Active {
+                    let _ = ralph_rt
+                        .store()
+                        .transfer_ownership(&loop_name, current_session_id);
+                    ralph_rt.sync_agent_reporting();
+                    notices.push(format!(
+                        "Restored active Ralph loop {loop_name:?} at iteration {}/{} (ownership transferred to resumed session).",
+                        existing.iteration, existing.max_iterations
+                    ));
+                    return Ok((None, None));
+                }
+                return Ok((None, None));
             }
-            return Ok((None, None));
+            Err(_) if suspended_name.is_some() => {
+                notices.push(format!(
+                    "Warning: previously suspended Ralph loop {loop_name:?} is missing or unreadable in `.ralph/`; will not fabricate historical iteration counts."
+                ));
+            }
+            Err(_) => {}
         }
         if !profile.ralph_enabled {
             return Ok((None, None));

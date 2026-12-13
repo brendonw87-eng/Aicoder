@@ -1704,11 +1704,28 @@ impl ClaudeSession {
             arguments.extend(["--effort".to_owned(), effort.to_owned()]);
         }
         match self.permissions {
-            // Only the tools that read, none of an MCP server's, and
-            // nobody to ask.
-            Permissions::ReadOnly => arguments.extend(
-                ["--tools", READING_TOOLS, "--disallowedTools", "mcp__*"].map(str::to_owned),
-            ),
+            // Only the tools that read, and nobody to ask. When the session
+            // carries ONLY GoshCoder's own read-only/submission relay (during
+            // an Independent Audit), keep strict built-in reading tools plus
+            // `--strict-mcp-config` for the relay alone; otherwise block all MCP.
+            Permissions::ReadOnly => {
+                let relay_only = !self.servers.is_empty()
+                    && self
+                        .servers
+                        .iter()
+                        .all(|server| server.name == agents_relay::SERVER);
+                if relay_only {
+                    arguments.extend(
+                        ["--tools", READING_TOOLS, "--strict-mcp-config"].map(str::to_owned),
+                    );
+                    arguments.extend(self.asking.iter().cloned());
+                } else {
+                    arguments.extend(
+                        ["--tools", READING_TOOLS, "--disallowedTools", "mcp__*"]
+                            .map(str::to_owned),
+                    );
+                }
+            }
             Permissions::Ask => arguments.extend(self.asking.iter().cloned()),
             // Claude Code's own mode for running without asking. What it
             // still asks about in that mode is still put to the user.

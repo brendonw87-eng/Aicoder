@@ -300,9 +300,11 @@ impl PreparedSession {
     /// for driven coding agents.
     pub fn sync_auto_tools(&self) {
         let wanted = self.auto.wants_auto_tools();
+        let in_audit = self.auto.is_active() && self.auto.state_snapshot().phase.is_audit();
         crate::agents_relay::set_auto_tool(wanted.then(|| self.auto.agent_auto_tool()));
         if let Some(bridge) = crate::agents::bridge() {
             bridge.set_auto_tools(wanted);
+            bridge.set_audit_read_only(in_audit);
         }
         const AUTO_TOOL_NAMES: [&str; 2] = [
             crate::auto_lifecycle::AUDIT_RESULT_TOOL_NAME,
@@ -1619,10 +1621,24 @@ pub fn prepare_session_with_advisor(
         let st = prepared.auto.state_snapshot();
         if !st.active_profile.is_empty() {
             if !prepared.config.model_from_flag {
+                let effective_phase = match (st.phase, st.pre_pause_phase) {
+                    (
+                        crate::auto_lifecycle::LifecyclePhase::Paused
+                        | crate::auto_lifecycle::LifecyclePhase::Blocked,
+                        Some(prev),
+                    ) => prev,
+                    (p, _) => p,
+                };
+                let stage1_already_completed = effective_phase
+                    == crate::auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+                    && st
+                        .active_audit
+                        .as_ref()
+                        .is_some_and(crate::auto_lifecycle::AuditResultRecord::is_completed_stage1);
                 let drift = prepared
                     .auto
                     .detect_profile_drift(&prepared.runtime, &prepared.advisor);
-                if drift.affects_audit_independence() {
+                if drift.affects_audit_independence() && !stage1_already_completed {
                     let msg = format!(
                         "Profile drift detected during active audit — configured: {}, persisted session: {}. Mission paused to preserve audit independence (will not silently mix auditors or fall back to metered billing). Run `/auto profile reapply --resume` (or `goshcoder auto profile reapply`) to archive incomplete evidence and restart Independent Audit Stage 1 cleanly.",
                         drift.configured_executor, drift.effective_executor
@@ -1662,6 +1678,18 @@ pub fn prepare_session_with_advisor(
                 .push(crate::auto_runtime::NOTICE_KIND, notice);
         }
         if let Some(notice) = prepared.auto.paused_verified_hardening_recovery_notice() {
+            prepared
+                .runtime
+                .notice_sender()
+                .push(crate::auto_runtime::NOTICE_KIND, notice);
+        }
+        if let Some(notice) = prepared.auto.completed_stage1_recovery_notice() {
+            prepared
+                .runtime
+                .notice_sender()
+                .push(crate::auto_runtime::NOTICE_KIND, notice);
+        }
+        if let Some(notice) = prepared.auto.completed_stage2_recovery_notice() {
             prepared
                 .runtime
                 .notice_sender()

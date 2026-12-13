@@ -3143,7 +3143,12 @@ fn dispatch_audit_subcommand(session: &PreparedSession, args: &str) -> CommandOu
                 _ => st.phase.title().to_owned(),
             };
             let mut lines = vec![format!(
-                "Audit status: phase={phase_display} · unique cycles={}/{} (attempts={}, restarts={}) · open findings={} (blocking={})",
+                "Audit status: phase={phase_display} · stage_state={} · unique cycles={}/{} (attempts={}, restarts={}) · open findings={} (blocking={})",
+                st.effective_stage_state(
+                    &session.auto.settings(),
+                    session.advisor.paused().is_some(),
+                )
+                .as_str(),
                 sched.unique_cycles,
                 sched.max_cycles,
                 sched.total_attempts,
@@ -3157,20 +3162,49 @@ fn dispatch_audit_subcommand(session: &PreparedSession, args: &str) -> CommandOu
             }
             if let Some(ref rec) = st.active_audit {
                 lines.push(format!(
-                    "  Active audit: id={} stage={} status={} confirmed={} suspected={} advisor_reviewed={}",
+                    "  Active audit: id={} stage={} rev={} status={} confirmed={} suspected={} advisor_reviewed={}",
                     rec.audit_id,
                     rec.stage,
+                    rec.revision_number,
                     rec.status.as_str(),
                     rec.confirmed_findings.len(),
                     rec.suspected_findings.len(),
-                    rec.advisor_review_completed
+                    rec.has_valid_advisor_approval()
                 ));
+                if let Some(ref ap) = rec.advisor_approval {
+                    lines.push(format!(
+                        "  Advisor approval: #{} {} by {} (purpose={}, audit={} stage {} rev {})",
+                        ap.consultation_id,
+                        ap.verdict,
+                        ap.advisor_identity,
+                        ap.review_purpose,
+                        ap.audit_id,
+                        ap.stage,
+                        ap.result_revision
+                    ));
+                }
                 if !rec.validation_errors.is_empty() {
                     lines.push(format!(
                         "  Validation errors: {}",
                         rec.validation_errors.join("; ")
                     ));
                 }
+            }
+            if let Some(ref s1) = st.audit_stage1_result {
+                lines.push(format!(
+                    "  Preserved Stage 1 result: id={} rev={} confirmed={} suspected={} advisor_reviewed={}",
+                    s1.audit_id,
+                    s1.revision_number,
+                    s1.confirmed_findings.len(),
+                    s1.suspected_findings.len(),
+                    s1.has_valid_advisor_approval()
+                ));
+            }
+            if let Some(notice) = st.detect_completed_stage1_recovery() {
+                lines.push(format!("  Recovery available: {notice}"));
+            }
+            if let Some(notice) = st.detect_completed_stage2_recovery() {
+                lines.push(format!("  Recovery available: {notice}"));
             }
             if !st.archived_audit_attempts.is_empty() {
                 lines.push(format!(
@@ -4004,6 +4038,7 @@ pub fn format_status(session: &PreparedSession) -> String {
             ov.mode_source
         ),
         format!("Lifecycle phase: {}", ov.phase.title()),
+        format!("Stage state: {}", ov.stage_state.title()),
         format!(
             "Classification: {} (complexity: {})",
             ov.current_category.as_deref().unwrap_or("none"),
@@ -4133,8 +4168,20 @@ pub fn format_status(session: &PreparedSession) -> String {
         ));
     }
     lines.push(format!("Next checkpoint: {}", ov.next_checkpoint));
+    if let Some(ref prereq) = ov.unmet_prerequisite {
+        lines.push(format!("Unmet prerequisite: {prereq}"));
+    }
     if let Some(ref audit_status) = ov.active_audit_status {
         lines.push(format!("Active audit: {audit_status}"));
+    }
+    if let Some(ref ap) = ov.audit_advisor_approval_summary {
+        lines.push(format!("Audit advisor approval: {ap}"));
+    }
+    if let Some(ref notice) = ov.completed_stage1_recovery_notice {
+        lines.push(format!("Recovery available: {notice}"));
+    }
+    if let Some(ref notice) = ov.completed_stage2_recovery_notice {
+        lines.push(format!("Recovery available: {notice}"));
     }
     if let Some(ref notice) = ov.paused_verified_hardening_notice {
         lines.push(format!("Recovery available: {notice}"));
@@ -4204,6 +4251,14 @@ pub fn format_external_status(
             ),
             format!("Auto Mode: {} ({state_word})", snap.effective_mode),
             format!("Lifecycle phase: {}", snap.phase),
+            format!(
+                "Stage state: {}",
+                if snap.stage_state.is_empty() {
+                    "incomplete"
+                } else {
+                    &snap.stage_state
+                }
+            ),
             format!(
                 "Active profile: {}",
                 if snap.active_profile.is_empty() {
@@ -4342,8 +4397,20 @@ pub fn format_external_status(
                 lines.push(format!("Previous audit reason: {prev_reason}"));
             }
         }
+        if let Some(ref prereq) = snap.unmet_prerequisite {
+            lines.push(format!("Unmet prerequisite: {prereq}"));
+        }
         if let Some(ref audit_status) = ov.active_audit_status {
             lines.push(format!("Active audit: {audit_status}"));
+        }
+        if let Some(ref ap) = ov.audit_advisor_approval_summary {
+            lines.push(format!("Audit advisor approval: {ap}"));
+        }
+        if let Some(ref notice) = ov.completed_stage1_recovery_notice {
+            lines.push(format!("Recovery available: {notice}"));
+        }
+        if let Some(ref notice) = ov.completed_stage2_recovery_notice {
+            lines.push(format!("Recovery available: {notice}"));
         }
         if let Some(ref notice) = ov.paused_verified_hardening_notice {
             lines.push(format!("Recovery available: {notice}"));
@@ -4407,6 +4474,7 @@ pub fn format_external_status(
                 .unwrap_or("unrecorded")
         ),
         format!("Persisted lifecycle phase: {}", ov.phase.title()),
+        format!("Persisted stage state: {}", ov.stage_state.title()),
         format!(
             "Persisted active profile: {} (configured profiles: {})",
             if ov.active_profile.is_empty() {
@@ -4543,8 +4611,20 @@ pub fn format_external_status(
         ov.decision_cost_usd,
         ov.summarizer_cost_usd,
     ));
+    if let Some(ref prereq) = ov.unmet_prerequisite {
+        lines.push(format!("Unmet prerequisite: {prereq}"));
+    }
     if let Some(ref audit_status) = ov.active_audit_status {
         lines.push(format!("Active audit: {audit_status}"));
+    }
+    if let Some(ref ap) = ov.audit_advisor_approval_summary {
+        lines.push(format!("Audit advisor approval: {ap}"));
+    }
+    if let Some(ref notice) = ov.completed_stage1_recovery_notice {
+        lines.push(format!("Recovery available: {notice}"));
+    }
+    if let Some(ref notice) = ov.completed_stage2_recovery_notice {
+        lines.push(format!("Recovery available: {notice}"));
     }
     if let Some(ref notice) = ov.paused_verified_hardening_notice {
         lines.push(format!("Recovery available: {notice}"));
@@ -4856,6 +4936,8 @@ mod tests {
             mode: OperatingMode::Manual,
             mode_source: "global-config".to_owned(),
             phase: LifecyclePhase::Idle,
+            stage_state: crate::auto_lifecycle::StageLifecycleState::Incomplete,
+            unmet_prerequisite: None,
             paused: false,
             pause_reason: None,
             active_profile: String::new(),
@@ -4865,6 +4947,7 @@ mod tests {
             active_advisor: "off".to_owned(),
             active_arbitrator: "off".to_owned(),
             ralph_summary: "inactive".to_owned(),
+            ralph_status: crate::auto_lifecycle::RalphLifecycleStatus::DisabledByConfig,
             decision_engine: "typesafe/jev-latest".to_owned(),
             summarizer: "disabled".to_owned(),
             last_decision: None,
@@ -4877,8 +4960,11 @@ mod tests {
             blocking_audit_findings: 0,
             suspected_audit_findings: 0,
             active_audit_status: None,
+            audit_advisor_approval_summary: None,
             inconsistent_audit_notice: None,
             paused_verified_hardening_notice: None,
+            completed_stage1_recovery_notice: None,
+            completed_stage2_recovery_notice: None,
             hardening_cycles: 0,
             hardening_continuation_turns: 0,
             hardening_resolution_submitted: false,

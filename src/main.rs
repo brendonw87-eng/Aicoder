@@ -782,9 +782,18 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
     prepared.sync_extensions()?;
     let run_cancel = agent::CancellationToken::new();
+    let effective_prompt = if auto_enabled_for_run {
+        merge_pending_dispatch_into_prompt(&prepared, prompt)
+    } else {
+        prompt
+    };
     // Pictures named with `@` in the prompt go with it, as in the chat.
-    let images = pictures_for(&prompt, &prepared)?;
-    let mut next_message = Some(attachments::user_message(prompt, images, now_millis()));
+    let images = pictures_for(&effective_prompt, &prepared)?;
+    let mut next_message = Some(attachments::user_message(
+        effective_prompt,
+        images,
+        now_millis(),
+    ));
     while let Some(message) = next_message.take() {
         let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
             &prepared.auto.settings().rate_limit_recovery,
@@ -823,6 +832,9 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             break;
         }
         if let Some(prompt_text) = post_outcome.follow_up_prompt {
+            if let Some(ref did) = post_outcome.dispatch_id {
+                prepared.auto.mark_stage_dispatched(did);
+            }
             prepared.sync_extensions()?;
             next_message = Some(llm::Message::User(llm::UserMessage::text(
                 prompt_text,
@@ -1545,6 +1557,12 @@ fn line_interactive_loop(
         if let Some(notice) = prepared.auto.paused_verified_hardening_recovery_notice() {
             eprintln!("{}", dim(&format!("auto: {notice}"), color_enabled()));
         }
+        if let Some(notice) = prepared.auto.completed_stage1_recovery_notice() {
+            eprintln!("{}", dim(&format!("auto: {notice}"), color_enabled()));
+        }
+        if let Some(notice) = prepared.auto.completed_stage2_recovery_notice() {
+            eprintln!("{}", dim(&format!("auto: {notice}"), color_enabled()));
+        }
         if let Some(banner) = runtime::session_banner(&prepared.runtime) {
             eprintln!("{}", dim(&banner, color_enabled()));
         }
@@ -1569,6 +1587,92 @@ fn line_interactive_loop(
                         color_enabled()
                     )
                 );
+            }
+        }
+    }
+
+    if prepared.runtime.resumed()
+        && prepared.auto.should_auto_reconcile_on_startup()
+        && runtime::model_is_selected(&prepared.runtime.agent().state().model)
+    {
+        let startup_cancel = agent::CancellationToken::new();
+        let sync = || {
+            prepared.sync_auto_runtime();
+        };
+        let rec = prepared.auto.reconcile_lifecycle(
+            auto_runtime::ReconcileSource::StartupRecovery,
+            "",
+            false,
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+            &sync,
+            &startup_cancel,
+        );
+        if !quiet {
+            for n in &rec.notices {
+                eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
+            }
+        }
+        if let Some(prompt_text) = rec.follow_up_prompt {
+            if let Some(ref did) = rec.dispatch_id {
+                prepared.auto.mark_stage_dispatched(did);
+            }
+            let _ = prepared.sync_extensions();
+            let mut next_msg = Some(llm::Message::User(llm::UserMessage::text(
+                prompt_text,
+                now_millis(),
+            )));
+            while let Some(msg) = next_msg.take() {
+                let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
+                    &prepared.auto.settings().rate_limit_recovery,
+                );
+                let turn_failed = match turns::run_message(
+                    prepared.runtime.agent(),
+                    msg,
+                    &retry_policy,
+                    Some(&prepared.runtime.notice_sender()),
+                ) {
+                    Ok(_) => false,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        true
+                    }
+                };
+                if termination::requested().is_some() {
+                    startup_cancel.cancel();
+                }
+                let post_outcome =
+                    run_auto_post_turn(prepared, catalog, turn_failed, &startup_cancel);
+                if !quiet {
+                    for n in post_outcome.notices {
+                        eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
+                    }
+                }
+                if turn_failed
+                    || termination::requested().is_some()
+                    || prepared.advisor.paused().is_some()
+                {
+                    break;
+                }
+                let st_after = prepared.auto.state_snapshot();
+                if st_after.paused || st_after.phase.is_terminal_or_halted() {
+                    break;
+                }
+                if let Some(next_prompt) = post_outcome.follow_up_prompt {
+                    if let Some(ref did) = post_outcome.dispatch_id {
+                        prepared.auto.mark_stage_dispatched(did);
+                    }
+                    let _ = prepared.sync_extensions();
+                    next_msg = Some(llm::Message::User(llm::UserMessage::text(
+                        next_prompt,
+                        now_millis(),
+                    )));
+                } else if !st_after.phase.is_audit() {
+                    next_msg = prepared.runtime.agent().pop_next_follow_up().inspect(|_| {
+                        let _ = prepared.sync_extensions();
+                    });
+                }
             }
         }
     }
@@ -1722,8 +1826,11 @@ fn line_interactive_loop(
                 }
             }
             if view.turn_pending {
+                let mut turn_failed = false;
+                let mut was_btw = false;
                 match turn_receiver.recv() {
                     Ok(result) if view.pending_btw_thread.is_some() => {
+                        was_btw = true;
                         let _ = finish_pending_btw(&mut view, prepared, result);
                     }
                     Ok(Ok(())) => {
@@ -1731,10 +1838,12 @@ fn line_interactive_loop(
                         view.activity = "Ready".to_owned();
                     }
                     Ok(Err(error)) => {
+                        turn_failed = true;
                         view.turn_pending = false;
                         append_view_message(&mut view, MessageRole::Error, error);
                     }
                     Err(_) => {
+                        turn_failed = true;
                         view.turn_pending = false;
                         append_view_message(
                             &mut view,
@@ -1743,8 +1852,72 @@ fn line_interactive_loop(
                         );
                     }
                 }
+                render_line_view(&mut view);
+                // If an Auto Mode slash command (such as `/auto resume`, `/auto approve`,
+                // `/auto audit submit`, or `/auto profile reapply --resume`) started a
+                // turn in line mode, drive the full deterministic post-turn continuation
+                // loop just like fullscreen chat and `goshcoder run`.
+                if !was_btw && prepared.auto.is_active() {
+                    let line_cancel = agent::CancellationToken::new();
+                    let mut last_failed = turn_failed;
+                    loop {
+                        if termination::requested().is_some() {
+                            line_cancel.cancel();
+                        }
+                        let post_outcome =
+                            run_auto_post_turn(prepared, catalog, last_failed, &line_cancel);
+                        for n in post_outcome.notices {
+                            eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
+                        }
+                        if last_failed
+                            || termination::requested().is_some()
+                            || prepared.advisor.paused().is_some()
+                        {
+                            break;
+                        }
+                        let st_after = prepared.auto.state_snapshot();
+                        if st_after.paused || st_after.phase.is_terminal_or_halted() {
+                            break;
+                        }
+                        let next_msg = if let Some(prompt_text) = post_outcome.follow_up_prompt {
+                            if let Some(ref did) = post_outcome.dispatch_id {
+                                prepared.auto.mark_stage_dispatched(did);
+                            }
+                            let _ = prepared.sync_extensions();
+                            Some(llm::Message::User(llm::UserMessage::text(
+                                prompt_text,
+                                now_millis(),
+                            )))
+                        } else if !st_after.phase.is_audit() {
+                            prepared.runtime.agent().pop_next_follow_up().inspect(|_| {
+                                let _ = prepared.sync_extensions();
+                            })
+                        } else {
+                            None
+                        };
+                        let Some(msg) = next_msg else {
+                            break;
+                        };
+                        let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
+                            &prepared.auto.settings().rate_limit_recovery,
+                        );
+                        last_failed = match turns::run_message(
+                            prepared.runtime.agent(),
+                            msg,
+                            &retry_policy,
+                            Some(&prepared.runtime.notice_sender()),
+                        ) {
+                            Ok(_) => false,
+                            Err(error) => {
+                                eprintln!("error: {error}");
+                                true
+                            }
+                        };
+                    }
+                }
+            } else {
+                render_line_view(&mut view);
             }
-            render_line_view(&mut view);
             if matches!(outcome, CommandDispatch::Quit) {
                 break;
             }
@@ -1793,7 +1966,16 @@ fn line_interactive_loop(
                 }
             };
             let line_cancel = agent::CancellationToken::new();
-            let mut next_message = Some(attachments::user_message(input, images, now_millis()));
+            let effective_input = if prepared.auto.is_active() {
+                merge_pending_dispatch_into_prompt(prepared, input)
+            } else {
+                input
+            };
+            let mut next_message = Some(attachments::user_message(
+                effective_input,
+                images,
+                now_millis(),
+            ));
             while let Some(message) = next_message.take() {
                 let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
                     &prepared.auto.settings().rate_limit_recovery,
@@ -1831,6 +2013,9 @@ fn line_interactive_loop(
                     break;
                 }
                 if let Some(prompt_text) = post_outcome.follow_up_prompt {
+                    if let Some(ref did) = post_outcome.dispatch_id {
+                        prepared.auto.mark_stage_dispatched(did);
+                    }
                     let _ = prepared.sync_extensions();
                     next_message = Some(llm::Message::User(llm::UserMessage::text(
                         prompt_text,
@@ -2128,6 +2313,12 @@ fn event_loop(
         if let Some(notice) = prepared.auto.paused_verified_hardening_recovery_notice() {
             append_view_message(&mut view, MessageRole::Notice, notice);
         }
+        if let Some(notice) = prepared.auto.completed_stage1_recovery_notice() {
+            append_view_message(&mut view, MessageRole::Notice, notice);
+        }
+        if let Some(notice) = prepared.auto.completed_stage2_recovery_notice() {
+            append_view_message(&mut view, MessageRole::Notice, notice);
+        }
         // The sidebar already says a new session is recording; only a
         // resumed one is worth a line in the transcript.
         if prepared.runtime.resumed()
@@ -2157,6 +2348,8 @@ fn event_loop(
     if !runtime::model_is_selected(&prepared.runtime.agent().state().model) {
         append_view_message(&mut view, MessageRole::Notice, NO_MODEL_WELCOME);
         app.set_input("/login ");
+    } else if prepared.runtime.resumed() && prepared.auto.should_auto_reconcile_on_startup() {
+        start_auto_job(&mut view, prepared, AutoJobKind::StartupReconcile);
     }
 
     // Rebuilding the view only happens when state/activity changed or a timer
@@ -2204,7 +2397,7 @@ fn event_loop(
         ) | drain_login_events(&mut app, &mut view, prepared, catalog)
             | drain_advisor_events(&mut app, &mut view, prepared, true)
             | drain_auto_events(&mut app, &mut view, prepared, &turn_sender)
-            | drain_background_job_events(&mut view, prepared, &turn_sender)
+            | drain_background_job_events(&mut view, prepared)
             | drain_agent_prompts(&mut app, &mut view)
         {
             dirty = true;
@@ -2774,7 +2967,6 @@ fn format_background_event(
 fn drain_background_job_events(
     view: &mut InteractiveView,
     prepared: &Arc<runtime::PreparedSession>,
-    turn_sender: &Sender<Result<(), String>>,
 ) -> bool {
     let events = prepared.background.drain_events();
     if events.is_empty() {
@@ -2821,46 +3013,7 @@ fn drain_background_job_events(
             || st_now.phase == auto_lifecycle::LifecyclePhase::Hardening);
     if should_wake {
         view.waiting_for_background = false;
-        match prepared.auto.plan_phase_continuation(
-            &prepared.runtime,
-            &prepared.advisor,
-            prepared.ralph.as_ref(),
-            true,
-        ) {
-            auto_lifecycle::ContinuationAction::ContinuePhase { prompt, reason } => {
-                append_view_message(
-                    view,
-                    MessageRole::Notice,
-                    format!("Auto Mode resuming after background job completion: {reason}"),
-                );
-                let _ = prepared.sync_extensions();
-                begin_interactive_message(
-                    view,
-                    prepared.runtime.agent().clone(),
-                    prepared.runtime.notice_sender(),
-                    turn_sender.clone(),
-                    llm::Message::User(llm::UserMessage::text(prompt, now_millis())),
-                    "Continuing after background verification",
-                );
-            }
-            auto_lifecycle::ContinuationAction::WaitForBackground { reason, .. } => {
-                view.waiting_for_background = true;
-                view.activity = reason;
-            }
-            auto_lifecycle::ContinuationAction::PauseWithReason { reason } => {
-                prepared.auto.pause(Some(reason.clone()));
-                prepared.auto.sync_session_label(&prepared.runtime);
-                append_view_message(
-                    view,
-                    MessageRole::Notice,
-                    format!("Auto Mode paused: {reason}"),
-                );
-            }
-            auto_lifecycle::ContinuationAction::PhaseComplete => {
-                start_auto_job(view, prepared, AutoJobKind::PostTurn { turn_failed: false });
-            }
-            auto_lifecycle::ContinuationAction::Idle => {}
-        }
+        start_auto_job(view, prepared, AutoJobKind::BackgroundJobCompleted);
         prepared.auto.sync_live_snapshot(
             &prepared.runtime,
             &prepared.advisor,
@@ -4278,6 +4431,8 @@ enum AutoJobKind {
     PostTurn {
         turn_failed: bool,
     },
+    BackgroundJobCompleted,
+    StartupReconcile,
     RunExplicitAudit,
     ApprovePending,
     ResumeAuto {
@@ -4314,10 +4469,13 @@ enum AutoJobResult {
     ExplicitAudit {
         rotated: bool,
         follow_up_prompt: Option<String>,
+        dispatch_id: Option<String>,
         result: Result<Option<Box<auto_lifecycle::OrchestrationPlan>>, String>,
     },
     ApprovedPending {
         rotated: bool,
+        follow_up_prompt: Option<String>,
+        dispatch_id: Option<String>,
         result: Result<Vec<String>, String>,
     },
     ResumedAuto {
@@ -4326,16 +4484,44 @@ enum AutoJobResult {
     },
     ReappliedProfile {
         rotated: bool,
+        extra_notices: Vec<String>,
+        dispatch_id: Option<String>,
         result: Result<auto_runtime::ProfileReapplyOutcome, String>,
     },
     RecoveredAudit(Result<String, String>),
-    SubmittedAudit(Result<String, String>),
+    SubmittedAudit {
+        rotated: bool,
+        follow_up_prompt: Option<String>,
+        dispatch_id: Option<String>,
+        extra_notices: Vec<String>,
+        result: Result<String, String>,
+    },
     Tested(auto_runtime::ConnectionTestReport),
     DryRun {
         prompt: String,
         result: Result<Box<auto_lifecycle::OrchestrationPlan>, String>,
     },
     Shadow(Result<Vec<auto_runtime::ShadowEvalItem>, String>),
+}
+
+fn merge_pending_dispatch_into_prompt(
+    prepared: &runtime::PreparedSession,
+    user_input: String,
+) -> String {
+    if let Some((_did, stage_prompt)) = prepared.auto.consume_pending_dispatch_if_phase_matches() {
+        let trimmed = user_input.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("continue")
+            || trimmed.eq_ignore_ascii_case("resume")
+            || trimmed.eq_ignore_ascii_case("proceed")
+        {
+            stage_prompt
+        } else {
+            format!("{stage_prompt}\n\nAdditional user guidance:\n{user_input}")
+        }
+    } else {
+        user_input
+    }
 }
 
 fn ralph_active_continuation_prompt(prepared: &runtime::PreparedSession) -> Option<String> {
@@ -4374,6 +4560,10 @@ fn start_auto_job(
     let activity = match &kind {
         AutoJobKind::PreTurn { .. } => "Waiting for Jev classification",
         AutoJobKind::PostTurn { .. } => "Evaluating Auto Mode checkpoint & advisor review",
+        AutoJobKind::BackgroundJobCompleted => {
+            "Reconciling Auto Mode after background verification"
+        }
+        AutoJobKind::StartupReconcile => "Reconciling persisted Auto Mode lifecycle",
         AutoJobKind::RunExplicitAudit => "Evaluating Independent Audit transition",
         AutoJobKind::ApprovePending => "Applying approved Auto Mode transition",
         AutoJobKind::ResumeAuto { .. } => "Resuming Auto Mode lifecycle",
@@ -4423,6 +4613,50 @@ fn start_auto_job(
                     outcome,
                 }
             }
+            AutoJobKind::BackgroundJobCompleted => {
+                let rec = prepared_worker.auto.reconcile_lifecycle(
+                    auto_runtime::ReconcileSource::BackgroundJobCompleted,
+                    "",
+                    true,
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                    &sync,
+                    &cancel_worker,
+                );
+                AutoJobResult::PostTurn {
+                    turn_failed: false,
+                    outcome: AutoPostTurnOutcome {
+                        rotated: rec.rotated,
+                        notices: rec.notices,
+                        follow_up_prompt: rec.follow_up_prompt,
+                        dispatch_id: rec.dispatch_id,
+                        waiting_for_background: rec.waiting_for_background,
+                    },
+                }
+            }
+            AutoJobKind::StartupReconcile => {
+                let rec = prepared_worker.auto.reconcile_lifecycle(
+                    auto_runtime::ReconcileSource::StartupRecovery,
+                    "",
+                    false,
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                    &sync,
+                    &cancel_worker,
+                );
+                AutoJobResult::PostTurn {
+                    turn_failed: false,
+                    outcome: AutoPostTurnOutcome {
+                        rotated: rec.rotated,
+                        notices: rec.notices,
+                        follow_up_prompt: rec.follow_up_prompt,
+                        dispatch_id: rec.dispatch_id,
+                        waiting_for_background: rec.waiting_for_background,
+                    },
+                }
+            }
             AutoJobKind::RunExplicitAudit => {
                 let prev_sid = prepared_worker.runtime.agent().session_id();
                 let prev_phase = prepared_worker.auto.state_snapshot().phase;
@@ -4441,17 +4675,26 @@ fn start_auto_job(
                     )
                     .map(|opt| opt.map(Box::new));
                 let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
-                let new_phase = prepared_worker.auto.state_snapshot().phase;
-                let follow_up_prompt = if new_phase
+                let st_after = prepared_worker.auto.state_snapshot();
+                let new_phase = st_after.phase;
+                let (follow_up_prompt, dispatch_id) = if new_phase
                     == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
                     && prev_phase != auto_lifecycle::LifecyclePhase::IndependentAuditStage1
                 {
-                    Some(format!(
+                    let prompt = format!(
                         "{} Begin Independent Audit Stage 1 now. Follow the isolated Stage 1 audit brief above and report your independent engineering assessment grounded in direct inspection of the repository.",
                         auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
-                    ))
+                    );
+                    let did = prepared_worker.auto.stage_pending_dispatch(
+                        format!("explicit-audit-{}", now_millis()),
+                        auto_lifecycle::LifecyclePhase::IndependentAuditStage1,
+                        st_after.active_profile.clone(),
+                        prompt.clone(),
+                        "explicitly triggered Independent Audit Stage 1".to_owned(),
+                    );
+                    (Some(prompt), Some(did))
                 } else {
-                    None
+                    (None, None)
                 };
                 prepared_worker.auto.sync_live_snapshot(
                     &prepared_worker.runtime,
@@ -4461,17 +4704,22 @@ fn start_auto_job(
                 AutoJobResult::ExplicitAudit {
                     rotated,
                     follow_up_prompt,
+                    dispatch_id,
                     result: res,
                 }
             }
             AutoJobKind::ApprovePending => {
                 let prev_sid = prepared_worker.runtime.agent().session_id();
-                let res = prepared_worker.auto.approve_pending(
-                    &prepared_worker.runtime,
-                    &prepared_worker.advisor,
-                    prepared_worker.ralph.as_ref(),
-                    &sync,
-                );
+                let (res, follow_up_prompt, dispatch_id) =
+                    match prepared_worker.auto.approve_pending_with_dispatch(
+                        &prepared_worker.runtime,
+                        &prepared_worker.advisor,
+                        prepared_worker.ralph.as_ref(),
+                        &sync,
+                    ) {
+                        Ok((notices, prompt, did)) => (Ok(notices), prompt, did),
+                        Err(err) => (Err(err), None, None),
+                    };
                 let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
                 prepared_worker.auto.sync_live_snapshot(
                     &prepared_worker.runtime,
@@ -4480,6 +4728,8 @@ fn start_auto_job(
                 );
                 AutoJobResult::ApprovedPending {
                     rotated,
+                    follow_up_prompt,
+                    dispatch_id,
                     result: res,
                 }
             }
@@ -4504,18 +4754,45 @@ fn start_auto_job(
                 resume,
             } => {
                 let prev_sid = prepared_worker.runtime.agent().session_id();
-                let res = prepared_worker.auto.reapply_active_profile(
-                    profile.as_deref(),
-                    restart_audit,
-                    resume,
-                    &prepared_worker.runtime,
-                    &prepared_worker.advisor,
-                    prepared_worker.ralph.as_ref(),
-                    &sync,
-                );
+                let mut extra_notices = Vec::new();
+                let mut dispatch_id = None;
+                let res = prepared_worker
+                    .auto
+                    .reapply_active_profile(
+                        profile.as_deref(),
+                        restart_audit,
+                        resume,
+                        &prepared_worker.runtime,
+                        &prepared_worker.advisor,
+                        prepared_worker.ralph.as_ref(),
+                        &sync,
+                    )
+                    .map(|mut outcome| {
+                        if outcome.follow_up_prompt.is_none()
+                            && resume
+                            && prepared_worker.auto.is_active()
+                        {
+                            let rec = prepared_worker.auto.reconcile_lifecycle(
+                                auto_runtime::ReconcileSource::ProfileReapplied,
+                                "",
+                                true,
+                                &prepared_worker.runtime,
+                                &prepared_worker.advisor,
+                                prepared_worker.ralph.as_ref(),
+                                &sync,
+                                &cancel_worker,
+                            );
+                            outcome.follow_up_prompt = rec.follow_up_prompt;
+                            dispatch_id = rec.dispatch_id;
+                            extra_notices = rec.notices;
+                        }
+                        outcome
+                    });
                 let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
                 AutoJobResult::ReappliedProfile {
                     rotated,
+                    extra_notices,
+                    dispatch_id,
                     result: res,
                 }
             }
@@ -4533,6 +4810,10 @@ fn start_auto_job(
                 AutoJobResult::RecoveredAudit(res)
             }
             AutoJobKind::SubmitAuditResult(payload) => {
+                let prev_sid = prepared_worker.runtime.agent().session_id();
+                let mut follow_up_prompt = None;
+                let mut dispatch_id = None;
+                let mut extra_notices = Vec::new();
                 let res = prepared_worker
                     .auto
                     .submit_audit_result_json(&payload, "slash-recovery")
@@ -4547,6 +4828,21 @@ fn start_auto_job(
                             .err()
                             .map(|e| format!(" Warning: profile validation failed ({e})."))
                             .unwrap_or_default();
+                        if prepared_worker.auto.is_active() {
+                            let rec = prepared_worker.auto.reconcile_lifecycle(
+                                auto_runtime::ReconcileSource::ManualAuditSubmission,
+                                "",
+                                true,
+                                &prepared_worker.runtime,
+                                &prepared_worker.advisor,
+                                prepared_worker.ralph.as_ref(),
+                                &sync,
+                                &cancel_worker,
+                            );
+                            follow_up_prompt = rec.follow_up_prompt;
+                            dispatch_id = rec.dispatch_id;
+                            extra_notices = rec.notices;
+                        }
                         let st = prepared_worker.auto.state_snapshot();
                         format!(
                             "Validated audit result `{}` registered (status: {}, confirmed: {}, suspected: {}). Active phase: {}, profile: {}.{apply_warn}",
@@ -4562,12 +4858,19 @@ fn start_auto_job(
                             }
                         )
                     });
+                let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
                 prepared_worker.auto.sync_live_snapshot(
                     &prepared_worker.runtime,
                     &prepared_worker.advisor,
                     prepared_worker.ralph.as_ref(),
                 );
-                AutoJobResult::SubmittedAudit(res)
+                AutoJobResult::SubmittedAudit {
+                    rotated,
+                    follow_up_prompt,
+                    dispatch_id,
+                    extra_notices,
+                    result: res,
+                }
             }
             AutoJobKind::TestConnections => {
                 AutoJobResult::Tested(prepared_worker.auto.test_connections())
@@ -4841,12 +5144,13 @@ fn finish_auto_job(
                     if let Err(error) = prepared.sync_extensions() {
                         append_view_message(view, MessageRole::Error, error.to_string());
                     } else {
+                        let effective_input = merge_pending_dispatch_into_prompt(prepared, input);
                         begin_interactive_message(
                             view,
                             prepared.runtime.agent().clone(),
                             prepared.runtime.notice_sender(),
                             turn_sender.clone(),
-                            attachments::user_message(input, images, now_millis()),
+                            attachments::user_message(effective_input, images, now_millis()),
                             "Waiting for model",
                         );
                     }
@@ -4879,6 +5183,9 @@ fn finish_auto_job(
                 let st_after = prepared.auto.state_snapshot();
                 if !st_after.paused && !st_after.phase.is_terminal_or_halted() {
                     if let Some(prompt_text) = outcome.follow_up_prompt {
+                        if let Some(ref did) = outcome.dispatch_id {
+                            prepared.auto.mark_stage_dispatched(did);
+                        }
                         let _ = prepared.sync_extensions();
                         begin_interactive_message(
                             view,
@@ -4911,6 +5218,7 @@ fn finish_auto_job(
         AutoJobResult::ExplicitAudit {
             rotated,
             follow_up_prompt,
+            dispatch_id,
             result,
         } => match result {
             Ok(Some(plan)) => {
@@ -4928,6 +5236,9 @@ fn finish_auto_job(
                     ),
                 );
                 if let Some(prompt_text) = follow_up_prompt {
+                    if let Some(ref did) = dispatch_id {
+                        prepared.auto.mark_stage_dispatched(did);
+                    }
                     let _ = prepared.sync_extensions();
                     begin_interactive_message(
                         view,
@@ -4946,13 +5257,32 @@ fn finish_auto_job(
             ),
             Err(err) => append_view_message(view, MessageRole::Error, err),
         },
-        AutoJobResult::ApprovedPending { rotated, result } => match result {
+        AutoJobResult::ApprovedPending {
+            rotated,
+            follow_up_prompt,
+            dispatch_id,
+            result,
+        } => match result {
             Ok(notices) => {
                 if rotated {
                     reset_view_transcript(view, prepared);
                 }
                 for notice in notices {
                     append_view_message(view, MessageRole::Notice, notice);
+                }
+                if let Some(prompt_text) = follow_up_prompt {
+                    if let Some(ref did) = dispatch_id {
+                        prepared.auto.mark_stage_dispatched(did);
+                    }
+                    let _ = prepared.sync_extensions();
+                    begin_interactive_message(
+                        view,
+                        prepared.runtime.agent().clone(),
+                        prepared.runtime.notice_sender(),
+                        turn_sender.clone(),
+                        llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
+                        "Executing approved Auto Mode lifecycle stage",
+                    );
                 }
             }
             Err(err) => append_view_message(view, MessageRole::Error, err),
@@ -4962,9 +5292,21 @@ fn finish_auto_job(
                 if rotated {
                     reset_view_transcript(view, prepared);
                 }
+                for notice in outcome.notices {
+                    append_view_message(view, MessageRole::Notice, notice);
+                }
                 append_view_message(view, MessageRole::Notice, outcome.message);
                 if outcome.transitioned_to_implementation {
-                    if let Some(ralph_prompt) = ralph_active_continuation_prompt(prepared) {
+                    let next_prompt = match outcome.continuation {
+                        auto_lifecycle::ContinuationAction::ContinuePhase { prompt, .. } => {
+                            Some(prompt)
+                        }
+                        _ => ralph_active_continuation_prompt(prepared),
+                    };
+                    if let Some(ralph_prompt) = next_prompt {
+                        if let Some(ref did) = outcome.dispatch_id {
+                            prepared.auto.mark_stage_dispatched(did);
+                        }
                         let _ = prepared.sync_extensions();
                         begin_interactive_message(
                             view,
@@ -4978,6 +5320,9 @@ fn finish_auto_job(
                 } else {
                     match outcome.continuation {
                         auto_lifecycle::ContinuationAction::ContinuePhase { prompt, .. } => {
+                            if let Some(ref did) = outcome.dispatch_id {
+                                prepared.auto.mark_stage_dispatched(did);
+                            }
                             let _ = prepared.sync_extensions();
                             begin_interactive_message(
                                 view,
@@ -5001,14 +5346,25 @@ fn finish_auto_job(
             }
             Err(err) => append_view_message(view, MessageRole::Error, err),
         },
-        AutoJobResult::ReappliedProfile { rotated, result } => match result {
+        AutoJobResult::ReappliedProfile {
+            rotated,
+            extra_notices,
+            dispatch_id,
+            result,
+        } => match result {
             Ok(outcome) => {
                 if rotated {
                     reset_view_transcript(view, prepared);
                 }
                 view.rate_limit_recovery = prepared.auto.settings().rate_limit_recovery;
+                for notice in extra_notices {
+                    append_view_message(view, MessageRole::Notice, notice);
+                }
                 append_view_message(view, MessageRole::Notice, outcome.message);
                 if let Some(prompt_text) = outcome.follow_up_prompt {
+                    if let Some(ref did) = dispatch_id {
+                        prepared.auto.mark_stage_dispatched(did);
+                    }
                     let _ = prepared.sync_extensions();
                     begin_interactive_message(
                         view,
@@ -5016,7 +5372,7 @@ fn finish_auto_job(
                         prepared.runtime.notice_sender(),
                         turn_sender.clone(),
                         llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
-                        "Starting Independent Audit Stage 1 on reassigned auditor",
+                        "Continuing Auto Mode after profile reapply",
                     );
                 }
             }
@@ -5026,8 +5382,36 @@ fn finish_auto_job(
             Ok(msg) => append_view_message(view, MessageRole::Notice, msg),
             Err(err) => append_view_message(view, MessageRole::Error, err),
         },
-        AutoJobResult::SubmittedAudit(result) => match result {
-            Ok(msg) => append_view_message(view, MessageRole::Notice, msg),
+        AutoJobResult::SubmittedAudit {
+            rotated,
+            follow_up_prompt,
+            dispatch_id,
+            extra_notices,
+            result,
+        } => match result {
+            Ok(msg) => {
+                if rotated {
+                    reset_view_transcript(view, prepared);
+                }
+                for notice in extra_notices {
+                    append_view_message(view, MessageRole::Notice, notice);
+                }
+                append_view_message(view, MessageRole::Notice, msg);
+                if let Some(prompt_text) = follow_up_prompt {
+                    if let Some(ref did) = dispatch_id {
+                        prepared.auto.mark_stage_dispatched(did);
+                    }
+                    let _ = prepared.sync_extensions();
+                    begin_interactive_message(
+                        view,
+                        prepared.runtime.agent().clone(),
+                        prepared.runtime.notice_sender(),
+                        turn_sender.clone(),
+                        llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
+                        "Advancing Auto Mode after structured audit submission",
+                    );
+                }
+            }
             Err(err) => append_view_message(view, MessageRole::Error, err),
         },
         AutoJobResult::Tested(report) => {
@@ -5095,13 +5479,12 @@ struct AutoPostTurnOutcome {
     rotated: bool,
     notices: Vec<String>,
     follow_up_prompt: Option<String>,
+    dispatch_id: Option<String>,
     waiting_for_background: bool,
 }
 
-/// Records completed-turn telemetry in Auto Mode, runs mandatory audit-phase
-/// advisor review with wired cancellation, evaluates meaningful checkpoints
-/// (including deterministic hardening acceptance), and plans phase-specific
-/// continuation when retaining the active phase.
+/// Records completed-turn telemetry in Auto Mode and delegates deterministically
+/// to the unified [`auto_runtime::AutoRuntime::reconcile_lifecycle`] path.
 fn run_auto_post_turn(
     prepared: &runtime::PreparedSession,
     _catalog: &catalog::Catalog,
@@ -5111,18 +5494,6 @@ fn run_auto_post_turn(
     if !prepared.auto.is_active() {
         return AutoPostTurnOutcome::default();
     }
-    prepared
-        .auto
-        .sync_advisor_usage(&prepared.advisor, &prepared.runtime.agent().session_id());
-    let hardening_proceed_arrived = prepared.advisor.last_hardening_proceed_id().is_some();
-    if let Some(cid) = prepared.advisor.last_hardening_proceed_id() {
-        prepared.auto.mark_hardening_advisor_reviewed(Some(cid));
-        prepared.advisor.clear_hardening_proceed_marker();
-    }
-    prepared
-        .auto
-        .reconcile_unmonitored_external_jobs_if_verified(&prepared.advisor);
-
     let adv_ov = prepared.advisor.overview();
     let latest_turn_executed_tools = {
         let msgs = prepared.runtime.agent().state().messages;
@@ -5153,497 +5524,40 @@ fn run_auto_post_turn(
         .auto
         .observe_turn_usage_from_agent(&prepared.runtime, made_file_or_test_progress);
     let failed = turn_failed || assistant_failed;
-    let mut made_progress = !failed
-        && (latest_turn_executed_tools
-            || hardening_proceed_arrived
-            || prepared.background.has_running());
+    let made_progress =
+        !failed && (latest_turn_executed_tools || prepared.background.has_running());
 
-    let settings = prepared.auto.settings();
-    let st_snap = prepared.auto.state_snapshot();
-    if st_snap.paused || st_snap.phase.is_terminal_or_halted() {
-        prepared.auto.sync_live_snapshot(
-            &prepared.runtime,
-            &prepared.advisor,
-            prepared.ralph.as_ref(),
-        );
-        return AutoPostTurnOutcome::default();
-    }
-    // Section 9: Never advance an audit stage or trigger AuditComplete while
-    // the advisor has paused gated work for the user!
-    if prepared.advisor.paused().is_some() {
-        prepared.auto.sync_live_snapshot(
-            &prepared.runtime,
-            &prepared.advisor,
-            prepared.ralph.as_ref(),
-        );
-        return AutoPostTurnOutcome::default();
-    }
-    if cancel.is_cancelled() {
-        return AutoPostTurnOutcome::default();
-    }
-    let active_ctx_pct = prepared
-        .auto
-        .compute_active_context_percent(&prepared.runtime);
-    let ralph_cur = prepared
-        .ralph
-        .as_ref()
-        .and_then(|r| r.current().ok().flatten());
-    let ralph_iter = ralph_cur.as_ref().map_or(0, |l| l.iteration);
-    let (git_code_changes, cur_git_commit, unchanged_since_audit) =
-        auto_lifecycle::substantive_changed_code_files_since(
-            prepared.auto.workspace_root(),
-            st_snap.last_audit_git_commit.as_deref(),
-        );
-    let effective_code_changes = if cur_git_commit.is_some() {
-        git_code_changes
-    } else {
-        adv_ov.snapshot.changes as usize
-    };
-    let audit_due = auto_lifecycle::is_periodic_audit_due_with_context(
-        &settings,
-        &st_snap,
-        &auto_lifecycle::AuditEvaluationContext {
-            ralph_iteration: ralph_iter,
-            verified_changed_code_files: effective_code_changes,
-            milestone_completed: false,
-            milestone_key: cur_git_commit.as_deref(),
-            release_readiness: false,
-            current_git_commit: cur_git_commit.as_deref(),
-            unchanged_since_last_audit: unchanged_since_audit,
-            has_critical_finding: st_snap
-                .audit_findings
-                .iter()
-                .any(|f| !f.resolved && f.severity.eq_ignore_ascii_case("critical")),
-            now_ms: now_millis(),
-        },
-    );
-
-    // If the turn failed due to an exhausted provider rate limit, pause Auto Mode
-    // explicitly rather than silently switching providers or metered API billing.
-    if failed && settings.rate_limit_recovery.never_fallback_to_metered {
-        let last_err_rl = prepared
-            .runtime
-            .agent()
-            .state()
-            .messages
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                llm::Message::Assistant(a) if a.stop_reason == stream::STOP_ERROR => {
-                    Some(turns::is_rate_limit_error(a))
-                }
-                _ => None,
-            })
-            .unwrap_or(false);
-        if last_err_rl {
-            let reason = "Provider rate limit persisted after bounded recovery; paused without silently switching providers or metered API billing. Run `/auto resume` when ready.".to_owned();
-            prepared.auto.pause(Some(reason.clone()));
-            prepared.auto.sync_session_label(&prepared.runtime);
-            prepared.auto.sync_live_snapshot(
-                &prepared.runtime,
-                &prepared.advisor,
-                prepared.ralph.as_ref(),
-            );
-            return AutoPostTurnOutcome {
-                rotated: false,
-                notices: vec![reason],
-                follow_up_prompt: None,
-                waiting_for_background: false,
-            };
-        }
-    }
-
-    // Two-stage independent audit progression (Section 13/15):
-    // When Stage 1 completes cleanly without pending advisor obligations, record
-    // the auditor's independent assessment, advance to Stage 2, update session
-    // labels/tools, and return the Stage 2 comparison + contract prompt.
-    let stage1_already_submitted =
-        st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-            && st_snap.active_audit.as_ref().is_some_and(|a| {
-                !a.submitted_via.is_empty() && a.status.is_valid_submitted_outcome()
-            });
-    if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-        && settings.audit.two_stage_independent
-        && !stage1_already_submitted
-    {
-        if failed {
-            let reason =
-                "Independent Audit Stage 1 failed or was interrupted before completing; pausing without declaring audit clean."
-                    .to_owned();
-            prepared.auto.pause(Some(reason.clone()));
-            prepared.auto.sync_session_label(&prepared.runtime);
-            prepared.auto.sync_live_snapshot(
-                &prepared.runtime,
-                &prepared.advisor,
-                prepared.ralph.as_ref(),
-            );
-            return AutoPostTurnOutcome {
-                rotated: false,
-                notices: vec![reason],
-                follow_up_prompt: None,
-                waiting_for_background: false,
-            };
-        }
-        if prepared.advisor.has_pending_review() {
-            return AutoPostTurnOutcome {
-                rotated: false,
-                notices: vec![
-                    "Independent Audit Stage 1 waiting on a pending advisor review/objection before advancing to Stage 2 structured submission."
-                        .to_owned(),
-                ],
-                follow_up_prompt: None,
-                waiting_for_background: false,
-            };
-        }
-        if !last_assistant_text.trim().is_empty()
-            && let Ok(stage2_prompt) = prepared.auto.complete_audit_stage1_with_session(
-                last_assistant_text,
-                &prepared.runtime,
-                prepared.advisor.consultation_count(),
-            )
-        {
-            prepared.sync_auto_runtime();
-            prepared.auto.sync_live_snapshot(
-                &prepared.runtime,
-                &prepared.advisor,
-                prepared.ralph.as_ref(),
-            );
-            return AutoPostTurnOutcome {
-                rotated: false,
-                notices: vec![
-                    "Independent Audit Stage 1 recorded; executing Stage 2 comparison and structured result submission."
-                        .to_owned(),
-                ],
-                follow_up_prompt: Some(stage2_prompt),
-                waiting_for_background: false,
-            };
-        }
-        return AutoPostTurnOutcome::default();
-    }
-
-    // Section 5, 6 & 9: Authoritative structured audit result ingestion and
-    // mandatory audit-phase advisor review BEFORE permitting AuditComplete!
-    let mut pre_notices = Vec::new();
-    let in_audit_final_stage = st_snap.phase
-        == auto_lifecycle::LifecyclePhase::IndependentAuditStage2
-        || (st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-            && (!settings.audit.two_stage_independent || stage1_already_submitted));
-    if in_audit_final_stage {
-        match prepared
-            .auto
-            .ingest_audit_turn_output(&last_assistant_text, failed)
-        {
-            auto_runtime::AuditIngestionOutcome::NeedsClarification {
-                prompt,
-                attempt,
-                errors,
-            } => {
-                let err_detail = if errors.is_empty() {
-                    "narrative prose without structured audit result".to_owned()
-                } else {
-                    errors.join("; ")
-                };
-                return AutoPostTurnOutcome {
-                    rotated: false,
-                    notices: vec![format!(
-                        "Audit result not yet registered ({err_detail}); requesting structured submission (attempt {attempt}/{}).",
-                        auto_lifecycle::MAX_AUDIT_CLARIFICATION_ATTEMPTS
-                    )],
-                    follow_up_prompt: Some(prompt),
-                    waiting_for_background: false,
-                };
-            }
-            auto_runtime::AuditIngestionOutcome::PauseUnavailable { reason, .. } => {
-                prepared.auto.pause(Some(reason.clone()));
-                prepared.auto.sync_session_label(&prepared.runtime);
-                prepared.auto.sync_live_snapshot(
-                    &prepared.runtime,
-                    &prepared.advisor,
-                    prepared.ralph.as_ref(),
-                );
-                return AutoPostTurnOutcome {
-                    rotated: false,
-                    notices: vec![reason],
-                    follow_up_prompt: None,
-                    waiting_for_background: false,
-                };
-            }
-            auto_runtime::AuditIngestionOutcome::Validated(audit_rec) => {
-                // Section 9: If the configured audit profile enables an advisor,
-                // complete mandatory audit-phase advisor review BEFORE exiting audit!
-                let audit_advisor_enabled = settings
-                    .profiles
-                    .get(&st_snap.active_profile)
-                    .is_some_and(|p| p.advisor_enabled)
-                    && adv_ov.settings.enabled
-                    && adv_ov.settings.target().is_configured();
-                if audit_advisor_enabled && !audit_rec.advisor_review_completed {
-                    let adv_now = prepared.advisor.overview();
-                    let is_own_audit_revision_objection = adv_now.snapshot.objection.is_some()
-                        && adv_now.snapshot.paused.is_none()
-                        && !adv_now.snapshot.standoff
-                        && adv_now.snapshot.waiting.is_empty()
-                        && !adv_now.snapshot.final_review_due
-                        && audit_rec.advisor_review_consultation_id.is_some()
-                        && audit_rec.advisor_review_consultation_id
-                            == adv_now.last.as_ref().map(|r| r.id);
-                    if prepared.advisor.has_pending_review() && !is_own_audit_revision_objection {
-                        return AutoPostTurnOutcome::default();
-                    }
-                    let consultations_now = prepared.advisor.consultation_count();
-                    let proactive_proceed = consultations_now
-                        > prepared.auto.audit_start_advisor_consultations()
-                        && adv_now.snapshot.objection.is_none()
-                        && adv_now
-                            .last
-                            .as_ref()
-                            .is_some_and(|r| r.status.trim().eq_ignore_ascii_case("proceed"));
-                    if proactive_proceed {
-                        let last_id = adv_now.last.as_ref().map(|r| r.id);
-                        prepared.auto.mark_audit_advisor_reviewed(last_id);
-                    } else {
-                        prepared.auto.mark_audit_awaiting_review();
-                        match prepared.advisor.review_audit_phase(
-                            &audit_rec,
-                            &last_assistant_text,
-                            cancel,
-                        ) {
-                            advisor_runtime::AuditAdvisorReviewOutcome::Approved {
-                                consultation_id,
-                                summary,
-                            } => {
-                                prepared
-                                    .auto
-                                    .mark_audit_advisor_reviewed(Some(consultation_id));
-                                pre_notices.push(format!(
-                                    "Audit-phase advisor review (#{consultation_id}) approved: {summary}"
-                                ));
-                            }
-                            advisor_runtime::AuditAdvisorReviewOutcome::Revise {
-                                consultation_id,
-                                prompt,
-                                summary,
-                            } => {
-                                prepared.auto.record_audit_advisor_revision(
-                                    consultation_id,
-                                    prepared.advisor.consultation_count(),
-                                    &summary,
-                                );
-                                prepared.auto.sync_live_snapshot(
-                                    &prepared.runtime,
-                                    &prepared.advisor,
-                                    prepared.ralph.as_ref(),
-                                );
-                                return AutoPostTurnOutcome {
-                                    rotated: false,
-                                    notices: vec![format!(
-                                        "Audit-phase advisor review (#{consultation_id}) requested revisions before exiting audit (full feedback delivered to executor; inspect with `/advisor history {consultation_id}`): {summary}"
-                                    )],
-                                    follow_up_prompt: Some(prompt),
-                                    waiting_for_background: false,
-                                };
-                            }
-                            advisor_runtime::AuditAdvisorReviewOutcome::Paused { reason } => {
-                                prepared.auto.pause(Some(reason.clone()));
-                                prepared.auto.sync_session_label(&prepared.runtime);
-                                prepared.auto.sync_live_snapshot(
-                                    &prepared.runtime,
-                                    &prepared.advisor,
-                                    prepared.ralph.as_ref(),
-                                );
-                                return AutoPostTurnOutcome {
-                                    rotated: false,
-                                    notices: vec![reason],
-                                    follow_up_prompt: None,
-                                    waiting_for_background: false,
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else if st_snap.phase == auto_lifecycle::LifecyclePhase::Hardening && !failed {
-        let open_before = st_snap.open_audit_findings_count();
-        if let Some(res) = prepared
-            .auto
-            .ingest_hardening_turn_output(&last_assistant_text)
-        {
-            match res {
-                Ok(msg) => {
-                    let open_after = prepared.auto.state_snapshot().open_audit_findings_count();
-                    if open_after < open_before {
-                        made_progress = true;
-                    }
-                    pre_notices.push(msg);
-                }
-                Err(err) => pre_notices.push(format!("Hardening resolution rejected: {err}")),
-            }
-        }
-    }
-
-    // Meaningful checkpoint trigger check (Section 22): do NOT call Jev on
-    // routine turns with no lifecycle signal.
-    let trigger = if audit_due.is_some() {
-        Some(auto_lifecycle::DecisionTrigger::AuditTriggered)
-    } else if in_audit_final_stage && !failed {
-        Some(auto_lifecycle::DecisionTrigger::AuditComplete)
-    } else if st_snap.phase == auto_lifecycle::LifecyclePhase::Hardening && !failed {
-        Some(auto_lifecycle::DecisionTrigger::HardeningComplete)
-    } else if st_snap.consecutive_failures >= settings.escalation.consecutive_failures_threshold
-        || st_snap.unproductive_turns >= settings.escalation.unproductive_turns_threshold
-    {
-        Some(auto_lifecycle::DecisionTrigger::RepeatedFailure)
-    } else if active_ctx_pct.is_some_and(|p| p >= settings.rotation.compact_at_percent) {
-        Some(auto_lifecycle::DecisionTrigger::ContextPressure)
-    } else if ralph_cur
-        .as_ref()
-        .is_some_and(|l| l.status == ralph::LoopStatus::Active)
-    {
-        Some(auto_lifecycle::DecisionTrigger::RalphIterationComplete)
-    } else {
-        None
-    };
-
-    let Some(trigger) = trigger else {
-        prepared.auto.sync_live_snapshot(
-            &prepared.runtime,
-            &prepared.advisor,
-            prepared.ralph.as_ref(),
-        );
-        return AutoPostTurnOutcome {
-            rotated: false,
-            notices: pre_notices,
-            follow_up_prompt: None,
-            waiting_for_background: false,
-        };
-    };
-
-    let prev_sid = prepared.runtime.agent().session_id();
-    let prev_phase = st_snap.phase;
     let sync = || {
         prepared.sync_auto_runtime();
     };
-    let mut notices = pre_notices;
-    if let Err(err) = prepared.auto.on_checkpoint(
-        trigger,
-        active_ctx_pct,
-        effective_code_changes,
-        false,
-        false,
+    let rec = prepared.auto.reconcile_lifecycle(
+        auto_runtime::ReconcileSource::PostTurn {
+            turn_failed: failed,
+        },
+        &last_assistant_text,
+        made_progress,
         &prepared.runtime,
         &prepared.advisor,
         prepared.ralph.as_ref(),
         &sync,
-    ) {
-        notices.push(format!("Auto Mode checkpoint skipped: {err}"));
-    }
-    let rotated = prepared.runtime.agent().session_id() != prev_sid;
-    let st_after = prepared.auto.state_snapshot();
-    let new_phase = st_after.phase;
-    let mut waiting_for_background = false;
-    let mut follow_up_prompt = if new_phase
-        == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-        && prev_phase != auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-    {
-        Some(format!(
-            "{} Begin Independent Audit Stage 1 now. Follow the isolated Stage 1 audit brief above and report your independent engineering assessment grounded in direct inspection of the repository.",
-            auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
-        ))
-    } else if new_phase == auto_lifecycle::LifecyclePhase::Hardening
-        && prev_phase != auto_lifecycle::LifecyclePhase::Hardening
-    {
-        Some(
-            prepared
-                .auto
-                .build_hardening_kickoff_for_active_audit()
-                .unwrap_or_else(|| {
-                    format!(
-                        "{} Enter feature-freeze hardening now: resolve the confirmed audit findings without adding unrelated scope, and run fresh verification checks.",
-                        auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
-                    )
-                }),
-        )
-    } else if new_phase == auto_lifecycle::LifecyclePhase::Implementation
-        && (prev_phase.is_audit() || prev_phase == auto_lifecycle::LifecyclePhase::Hardening)
-    {
-        ralph_active_continuation_prompt(prepared)
-    } else {
-        None
-    };
-
-    // Sections 7, 8, 9, 10: Separate lifecycle retention from execution
-    // continuation! When `on_checkpoint` retained the active phase (e.g. low-
-    // confidence Jev retention during Hardening, or background verification
-    // still running), consult `plan_phase_continuation` so unfinished mandatory
-    // work NEVER silently drops back to an idle `Ready` prompt!
-    if follow_up_prompt.is_none()
-        && !st_after.paused
-        && !st_after.phase.is_terminal_or_halted()
-        && !cancel.is_cancelled()
-    {
-        match prepared.auto.plan_phase_continuation(
-            &prepared.runtime,
-            &prepared.advisor,
-            prepared.ralph.as_ref(),
-            made_progress,
-        ) {
-            auto_lifecycle::ContinuationAction::ContinuePhase { prompt, reason } => {
-                notices.push(format!(
-                    "Auto Mode continuing {}: {reason}",
-                    new_phase.title()
-                ));
-                follow_up_prompt = Some(prompt);
-            }
-            auto_lifecycle::ContinuationAction::WaitForBackground { reason, .. } => {
-                notices.push(reason);
-                waiting_for_background = true;
-            }
-            auto_lifecycle::ContinuationAction::PauseWithReason { reason } => {
-                prepared.auto.pause(Some(reason.clone()));
-                prepared.auto.sync_session_label(&prepared.runtime);
-                notices.push(format!("Auto Mode paused: {reason}"));
-            }
-            auto_lifecycle::ContinuationAction::PhaseComplete => {
-                // Re-evaluate deterministic completion if criteria just cleared.
-                let _ = prepared.auto.on_checkpoint(
-                    auto_lifecycle::DecisionTrigger::HardeningComplete,
-                    active_ctx_pct,
-                    effective_code_changes,
-                    false,
-                    false,
-                    &prepared.runtime,
-                    &prepared.advisor,
-                    prepared.ralph.as_ref(),
-                    &sync,
-                );
-                if prepared.auto.state_snapshot().phase
-                    == auto_lifecycle::LifecyclePhase::Implementation
-                {
-                    follow_up_prompt = ralph_active_continuation_prompt(prepared);
-                }
-            }
-            auto_lifecycle::ContinuationAction::Idle => {}
-        }
-    }
-
-    prepared.auto.sync_live_snapshot(
-        &prepared.runtime,
-        &prepared.advisor,
-        prepared.ralph.as_ref(),
+        cancel,
     );
     AutoPostTurnOutcome {
-        rotated,
-        notices,
-        follow_up_prompt,
-        waiting_for_background,
+        rotated: rec.rotated,
+        notices: rec.notices,
+        follow_up_prompt: rec.follow_up_prompt,
+        dispatch_id: rec.dispatch_id,
+        waiting_for_background: rec.waiting_for_background,
     }
 }
 
 /// Inspects workspace `.ralph/` read-only for external CLI `goshcoder auto status`.
 fn read_only_ralph_summary(workspace_root: &std::path::Path) -> Option<String> {
     let store = ralph::Store::new(workspace_root, "");
-    let loops = store.list(false).ok()?;
+    let loops = match store.list(false) {
+        Ok(list) => list,
+        Err(err) => return Some(format!("damaged/unreadable ({err})")),
+    };
     let active = loops
         .iter()
         .find(|l| l.status == ralph::LoopStatus::Active)
@@ -5803,6 +5717,27 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 .auto
                 .submit_audit_result_json(&payload, "cli-recovery")
                 .map_err(io::Error::other)?;
+            let sync = || {
+                prepared.sync_auto_runtime();
+            };
+            let mut extra_notices = Vec::new();
+            if prepared.auto.is_active() {
+                let cancel = agent::CancellationToken::new();
+                let rec = prepared.auto.reconcile_lifecycle(
+                    auto_runtime::ReconcileSource::ManualAuditSubmission,
+                    "",
+                    true,
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    prepared.ralph.as_ref(),
+                    &sync,
+                    &cancel,
+                );
+                extra_notices = rec.notices;
+            }
+            for notice in extra_notices {
+                println!("{notice}");
+            }
             let st = prepared.auto.state_snapshot();
             println!(
                 "Validated audit result `{}` registered (status: {}, confirmed: {}, suspected: {}). Active phase: {}, profile: {}.",
@@ -5834,7 +5769,15 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 )
                 .map_err(io::Error::other)?;
             let _ = prepared.runtime.sync();
+            for notice in &outcome.notices {
+                println!("{notice}");
+            }
             println!("{}", outcome.message);
+            if outcome.dispatch_id.is_some() {
+                println!(
+                    "Next stage dispatch is staged durably on disk. Start `goshcoder -continue -auto=full` and run `/auto resume` (or continue) to execute it without repeating completed work."
+                );
+            }
             Ok(())
         }
         auto_ui::CommandOutcome::ReapplyProfile {
@@ -5861,7 +5804,36 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             println!("{}", outcome.message);
             Ok(())
         }
-        auto_ui::CommandOutcome::RunExplicitAudit | auto_ui::CommandOutcome::ApprovePending => {
+        auto_ui::CommandOutcome::ApprovePending => {
+            let sync = || {
+                prepared.sync_auto_runtime();
+            };
+            match prepared.auto.approve_pending_with_dispatch(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                &sync,
+            ) {
+                Ok((notices, _prompt, _dispatch_id)) => {
+                    let _ = prepared.runtime.sync();
+                    prepared.auto.sync_live_snapshot(
+                        &prepared.runtime,
+                        &prepared.advisor,
+                        prepared.ralph.as_ref(),
+                    );
+                    if notices.is_empty() {
+                        println!("Approved pending Auto Mode transition.");
+                    } else {
+                        for n in notices {
+                            println!("{n}");
+                        }
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(io::Error::other(err).into()),
+            }
+        }
+        auto_ui::CommandOutcome::RunExplicitAudit => {
             println!("Start an interactive chat session to execute live Auto Mode transitions.");
             Ok(())
         }
@@ -11333,6 +11305,10 @@ fn build_team_sidebar(
     let mut lifecycle_details = vec![
         ("Phase".to_owned(), auto_overview.phase.title().to_owned()),
         (
+            "Stage state".to_owned(),
+            auto_overview.stage_state.title().to_owned(),
+        ),
+        (
             "Active profile".to_owned(),
             if auto_overview.active_profile.is_empty() {
                 "none".to_owned()
@@ -11342,6 +11318,9 @@ fn build_team_sidebar(
         ),
         ("Mode source".to_owned(), auto_overview.mode_source.clone()),
     ];
+    if let Some(ref prereq) = auto_overview.unmet_prerequisite {
+        lifecycle_details.push(("Prerequisite".to_owned(), first_line(prereq)));
+    }
     if auto_overview.profile_drift.has_drift() {
         lifecycle_details.push((
             "Profile drift".to_owned(),
@@ -11363,6 +11342,9 @@ fn build_team_sidebar(
     }
     if let Some(ref audit_st) = auto_overview.active_audit_status {
         lifecycle_details.push(("Audit status".to_owned(), audit_st.clone()));
+    }
+    if let Some(ref ap) = auto_overview.audit_advisor_approval_summary {
+        lifecycle_details.push(("Audit approval".to_owned(), first_line(ap)));
     }
     lifecycle_details.push((
         "Audit cycles".to_owned(),
@@ -11425,6 +11407,12 @@ fn build_team_sidebar(
         lifecycle_details.push(("Pause reason".to_owned(), first_line(reason)));
     }
     if let Some(ref rec) = auto_overview.paused_verified_hardening_notice {
+        lifecycle_details.push(("Recovery ready".to_owned(), first_line(rec)));
+    }
+    if let Some(ref rec) = auto_overview.completed_stage1_recovery_notice {
+        lifecycle_details.push(("Recovery ready".to_owned(), first_line(rec)));
+    }
+    if let Some(ref rec) = auto_overview.completed_stage2_recovery_notice {
         lifecycle_details.push(("Recovery ready".to_owned(), first_line(rec)));
     }
     let lifecycle_card = state::LifecycleCard {

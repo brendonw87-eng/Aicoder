@@ -168,19 +168,49 @@ pub struct Record {
     /// arbitrating any dispute arising from this verdict).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub substituted_by_arbitrator: bool,
+    /// Audit ID explicitly reviewed by this consultation, when bound to an audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_id: Option<String>,
+    /// Audit stage (`1` or `2`) explicitly reviewed by this consultation, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_stage: Option<u8>,
+    /// Structured audit submission revision number reviewed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_revision: Option<u32>,
+    /// Content hash of the structured audit result reviewed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_content_hash: Option<String>,
+    /// Structured review purpose (e.g. `"audit-stage-1-review"`,
+    /// `"audit-stage-2-review"`, `"hardening-review"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_purpose: Option<String>,
 }
 
-/// Outcome of mandatory audit-phase advisor review executed before exiting
-/// an Independent Audit phase (Section 9).
+/// Optional structured audit/hardening review binding attached to a consultation.
+#[derive(Clone, Debug, Default)]
+struct AuditReviewBinding {
+    audit_id: Option<String>,
+    audit_stage: Option<u8>,
+    audit_revision: Option<u32>,
+    audit_content_hash: Option<String>,
+    review_purpose: Option<String>,
+}
+
+/// Outcome of mandatory audit-phase or hardening-phase advisor review executed
+/// before exiting the phase.
 #[derive(Clone, Debug)]
 pub enum AuditAdvisorReviewOutcome {
-    /// Advisor reviewed and approved the structured audit result (`proceed`).
+    /// Advisor reviewed and approved the structured audit/hardening artifact (`proceed`).
     Approved {
         consultation_id: u64,
         summary: String,
+        advisor_identity: String,
+        timestamp_ms: i64,
+        verdict: String,
+        review_purpose: String,
     },
-    /// Advisor returned `revise`; stay in audit phase and pass the gate prompt
-    /// back to the audit executor to address the advisor's objections.
+    /// Advisor returned `revise`; stay in phase and pass the gate prompt
+    /// back to the executor to address the advisor's objections.
     Revise {
         consultation_id: u64,
         prompt: String,
@@ -1239,22 +1269,185 @@ impl AdvisorRuntime {
             || snap.paused.is_some()
     }
 
+    /// Returns true only when an advisor standoff or explicit pause blocks
+    /// autonomous audit-stage progression (distinct from non-audit `final_review_due`
+    /// or already-addressed objections).
+    pub fn has_blocking_audit_gate(&self) -> bool {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        snap.standoff || snap.paused.is_some()
+    }
+
+    /// Inspects recorded consultations for an existing **audit-specific** `proceed`
+    /// verdict matching this exact `audit_id`, `stage`, `revision_number`, and
+    /// `content_hash` (including valid consultations made through external coding-agent
+    /// MCP relays), while strictly rejecting unrelated general engineering `proceed`
+    /// verdicts and approvals invalidated by a later revision or `revise`/`escalate` verdict.
+    pub fn find_matching_audit_approval(
+        &self,
+        audit: &crate::auto_lifecycle::AuditResultRecord,
+        audit_started_at_ms: i64,
+        review_purpose: &str,
+    ) -> Option<crate::auto_lifecycle::AdvisorAuditApproval> {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        if snap.paused.is_some() || snap.standoff || snap.objection.is_some() {
+            return None;
+        }
+        let target_hash = audit.effective_content_hash();
+        let audit_id_low = audit.audit_id.trim().to_ascii_lowercase();
+        let stage_tag = format!("stage {}", audit.stage);
+        let stage_dash = format!("stage-{}", audit.stage);
+        let finding_ids: Vec<String> = audit
+            .confirmed_findings
+            .iter()
+            .map(|f| f.finding_id.trim().to_ascii_lowercase())
+            .filter(|id| id.len() >= 2)
+            .collect();
+
+        for rec in state.history.iter().rev() {
+            // If this consultation is explicitly bound to this audit & revision,
+            // a non-proceed verdict stops searching older approvals.
+            let explicitly_bound = rec.audit_id.as_deref() == Some(audit.audit_id.as_str())
+                && rec.audit_stage == Some(audit.stage)
+                && (rec.audit_revision == Some(audit.revision_number)
+                    || rec.audit_content_hash.as_deref() == Some(target_hash.as_str()));
+            if explicitly_bound {
+                if rec.status.eq_ignore_ascii_case("proceed") {
+                    return Some(crate::auto_lifecycle::AdvisorAuditApproval {
+                        audit_id: audit.audit_id.clone(),
+                        stage: audit.stage,
+                        result_revision: audit.revision_number,
+                        content_hash: target_hash,
+                        advisor_identity: rec.target.clone(),
+                        consultation_id: rec.id,
+                        review_purpose: rec
+                            .review_purpose
+                            .clone()
+                            .unwrap_or_else(|| review_purpose.to_owned()),
+                        verdict: rec.status.clone(),
+                        timestamp_ms: rec.at,
+                        outstanding_objections: Vec::new(),
+                    });
+                }
+                return None;
+            }
+
+            // A consultation explicitly bound to a different audit, stage,
+            // revision, or content hash can NEVER satisfy this audit result.
+            if rec.audit_id.is_some()
+                || rec.audit_stage.is_some()
+                || rec.audit_revision.is_some()
+                || rec.audit_content_hash.is_some()
+            {
+                continue;
+            }
+
+            // A consultation from before the current audit attempt started can never
+            // satisfy this audit cycle.
+            if audit_started_at_ms > 0 && rec.at < audit_started_at_ms {
+                break;
+            }
+            // For revised submissions (revision > 1), only consultations occurring
+            // at or after the revised submission timestamp can approve the revision.
+            if audit.revision_number > 1
+                && audit.submitted_at_ms > 0
+                && rec.at < audit.submitted_at_ms
+            {
+                break;
+            }
+
+            // Check whether this proactive/bridge consultation specifically reviewed
+            // this audit artifact (never accept an unrelated general `proceed`!).
+            let combined =
+                format!("{}\n{}\n{}", rec.reason, rec.objective, rec.proposal).to_ascii_lowercase();
+            let mentions_audit_id = !audit_id_low.is_empty() && combined.contains(&audit_id_low);
+            let mentions_audit_review = combined.contains("independent audit")
+                || combined.contains("audit result")
+                || combined.contains("audit findings")
+                || combined.contains("audit review")
+                || combined.contains(&stage_tag)
+                || combined.contains(&stage_dash);
+            let mentions_finding = if finding_ids.is_empty() {
+                combined.contains("completed-clean")
+                    || combined.contains("clean audit")
+                    || mentions_audit_id
+            } else {
+                finding_ids.iter().any(|fid| combined.contains(fid))
+            };
+            let allowed_category = matches!(
+                rec.category.as_str(),
+                "code_review" | "final_verification" | "security_review"
+            ) || mentions_audit_id;
+
+            let mentions_wrong_stage = match audit.stage {
+                1 => {
+                    (combined.contains("stage 2") || combined.contains("stage-2"))
+                        && !combined.contains("stage 1")
+                        && !combined.contains("stage-1")
+                }
+                2 => {
+                    (combined.contains("stage 1") || combined.contains("stage-1"))
+                        && !combined.contains("stage 2")
+                        && !combined.contains("stage-2")
+                }
+                _ => false,
+            };
+            let is_audit_specific = !mentions_wrong_stage
+                && allowed_category
+                && (mentions_audit_id || (mentions_audit_review && mentions_finding));
+            if !is_audit_specific {
+                continue;
+            }
+            if !rec.status.eq_ignore_ascii_case("proceed") {
+                // Most recent audit-specific verdict was `revise` or `escalate`.
+                return None;
+            }
+            return Some(crate::auto_lifecycle::AdvisorAuditApproval {
+                audit_id: audit.audit_id.clone(),
+                stage: audit.stage,
+                result_revision: audit.revision_number,
+                content_hash: target_hash,
+                advisor_identity: rec.target.clone(),
+                consultation_id: rec.id,
+                review_purpose: review_purpose.to_owned(),
+                verdict: rec.status.clone(),
+                timestamp_ms: rec.at,
+                outstanding_objections: Vec::new(),
+            });
+        }
+        None
+    }
+
     /// Total completed advisor consultations in this session.
     pub fn consultation_count(&self) -> u32 {
         lock(&self.core.state).totals.consultations
     }
 
     /// Executes mandatory independent advisor review of a validated structured
-    /// audit result BEFORE exiting the Independent Audit phase (Section 9).
-    ///
-    /// Runs through the full [`Core::consult`] pipeline (preserving retries,
-    /// timeouts, authorized fallback/substitute advisor recovery, auth pinning,
-    /// budget accounting, bounded revision/arbitration limits, and history
-    /// persistence) and delivers COMPLETE actionable feedback to the executor.
+    /// audit result BEFORE advancing Stage 1 -> Stage 2 or exiting Stage 2.
     pub fn review_audit_phase(
         &self,
         audit: &crate::auto_lifecycle::AuditResultRecord,
         stage_narrative: &str,
+        cancellation: &agent::CancellationToken,
+    ) -> AuditAdvisorReviewOutcome {
+        let purpose = if audit.stage == 1 {
+            "audit-stage-1-review"
+        } else {
+            "audit-stage-2-review"
+        };
+        self.review_audit_phase_with_purpose(audit, stage_narrative, purpose, cancellation)
+    }
+
+    /// Executes mandatory independent advisor review of a validated structured
+    /// audit result with an explicit `review_purpose` bound directly onto the
+    /// persisted consultation record.
+    pub fn review_audit_phase_with_purpose(
+        &self,
+        audit: &crate::auto_lifecycle::AuditResultRecord,
+        stage_narrative: &str,
+        review_purpose: &str,
         cancellation: &agent::CancellationToken,
     ) -> AuditAdvisorReviewOutcome {
         let audit_json =
@@ -1323,32 +1516,53 @@ impl AdvisorRuntime {
         } else {
             String::new()
         };
+        let stage_next_desc = if audit.stage == 1 && review_purpose == "audit-stage-1-review" {
+            "advance deterministically to Stage 2 reconciliation"
+        } else {
+            "enter Hardening (when blocking findings exist) or resume development (when clean)"
+        };
         let request = Request {
             category: Some(Category::CodeReview),
             reason: format!(
-                "Mandatory read-only Independent Audit review{} of audit `{}` (status={}, confirmedFindings={}, blockingFindings={}) before exiting Independent Audit.",
+                "Mandatory read-only Independent Audit Stage {} review{} of audit `{}` (rev #{}, status={}, confirmedFindings={}, blockingFindings={}, purpose={}).",
+                audit.stage,
                 revision_note,
                 audit.audit_id,
+                audit.revision_number.max(1),
                 audit.status.as_str(),
                 audit.confirmed_findings.len(),
-                audit.open_blocking_count()
+                audit.open_blocking_count(),
+                review_purpose
             ),
             objective: format!(
-                "Review Independent Audit `{}` (revision #{}) for evidence quality, justified severity/blocking classifications, adequate scope coverage, appropriate corrective plan, identified verification requirements, and separation of strategic roadmap work from immediate defects. IMPORTANT: Independent Audit is READ-ONLY — a `proceed` verdict approves the audit report so GoshCoder can enter Hardening (when blocking findings exist) or resume development (when clean). Audit approval does NOT require identified defects to already be fixed during the audit phase.",
-                audit.audit_id, audit.revision_number
+                "Review Independent Audit `{}` Stage {} (revision #{}, hash {}) for evidence quality, justified severity/blocking classifications, adequate scope coverage, appropriate corrective plan, identified verification requirements, and separation of strategic roadmap work from immediate defects. IMPORTANT: Independent Audit is READ-ONLY — a `proceed` verdict approves the audit report so GoshCoder can {stage_next_desc}. Audit approval does NOT require identified defects to already be fixed during the audit phase.",
+                audit.audit_id,
+                audit.stage,
+                audit.revision_number.max(1),
+                audit.effective_content_hash()
             ),
             proposed_approach: proposed,
             files,
             questions: vec![
                 "Are findings sufficiently supported by concrete evidence, are severity and blocking classifications justified, and is strategic roadmap work separated from immediate defects?".to_owned(),
-                "Is the audit scope adequately covered with an appropriate corrective plan and required verification identified so GoshCoder can proceed to the next phase (Hardening if blocking findings exist, or clean exit), or must the auditor revise the audit artifact first?".to_owned(),
+                format!("Is the audit scope adequately covered with an appropriate corrective plan and required verification identified so GoshCoder can {stage_next_desc}, or must the auditor revise the audit artifact first?"),
             ],
             ..Request::default()
         };
-        match self
-            .core
-            .consult(request, Origin::Primary, cancellation, &|_| {})
-        {
+        let binding = AuditReviewBinding {
+            audit_id: Some(audit.audit_id.clone()),
+            audit_stage: Some(audit.stage),
+            audit_revision: Some(audit.revision_number),
+            audit_content_hash: Some(audit.effective_content_hash()),
+            review_purpose: Some(review_purpose.to_owned()),
+        };
+        match self.core.consult_with_binding(
+            request,
+            Origin::Primary,
+            cancellation,
+            &|_| {},
+            Some(binding),
+        ) {
             Ok(consulted) => {
                 self.core.apply_prompt(false);
                 let budget = lock(&self.core.state).settings.max_response_tokens;
@@ -1356,8 +1570,9 @@ impl AdvisorRuntime {
                 let full_feedback = advice.for_primary(budget);
                 let compact_preview = advisor::clip_middle(&consulted.record.summary, 220);
                 self.core.notify(format!(
-                    "Audit review #{} (rev {}, {}) → {}: {} [full response: /advisor history {}]",
+                    "Audit review #{} (stage {}, rev {}, {}) → {}: {} [full response: /advisor history {}]",
                     consulted.record.id,
+                    audit.stage,
                     audit.revision_number,
                     consulted.record.target,
                     consulted.record.status,
@@ -1376,6 +1591,10 @@ impl AdvisorRuntime {
                                     "Approved via independent arbitration #{} ({}): {summary}",
                                     arb.record.id, arb.record.outcome
                                 ),
+                                advisor_identity: arb.record.target.clone(),
+                                timestamp_ms: arb.record.at,
+                                verdict: "arbitrated-proceed".to_owned(),
+                                review_purpose: review_purpose.to_owned(),
                             }
                         }
                         ArbitrationEffect::ContinueWork {
@@ -1385,8 +1604,9 @@ impl AdvisorRuntime {
                             ..
                         } => {
                             let mut body = format!(
-                                "Advisor gate: Mandatory audit review (#{}, revision #{}) reached deadlock and independent arbitrator #{} ({}) directed revisions:\n{}\n",
+                                "Advisor gate: Mandatory audit review (#{}, stage {}, revision #{}) reached deadlock and independent arbitrator #{} ({}) directed revisions:\n{}\n",
                                 consulted.record.id,
+                                audit.stage,
                                 audit.revision_number,
                                 arb.record.id,
                                 arb.record.target,
@@ -1429,8 +1649,9 @@ impl AdvisorRuntime {
                 if let Some(standoff) = consulted.standoff {
                     return AuditAdvisorReviewOutcome::Paused {
                         reason: format!(
-                            "Audit advisor review (#{}, rev {}) reached bounded revision limit without resolution: {}",
+                            "Audit advisor review (#{}, stage {}, rev {}) reached bounded revision limit without resolution: {}",
                             consulted.record.id,
+                            audit.stage,
                             audit.revision_number,
                             advisor::clip_middle(&standoff, 400)
                         ),
@@ -1441,15 +1662,20 @@ impl AdvisorRuntime {
                     "proceed" => AuditAdvisorReviewOutcome::Approved {
                         consultation_id: consulted.record.id,
                         summary: consulted.record.summary,
+                        advisor_identity: consulted.record.target,
+                        timestamp_ms: consulted.record.at,
+                        verdict: "proceed".to_owned(),
+                        review_purpose: review_purpose.to_owned(),
                     },
                     "revise" => {
                         let prompt = format!(
-                            "Advisor gate: Mandatory audit-phase advisor review (#{}, submission revision #{}, advisor `{}`) returned `revise`.\n\n\
+                            "Advisor gate: Mandatory audit-phase advisor review (#{}, stage {}, submission revision #{}, advisor `{}`) returned `revise`.\n\n\
                              === Complete Actionable Advisor Feedback (#{}) ===\n\
                              {}\n\
                              === End Advisor Feedback (#{}) ===\n\n\
                              Address EVERY actionable objection and evidence requirement above (full record also saved in session history under `/advisor history {}`). Do NOT call `consult_advisor` merely to re-fetch this feedback. Submit an updated structured audit result via `submit_audit_result` (or a ```{} JSON block).",
                             consulted.record.id,
+                            audit.stage,
                             audit.revision_number,
                             consulted.record.target,
                             consulted.record.id,
@@ -1481,6 +1707,184 @@ impl AdvisorRuntime {
             Err(refused) => AuditAdvisorReviewOutcome::Paused {
                 reason: format!(
                     "Mandatory audit-phase advisor review failed ({}): {}",
+                    refused.failure.kind.as_str(),
+                    refused.failure.message
+                ),
+            },
+        }
+    }
+
+    /// Executes mandatory independent advisor review of verified hardening
+    /// completion before returning from `Hardening` to sustained development.
+    pub fn review_hardening_phase(
+        &self,
+        state: &crate::auto_lifecycle::PersistedAutoState,
+        latest_narrative: &str,
+        cancellation: &agent::CancellationToken,
+    ) -> AuditAdvisorReviewOutcome {
+        let audit_id = state
+            .active_audit
+            .as_ref()
+            .map(|a| a.audit_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| {
+                format!("hardening-cycle-{}", state.hardening_cycles_in_task.max(1))
+            });
+        let resolved_lines: Vec<String> = state
+            .audit_findings
+            .iter()
+            .filter(|f| f.blocking)
+            .take(20)
+            .map(|f| {
+                format!(
+                    "- [{}] ({}, resolved={}) {}: {}",
+                    f.finding_id, f.severity, f.resolved, f.summary, f.evidence
+                )
+            })
+            .collect();
+        let excerpt: String = latest_narrative.trim().chars().take(4_000).collect();
+        let proposed = format!(
+            "Hardening resolution summary for audit `{audit_id}` (cycle #{}):\n\
+             Open blocking findings: {}\n\
+             Resolved blocking findings:\n{}\n\n\
+             Latest executor summary:\n{excerpt}",
+            state.hardening_cycles_in_task.max(1),
+            state.open_blocking_findings_count(),
+            if resolved_lines.is_empty() {
+                "- (none)".to_owned()
+            } else {
+                resolved_lines.join("\n")
+            }
+        );
+        let request = Request {
+            category: Some(Category::FinalVerification),
+            reason: format!(
+                "Mandatory read-only Hardening completion review for audit `{audit_id}` (openBlockingFindings={}) before returning to sustained development.",
+                state.open_blocking_findings_count()
+            ),
+            objective: format!(
+                "Verify that all blocking audit findings for `{audit_id}` have been properly fixed with fresh passing verification evidence and no regressions so GoshCoder may safely return to sustained development."
+            ),
+            proposed_approach: proposed,
+            questions: vec![
+                "Do the fixes and verification evidence adequately resolve all blocking audit findings without regressions so GoshCoder can exit Hardening and resume sustained development?".to_owned(),
+            ],
+            ..Request::default()
+        };
+        let binding = AuditReviewBinding {
+            audit_id: Some(audit_id),
+            audit_stage: Some(2),
+            audit_revision: Some(state.hardening_cycles_in_task.max(1)),
+            audit_content_hash: state
+                .active_audit
+                .as_ref()
+                .map(|a| a.effective_content_hash()),
+            review_purpose: Some("hardening-review".to_owned()),
+        };
+        match self.core.consult_with_binding(
+            request,
+            Origin::Primary,
+            cancellation,
+            &|_| {},
+            Some(binding),
+        ) {
+            Ok(consulted) => {
+                self.core.apply_prompt(false);
+                let budget = lock(&self.core.state).settings.max_response_tokens;
+                let advice = advisor::parse_advice(&consulted.record.advice);
+                let full_feedback = advice.for_primary(budget);
+                let compact_preview = advisor::clip_middle(&consulted.record.summary, 220);
+                self.core.notify(format!(
+                    "Hardening review #{} ({}) → {}: {} [full response: /advisor history {}]",
+                    consulted.record.id,
+                    consulted.record.target,
+                    consulted.record.status,
+                    compact_preview,
+                    consulted.record.id
+                ));
+                if let Some(arb) = consulted.arbitration {
+                    return match arb.effect {
+                        ArbitrationEffect::ResolvedProceed { summary, .. } => {
+                            AuditAdvisorReviewOutcome::Approved {
+                                consultation_id: consulted.record.id,
+                                summary: format!(
+                                    "Hardening approved via independent arbitration #{} ({}): {summary}",
+                                    arb.record.id, arb.record.outcome
+                                ),
+                                advisor_identity: arb.record.target,
+                                timestamp_ms: arb.record.at,
+                                verdict: "arbitrated-proceed".to_owned(),
+                                review_purpose: "hardening-review".to_owned(),
+                            }
+                        }
+                        ArbitrationEffect::ContinueWork { summary, .. } => {
+                            AuditAdvisorReviewOutcome::Revise {
+                                consultation_id: consulted.record.id,
+                                prompt: format!(
+                                    "Advisor gate: Hardening review (#{}) arbitrated with required corrective work:\n{summary}\n\nComplete the required fixes/verification and call `{}`.",
+                                    consulted.record.id,
+                                    crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME
+                                ),
+                                summary,
+                            }
+                        }
+                        ArbitrationEffect::PauseForUser { reason } => {
+                            AuditAdvisorReviewOutcome::Paused { reason }
+                        }
+                    };
+                }
+                if let Some(standoff) = consulted.standoff {
+                    return AuditAdvisorReviewOutcome::Paused {
+                        reason: format!(
+                            "Hardening advisor review (#{}) reached revision limit without resolution: {}",
+                            consulted.record.id,
+                            advisor::clip_middle(&standoff, 400)
+                        ),
+                    };
+                }
+                match consulted.record.status.trim().to_ascii_lowercase().as_str() {
+                    "proceed" => AuditAdvisorReviewOutcome::Approved {
+                        consultation_id: consulted.record.id,
+                        summary: consulted.record.summary,
+                        advisor_identity: consulted.record.target,
+                        timestamp_ms: consulted.record.at,
+                        verdict: "proceed".to_owned(),
+                        review_purpose: "hardening-review".to_owned(),
+                    },
+                    "revise" => AuditAdvisorReviewOutcome::Revise {
+                        consultation_id: consulted.record.id,
+                        prompt: format!(
+                            "Advisor gate: Mandatory hardening completion review (#{}, advisor `{}`) returned `revise`.\n\n\
+                             === Complete Actionable Advisor Feedback (#{}) ===\n\
+                             {}\n\
+                             === End Advisor Feedback (#{}) ===\n\n\
+                             Address EVERY actionable item above, re-run verification checks, and record updated resolution via `{}`.",
+                            consulted.record.id,
+                            consulted.record.target,
+                            consulted.record.id,
+                            full_feedback,
+                            consulted.record.id,
+                            crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME
+                        ),
+                        summary: consulted.record.summary,
+                    },
+                    "escalate" => AuditAdvisorReviewOutcome::Paused {
+                        reason: format!(
+                            "Hardening advisor review (#{}) escalated to user:\n{}",
+                            consulted.record.id, full_feedback
+                        ),
+                    },
+                    _ => AuditAdvisorReviewOutcome::Paused {
+                        reason: format!(
+                            "Hardening advisor review (#{}) returned unclear verdict ({:?}): {}",
+                            consulted.record.id, consulted.record.status, consulted.record.summary
+                        ),
+                    },
+                }
+            }
+            Err(refused) => AuditAdvisorReviewOutcome::Paused {
+                reason: format!(
+                    "Mandatory hardening advisor review failed ({}): {}",
                     refused.failure.kind.as_str(),
                     refused.failure.message
                 ),
@@ -3330,6 +3734,7 @@ impl Core {
             cancellation,
             &progress,
             sync_observations,
+            None,
         ) {
             Ok(consulted) => Ok(advice_result(&consulted, &lock(&self.state).settings)),
             // Nothing was sent, and it is for the primary model to put
@@ -3447,7 +3852,18 @@ impl Core {
         cancellation: &agent::CancellationToken,
         progress: &dyn Fn(String),
     ) -> Result<Consulted, Refused> {
-        self.consult_inner(request, origin, cancellation, progress, false)
+        self.consult_inner(request, origin, cancellation, progress, false, None)
+    }
+
+    fn consult_with_binding(
+        &self,
+        request: Request,
+        origin: Origin,
+        cancellation: &agent::CancellationToken,
+        progress: &dyn Fn(String),
+        binding: Option<AuditReviewBinding>,
+    ) -> Result<Consulted, Refused> {
+        self.consult_inner(request, origin, cancellation, progress, false, binding)
     }
 
     fn consult_inner(
@@ -3457,6 +3873,7 @@ impl Core {
         cancellation: &agent::CancellationToken,
         progress: &dyn Fn(String),
         sync_observations: bool,
+        binding: Option<AuditReviewBinding>,
     ) -> Result<Consulted, Refused> {
         let refuse = |failure: Failure| Refused {
             failure,
@@ -3933,6 +4350,13 @@ impl Core {
                         workspace: context.workspace.clone(),
                         notes: outcome.notes.clone(),
                         substituted_by_arbitrator: substituted_by_arb,
+                        audit_id: binding.as_ref().and_then(|b| b.audit_id.clone()),
+                        audit_stage: binding.as_ref().and_then(|b| b.audit_stage),
+                        audit_revision: binding.as_ref().and_then(|b| b.audit_revision),
+                        audit_content_hash: binding
+                            .as_ref()
+                            .and_then(|b| b.audit_content_hash.clone()),
+                        review_purpose: binding.as_ref().and_then(|b| b.review_purpose.clone()),
                     };
                     state.totals.consultations += 1;
                     state.totals.input_tokens += record.input_tokens;
