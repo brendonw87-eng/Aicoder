@@ -1586,7 +1586,11 @@ fn v233_mandatory_advisor_long_feedback_reaches_executor_and_bounds_enforced() {
                     sse_text_with_usage(model, &summarizer_json(), None),
                 );
             }
-            if model == "opus-high" {
+            if model == "opus-high"
+                && (msgs_str.contains("deliberately not been shown")
+                    || msgs_str.contains("Step 2 of 2")
+                    || msgs_str.contains("Recommendation status"))
+            {
                 // Advisor model reviewing audit submission
                 if !msgs_str.contains("Step 2 of 2")
                     && msgs_str.contains("deliberately not been shown")
@@ -2121,7 +2125,11 @@ fn v233_bounded_mandatory_review_respects_max_revision_rounds() {
                     ),
                 );
             }
-            if model == "opus-high" {
+            if model == "opus-high"
+                && (msgs_str.contains("deliberately not been shown")
+                    || msgs_str.contains("Step 2 of 2")
+                    || msgs_str.contains("Recommendation status"))
+            {
                 if !msgs_str.contains("Step 2 of 2")
                     && msgs_str.contains("deliberately not been shown")
                 {
