@@ -29,30 +29,39 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 2.3.2 (2026-12-12): see **2.3.2**, **2.3.1**, **2.3.0**, **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
+State for 2.3.3 (2026-12-13): see **2.3.3**, **2.3.2**, **2.3.1**, **2.3.0**, **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
 **1.3.0**, **1.2.0**, **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0
-overhaul** below. 2.3.2 is a live-integration defect investigation and
-reliability-hardening release for optional **GoshCoder Auto Mode** (disabled /
-`Manual` by default; no decision-engine, summarizer, or background orchestration
-activity when off) following the first live Auto Mode deployment against
-GoshDOS (`ff8fd97`), hardening the authoritative 9-state audit-result contract,
-deterministic hardening gate, confidence threshold enforcement and authority
-reporting, mandatory audit-phase advisor review ordering (including `revise`
-re-review), opt-in advisor timeout retry / fallback / substitute recovery with
-strict self-arbitration banning, provider-specific thinking-effort validation
-and independent role configuration, live header/sidebar/panel label
-synchronization, Ralph mission continuity across audit/hardening transitions,
-and non-destructive `2.3.1` session recovery. Verified through 1,241 passing
-ordinary and hermetic tests (including a 40-item compiled-binary audit
-regression matrix and authentic `2.3.1` GoshDOS before/after reproduction),
-a 276-job compiled-binary stress campaign (1,040 Ralph iterations, 490 profile
-transitions, 182 audits, 55 blocking -> 55 verified hardening, 0 errors), a
-123.01-minute uninterrupted compiled-binary soak campaign (3,978 cycles, 9,940
-Ralph iterations, 2,487 audits, 0 errors, 0 anomalies, 27.74 MB max RSS), and
-cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`,
-`cargo audit`). `docs/auto-mode-guide.md`, `docs/guide.md`,
-`docs/reference.md`, and the handbook (`docs/handbook/index.html`) all cover
-2.3.2.
+overhaul** below. 2.3.3 is a focused runtime reliability, autonomous
+continuation, and live observability release addressing 11 confirmed defects
+from live multi-provider GoshDOS (`5e17081`) runs on `2.3.2` while preserving
+optional Manual-by-default Auto Mode and all `2.3.2` audit/hardening/billing
+safeguards. Key additions: off-loop cancellable Auto Mode jobs (`AutoJob`) and a
+unified 25-state `ActivityTracker` (`src/activity.rs`) keeping TUI keypresses
+responsive (`40 ms` `F2`/`Esc` during a 3s Jev wait vs `2.086 s` freeze in
+`2.3.2`); autonomous bounded hardening/audit continuation independent of
+suspended Ralph (`plan_phase_continuation`); deterministic hardening completion
+when all mandatory criteria pass regardless of Jev low confidence (`52%/85%`),
+malformed JSON, timeout, or `503` plus non-destructive recovery of `2.3.2`
+`paused-low-confidence` sessions via `/auto resume` / `goshcoder auto resume`;
+authoritative persisted background job management (`src/background.rs`, 4h
+default ceiling, Unix PGID / Windows Win32 liveness watchers, wakeup after turn
+end, explicit `UnmonitoredExternal` disclosure); complete actionable mandatory
+advisor feedback delivery without 240-byte truncation plus consistent
+`maxRevisionRounds` bounds; honest `unavailable` vs `0%` confidence and
+`LIVE`/`PERSISTED` external CLI status (`live-<hash>.json`); full multi-tool
+executor cost/token accumulation (`assistant_usage_since`) and clear accounting
+scopes; and the persistent responsive **`GOSHCODER — ENGINEERING TEAM`** sidebar
+(Compact, Expanded `F2`, Focus/Scroll/Fold `F3`, narrow `<96`-col `F4` overlay,
+`/sidebar`). Verified via 1,263 passing ordinary and hermetic tests (including
+`tests/auto_mode_v233.rs`), deterministic PTY verification across `80×24`..`200×60`,
+head-to-head `2.3.2` vs `2.3.3` compiled-binary defect comparison, a 14-target
+compiled-binary stress suite (`63.4 s`, `1,040` Ralph iters, `104` audits, `104`
+hardening continuations, `0` failures), an uninterrupted `121.15`-minute
+(`7,269.2 s`) compiled release-binary PTY+lifecycle soak (`29.91 MB` flat median/max
+RSS, `10.2 ms` median wait keypress latency, `0.0` median idle redraw FPS, `0`
+orphans, `0` anomalies), and cross-platform CI (`ubuntu-latest`, `macos-latest`,
+`windows-latest`). `docs/auto-mode-guide.md`, `docs/guide.md`,
+`docs/reference.md`, and `docs/handbook/index.html` all cover 2.3.3.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
 `rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
@@ -139,7 +148,9 @@ something goes wrong:
 | Coding agents GoshCoder runs | `src/agents.rs` (the bridge: what a driver reports, how a turn becomes several requests, asking the user, remembered sessions, learned models, the wait for a command an agent left running), `src/agents_rpc.rs` (JSON-RPC over a child's standard streams), `src/agents_{muse,acp,codex,claude}.rs` (the drivers; `acp` serves eight agents, one `Profile` each: Antigravity, Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build, Devin), `src/attachments.rs` (pictures named with `@`), `src/agents_relay.rs` (Claude Code's permission prompts: the MCP helper and the loopback socket); glue in `providers.rs` (`run_driven_agent`), `agent.rs` (external tool families), `catalog.rs` (`AuthKind::Agent`, the learned-models layer); stand-ins in `tests/agents/programs`, end-to-end in `tests/driven_agents.rs` |
 | Model advisor | `src/advisor.rs` (settings, two-layer store, request and prompts, redaction, the one tool-less request), `src/advisor_policy.rs` (the deterministic tracker and gates), `src/advisor_runtime.rs` (session wiring, tools, digest, session log, and what a turn's end does: the review asked for on an agent's behalf, a Ralph loop's checkpoint), `src/advisor_ui.rs` (panel, `/advisor`, sidebar, cards); `scripts/advisor-eval.py` |
 | Ralph loops | `src/ralph.rs` (the store, the prompts, the tools), `src/ralph_runtime.rs` (what a turn's end means for the active loop: closed, held, moved on for a coding agent, paused), `src/ralph_cli.rs` |
-| Fullscreen interface | `src/state.rs` (editor/palette), `src/ui.rs` (rendering, `TranscriptCache`), `src/main.rs` (event loop, slash commands, `TranscriptMemo`: what a frame keeps from the last one), `src/tui_login.rs` (`/login` inside the interface) |
+| Live activity & background verification | `src/activity.rs` (25-state `ActivityState` taxonomy + `ActivityTracker` across all 8 roles), `src/background.rs` (persisted `BackgroundJobRecord`, 4h default timeout, Unix PGID & Windows Win32 liveness watchers, `UnmonitoredExternal` disclosure) |
+| Intelligent Auto Mode | `src/decision.rs` (TypeSafe Jev & OpenRouter Decisions), `src/auto_config.rs`, `src/summarizer.rs` (tool-less `HandoverV1`), `src/auto_lifecycle.rs` (16-state machine, deterministic hardening gate & completion, confidence authority), `src/auto_runtime.rs` (transactional switching, phase continuation, live runtime snapshot `live-<hash>.json`, 2.3.1/2.3.2 recovery), `src/auto_ui.rs` |
+| Fullscreen interface | `src/state.rs` (editor/palette, `TeamSidebarView`, `SidebarMode`), `src/ui.rs` (rendering, `TranscriptCache`, persistent Engineering Team sidebar & narrow `<96`-col overlay), `src/main.rs` (non-blocking `AutoJob` worker threads, event loop, `/sidebar`, slash commands, `TranscriptMemo`), `src/tui_login.rs` (`/login` inside the interface) |
 | Line-mode chat | `src/line_editor.rs` (raw-mode prompt, Ctrl-C handling) |
 | Handbook | `docs/handbook/index.html`, generated by `python3 docs/handbook/src/build.py` from the modules in `docs/handbook/src/`; screenshots in `docs/handbook/screenshots/` |
 
@@ -435,6 +446,18 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 `-resume`, recovering a clear with `sessions show --full`, the credential
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
+
+### 2.3.3, 2026-12: Runtime Reliability, Autonomous Continuation and Live Observability
+
+Following real-world multi-provider GoshDOS (`5e17081`) runs on `2.3.2` (starting revision `de19f29f`), `2.3.3` resolves 11 confirmed defects without expanding scope into 2.4.0 configuration-wizard work or weakening any `2.3.2` safety gate:
+
+- **Non-blocking TUI & 25-state `ActivityTracker` (`src/activity.rs`, `src/main.rs`, `src/runtime.rs`, `src/turns.rs`):** Auto Mode pre-turn/post-turn/audit/test/shadow/approve/resume calls run on cancellable background worker threads (`AutoJob`) instead of blocking the Ratatui event loop (`40 ms` `F2`/`Esc` responsiveness during a `3.0 s` Jev wait vs `2.086 s` freeze in `2.3.2`). Streaming never claims `"Responding"` before non-empty text arrives; `AgentEnd` no longer flashes `Ready` before retries/compaction complete; user `Esc` cancels cleanly without pausing Auto Mode or stranding `Cancelling`.
+- **Autonomous hardening continuation & deterministic completion (`src/auto_lifecycle.rs`, `src/auto_runtime.rs`, `src/auto_config.rs`, `src/auto_ui.rs`):** `ContinuationAction` separates low-confidence profile retention (`57%/70%`) from completion, allowing bounded continuation (`maxHardeningContinuationTurns`, default `32`, 3-turn no-progress pause) while Ralph stays suspended. Once every mandatory hardening criterion is satisfied (0 open blocking findings, structured `resolve_audit_findings` resolution, fresh passing verification checks, 0 active/unconfirmed background jobs, advisor `proceed` when configured, valid/in-budget return profile), `Hardening -> Implementation` (`returnProfile`) completes deterministically (`DecisionAuthority::DeterministicPolicy`) even if Jev returns `52%/85%`, malformed JSON, timeout, or `503`. Global discretionary confidence thresholds remain unchanged. Existing `2.3.2` `paused-low-confidence` sessions recover non-destructively via `/auto resume` or `goshcoder auto resume` preserving findings and exact suspended Ralph iterations.
+- **Authoritative background verification (`src/background.rs`, `src/tools.rs`, `src/agents.rs`, `src/agents_claude.rs`, `src/agents_acp.rs`):** Persisted `BackgroundJobRecord` entries with a 4-hour default ceiling (`14,400 s`), Unix PGID and Windows Win32 liveness watchers, automatic wakeup on completion after turn end, dead-PID restart reconciliation (`Lost`/`Unconfirmed`), zero killing of unowned/unrelated user processes, and explicit `UnmonitoredExternal` disclosure for CLIs (e.g., Claude Code `run_in_background`) that omit child PID/exit frames.
+- **Complete mandatory advisor feedback & bounded revisions (`src/advisor.rs`, `src/advisor_policy.rs`, `src/advisor_runtime.rs`):** Removed 240-byte truncation in mandatory audit/hardening review delivery so the full verdict, consultation ID, revision linkage, risks, recommendations, verification requirements, and prior objections reach the executor; aligned mandatory review loops with `maxRevisionRounds` and `ReviewProgressKind`.
+- **Honest confidence, live external CLI status, rate limits & separated accounting (`src/auto_lifecycle.rs`, `src/auto_runtime.rs`, `src/auto_ui.rs`, `src/agent.rs`, `src/providers.rs`):** Eliminated `0%/70%` continuation confidence fabrication (`None` -> `unavailable`); atomic `live-<hash>.json` snapshots let external `goshcoder auto status` distinguish `LIVE session` from `PERSISTED` / global defaults; live `Retry-After`/stale rate-limit labels; `Agent::assistant_usage_since` sums every multi-tool round and cache token; decision counters read `decisions task X/Y · sess A/B`.
+- **Persistent Engineering Team sidebar (`src/state.rs`, `src/ui.rs`, `src/main.rs`):** Compact 8-role roster, Expanded (`F2`/`Alt+E`) pinned roster + scrollable full details, Focus/Scroll/Fold (`F3`/`Alt+S`/wheel), narrow `<96`-col Team overlay (`F4`/`Alt+T`), and `/sidebar` commands verified across `80×24`..`200×60`.
+- **Verification:** `1,263` passing Rust tests (`0` failures), head-to-head `2.3.2` vs `2.3.3` compiled-binary defect comparison, deterministic PTY suite across 5 sizes, 14-target stress campaign (`63.4 s`, `0` failures, `0` lost findings), and an uninterrupted `121.15`-minute (`7,269.2 s`) compiled release-binary PTY+lifecycle soak (`29.91 MB` flat median/max RSS, `0.2%` median CPU, `14–17` FDs, `6–7` threads, `10.2 ms` median wait keypress latency, `0.0` median idle FPS, `0` orphans, `0` anomalies).
 
 ### 2.3.2, 2026-12: Live Integration Defect Investigation and Reliability Hardening
 
