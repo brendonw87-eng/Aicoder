@@ -194,6 +194,7 @@ impl MockServer {
                     Ok((mut stream, _)) => {
                         let handler = Arc::clone(&handler);
                         thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
                             let mut req_line = String::new();
