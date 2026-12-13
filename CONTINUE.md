@@ -29,9 +29,52 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 2.3.3 (2026-12-13): see **2.3.3**, **2.3.2**, **2.3.1**, **2.3.0**, **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
+State for 2.3.4 (2026-12-13): see **2.3.4** (in `CHANGELOG.md`), **2.3.3**, **2.3.2**, **2.3.1**, **2.3.0**, **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
 **1.3.0**, **1.2.0**, **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0
-overhaul** below. 2.3.3 is a focused runtime reliability, autonomous
+overhaul** below. 2.3.4 adds four tightly scoped enhancements on top of `2.3.3`
+without redesigning the Engineering Team sidebar or altering existing user
+profiles: (1) compact **`PROVIDER USAGE`** resource visibility
+(`src/provider_usage.rs`, `src/providers.rs`, `src/summarizer.rs`, `src/ui.rs`)
+rendered strictly in spare vertical space below Lifecycle (deduplicating
+subscription accounts by verified `(provider, auth_scope)`, live locally
+calculated reset countdowns, per-model metered API spend aggregated across all
+5 roles without double-counting, configured task budget strictly separated from
+off-thread 5-min TTL OpenRouter `GET /api/v1/key` balance, and honest
+freshness/unavailable/429-vs-exhausted states); (2) **coding-agent model
+identity resolution & model-first sidebar cards** (`src/agents.rs`,
+`src/agents_{codex,claude,muse,acp}.rs`, `src/ui.rs`, `src/auto_ui.rs`)
+discovering actual active models from official non-secret configs and live
+runtime metadata (e.g. `codex-cli/default` -> `gpt-6.3-astra` displayed as
+`Astra 6.3` over `Codex CLI · ChatGPT subscription` with effective `XHIGH`,
+zero hardcoded versions, zero credential reads, zero extra billable calls);
+(3) **safe in-mission profile reassignment, session recovery & configurable
+rate-limit recovery** (`src/auto_runtime.rs`, `src/auto_ui.rs`, `src/runtime.rs`,
+`src/session.rs`, `src/turns.rs`, `src/auto_config.rs`) with profile drift
+detection in TUI and external read-only `goshcoder auto status`,
+`/auto profile reapply [--resume]` / `goshcoder auto profile reapply`,
+pre-switch validation with zero silent fallback, non-destructive archiving and
+fresh Stage 1 restart when replacing an interrupted auditor, automatic Auto
+Mode restoration on `-continue`/`-resume`, Stage 1 structured audit
+registration, side-effect-free `auto_cli_management` startup, and configurable
+`rateLimitRecovery` backoff scoped to 429/rate-limit errors; and (4)
+**anti-audit-loop scheduling & Ralph resumption** (`src/auto_lifecycle.rs`,
+`src/auto_runtime.rs`) resetting periodic timers, disk-verified Ralph
+checkpoints, dev turns, and baseline Git commit on both audit and hardening
+completion, counting unique cycles separately from attempts/restarts,
+deduplicating milestone/release triggers, ignoring docs-only/routine commits,
+enforcing configurable minimum dev cooldowns, resuming paused Ralph loops, and
+exposing `NextAuditSchedule`. `Makefile`, `install.sh`, and `install.ps1` now
+use `git describe --tags --exact-match --match 'v*'` so untagged `main` builds
+stamp `2.3.4-dev+<sha>`. Verified via **1,293** passing ordinary and hermetic
+tests (`tests/provider_usage_v234.rs`, `tests/live_reassignment_audit_v234.rs`,
+10 new unit/UI tests; `0` failures), BEFORE/AFTER terminal renders across
+`80×24`..`200×60`, compiled-binary stress (`0.0` USD drift, `2.87 ms` median
+key latency, `28.35 MB` RSS), uninterrupted ≥2-hour compiled release-binary
+soak (`121.0 min` / `7,260.3 s`, `478` samples, `31.84 MB` median / `32.25 MB` max RSS, `0.20%` median / `0.67%` max CPU, `0.0 FPS` idle redraws, `0.07 ms` median active-wait key latency, `59/59` CLI cycles with `0.0` USD drift, `5/5` HTTP `429` recoveries, `180` resizes, `3/3` clean restarts, `0` orphans, `0` unexplained anomalies), and cross-platform CI. `docs/auto-mode-guide.md`,
+`docs/guide.md`, `docs/reference.md`, `CHANGELOG.md`, and
+`docs/handbook/index.html` all cover 2.3.4.
+
+Previous state for 2.3.3 (2026-12-13): 2.3.3 is a focused runtime reliability, autonomous
 continuation, and live observability release addressing 11 confirmed defects
 from live multi-provider GoshDOS (`5e17081`) runs on `2.3.2` while preserving
 optional Manual-by-default Auto Mode and all `2.3.2` audit/hardening/billing
@@ -148,7 +191,7 @@ something goes wrong:
 | Coding agents GoshCoder runs | `src/agents.rs` (the bridge: what a driver reports, how a turn becomes several requests, asking the user, remembered sessions, learned models, the wait for a command an agent left running), `src/agents_rpc.rs` (JSON-RPC over a child's standard streams), `src/agents_{muse,acp,codex,claude}.rs` (the drivers; `acp` serves eight agents, one `Profile` each: Antigravity, Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build, Devin), `src/attachments.rs` (pictures named with `@`), `src/agents_relay.rs` (Claude Code's permission prompts: the MCP helper and the loopback socket); glue in `providers.rs` (`run_driven_agent`), `agent.rs` (external tool families), `catalog.rs` (`AuthKind::Agent`, the learned-models layer); stand-ins in `tests/agents/programs`, end-to-end in `tests/driven_agents.rs` |
 | Model advisor | `src/advisor.rs` (settings, two-layer store, request and prompts, redaction, the one tool-less request), `src/advisor_policy.rs` (the deterministic tracker and gates), `src/advisor_runtime.rs` (session wiring, tools, digest, session log, and what a turn's end does: the review asked for on an agent's behalf, a Ralph loop's checkpoint), `src/advisor_ui.rs` (panel, `/advisor`, sidebar, cards); `scripts/advisor-eval.py` |
 | Ralph loops | `src/ralph.rs` (the store, the prompts, the tools), `src/ralph_runtime.rs` (what a turn's end means for the active loop: closed, held, moved on for a coding agent, paused), `src/ralph_cli.rs` |
-| Live activity & background verification | `src/activity.rs` (25-state `ActivityState` taxonomy + `ActivityTracker` across all 8 roles), `src/background.rs` (persisted `BackgroundJobRecord`, 4h default timeout, Unix PGID & Windows Win32 liveness watchers, `UnmonitoredExternal` disclosure) |
+| Live activity, Provider Usage & background verification | `src/activity.rs` (25-state `ActivityState` taxonomy + `ActivityTracker` across all 8 roles), `src/provider_usage.rs` (`ProviderUsageView` resource model: deduplicated subscriptions, per-model metered API spend, task budget vs. official key balance, freshness/status), `src/background.rs` (persisted `BackgroundJobRecord`, 4h default timeout, Unix PGID & Windows Win32 liveness watchers, `UnmonitoredExternal` disclosure) |
 | Intelligent Auto Mode | `src/decision.rs` (TypeSafe Jev & OpenRouter Decisions), `src/auto_config.rs`, `src/summarizer.rs` (tool-less `HandoverV1`), `src/auto_lifecycle.rs` (16-state machine, deterministic hardening gate & completion, confidence authority), `src/auto_runtime.rs` (transactional switching, phase continuation, live runtime snapshot `live-<hash>.json`, 2.3.1/2.3.2 recovery), `src/auto_ui.rs` |
 | Fullscreen interface | `src/state.rs` (editor/palette, `TeamSidebarView`, `SidebarMode`), `src/ui.rs` (rendering, `TranscriptCache`, persistent Engineering Team sidebar & narrow `<96`-col overlay), `src/main.rs` (non-blocking `AutoJob` worker threads, event loop, `/sidebar`, slash commands, `TranscriptMemo`), `src/tui_login.rs` (`/login` inside the interface) |
 | Line-mode chat | `src/line_editor.rs` (raw-mode prompt, Ctrl-C handling) |

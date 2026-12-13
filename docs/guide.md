@@ -157,39 +157,76 @@ consultations and arbitrations immediately with no stray follow-up turns.
 
 ---
 
-## Usage, allowance, and context reporting
+## Usage, allowance, Provider Usage, and model identity reporting
 
-The sidebar and `/status` keep **context occupancy**, **session tokens**,
-**subscription allowance**, **rate limits**, and **API spend** strictly
-separate. Nothing is guessed or scraped, snapshots older than 5 minutes are
-labeled `(stale)`, and subscription/agent sessions never display a misleading
-`$0.0000 spent`.
+The `GOSHCODER — ENGINEERING TEAM` sidebar keeps **who is doing the work** (the
+Engineering Team role cards above Lifecycle) visually separate from **how much
+of your available resources are being consumed** (the compact **`PROVIDER
+USAGE`** section appended in available vertical space beneath Lifecycle in
+`2.3.4`).
 
-![GoshCoder 2.2.0 sidebar showing Primary Muse Code context, session tokens and allowance, Advisor Claude Code consultations and allowance, and Arbitrator Codex standby status](handbook/screenshots/usage-sidebar.png)
+- **Model-first Engineering Team cards (`2.3.4`):** The coding agent is the
+  delivery mechanism; the AI model is the engineer. GoshCoder resolves actual
+  coding-agent model identities from supported official non-secret agent
+  configuration and verified live runtime metadata — for example resolving
+  `codex-cli/default` via Codex config/runtime to `gpt-6.3-astra` and rendering
+  **`Astra 6.3`** above `Codex CLI · ChatGPT subscription` (alongside effective
+  reasoning effort such as `XHIGH`). It never hardcodes model versions, never
+  guesses unverified aliases, never reads credential files, and never makes
+  extra billable inference calls to resolve a model name.
+- **Deduplicated subscription allowances (`PROVIDER USAGE`):** Models sharing
+  the same verified subscription account (such as Ember and Wonder Full on one
+  Muse subscription, or Opus acting as both Executor and Advisor on one Claude
+  subscription) are grouped into a single subscription entry with short-term
+  and weekly bars, remaining percentages, live locally calculated reset
+  countdowns, and current rate-limit status. Distinct authenticated accounts
+  and provider-reported model-specific quota pools stay strictly separated.
+- **Metered API expenditure & task budget separation:** OpenRouter and other
+  metered API providers aggregate known expenditure per model across Executor,
+  Advisor, Arbitrator, Summarizer, and Decision Engine operations without
+  double-counting across role switches, context rotations, or session
+  recoveries. GoshCoder strictly separates your configured **task budget**
+  (for example `$100` remaining limit), **known task expenditure**, **current
+  session expenditure**, **unknown/unpriced costs** (never presented as a
+  complete total), and any optional official **provider account/key balance**
+  (such as OpenRouter `GET /api/v1/key`, refreshed off-thread on a 5-minute TTL
+  and never confused with your GoshCoder task limit).
+- **Honest freshness & zero displacement:** Freshness is explicitly labeled
+  (`current`, `cached`, `stale` with age, `Allowance unavailable`, temporary
+  `rate-limited` vs. exhausted subscription allowance, and exhausted task
+  budget). Missing quota values are never shown as `0%`, and temporary HTTP
+  `429` responses are never treated as exhausted subscription allowances. When
+  terminal height is tight (`100×30` or `80×24`), `PROVIDER USAGE` collapses to
+  a concise summary or yields to the Expanded (`F2`) / Narrow Overlay (`F4`)
+  views so **no Engineering Team role is ever displaced**.
 
-| Source | Subscription allowance / rate limits | Context occupancy & compaction |
-| --- | --- | --- |
-| **Muse Code** (`muse-code`) | Official `usage/read` & `usage/changed` (`window` & `weekly`, reset times, tier) | Live `session/contextUsage` separate from cumulative `session/tokenUsage`; tracks auto vs manual `/compact` |
-| **Codex** (`codex-cli`) | Official `account/rateLimits/read` & `account/rateLimits/updated` (`5h` & `7d`, resets, plan) | Active per-turn input (`last`) separate from cumulative (`total`); invalidated on `contextCompaction` |
-| **Claude Code** (`claude-code`) | Official `rate_limit_event` passively during turns (never spawns `-p` polls) | Live turn context separate from `result.modelUsage`; invalidated on `compact_boundary` |
-| **ACP agents** (`copilot-cli`, `kimi-cli`, `mistral-vibe`, `grok-build`, `devin-cli`, `antigravity`, `kiro-cli`, `opencode-cli`) | Shown only when the agent advertises `agentCapabilities.quota`; otherwise `allowance: unavailable` with zero polling | Live `usage_update` separate from `PromptResponse.usage` (where reported); invalidated on `/compact` |
-| **Native HTTP APIs** (`anthropic`, `openai`, `xai`, `mistral`, gateways, etc.) | Official response headers (`anthropic-ratelimit-*`, `x-ratelimit-*`, `retry-after`), isolated per account/auth scope | Turn usage vs catalog context window; dollar spend shown only for API-key billing |
+![GoshCoder 2.3.4 compact sidebar showing model-first Engineering Team cards (Astra 6.3, Opus 5.5, Wonder Full 1.0) and Provider Usage beneath Lifecycle](handbook/screenshots/provider-usage-sidebar.png)
+
+![GoshCoder 2.3.4 expanded sidebar (F2) showing full Provider Usage breakdown, freshness status, deduplicated subscription accounts, session vs task spend, and OpenRouter key balance](handbook/screenshots/provider-usage-expanded.png)
+
+| Source | Subscription allowance / rate limits / balance | Context occupancy & compaction | Model identity discovery (`2.3.4`) |
+| --- | --- | --- | --- |
+| **Muse Code** (`muse-code`) | Official `usage/read` & `usage/changed` (`window` & `weekly`, reset times, tier) | Live `session/contextUsage` separate from cumulative `session/tokenUsage`; tracks auto vs manual `/compact` | Verified from `session/new` / `session/resume` / `session/modelChanged` runtime metadata & catalog config |
+| **Codex** (`codex-cli`) | Official `account/rateLimits/read` & `account/rateLimits/updated` (`5h` & `7d`, resets, plan, model-specific buckets) | Active per-turn input (`last`) separate from cumulative (`total`); invalidated on `contextCompaction` | Configured from `$CODEX_HOME/config.toml` (`model`, `model_reasoning_effort`), verified from app-server `thread/start` / `turn/start` & `account/read` |
+| **Claude Code** (`claude-code`) | Official `rate_limit_event` passively during turns (never spawns `-p` polls) | Live turn context separate from `result.modelUsage`; invalidated on `compact_boundary` | Configured from `~/.claude/settings.json` / `ANTHROPIC_MODEL`, verified from stream-json `system/init` & `result.modelUsage` (resolving aliases like `opus`) |
+| **ACP agents** (`copilot-cli`, `kimi-cli`, `mistral-vibe`, `grok-build`, `devin-cli`, `antigravity`, `kiro-cli`, `opencode-cli`) | Shown only when the agent advertises `agentCapabilities.quota`; otherwise `Allowance unavailable` with zero polling | Live `usage_update` separate from `PromptResponse.usage` (where reported); invalidated on `/compact` | Verified from ACP `session/new` / `models.currentModelId` & `current_model_update` where advertised; otherwise explicitly unverified |
+| **OpenRouter & native HTTP APIs** (`openrouter`, `anthropic`, `openai`, `xai`, `mistral`, gateways) | Official response headers (`anthropic-ratelimit-*`, `x-ratelimit-*`, `retry-after`) + optional off-thread OpenRouter `GET /api/v1/key` (5-min TTL, strictly separate from task budget), isolated per `(provider, auth_scope)` | Turn usage vs catalog context window; per-model dollar spend shown only for metered API billing | Exact catalog/API model ID & provider billing class |
 
 ---
 
 ## Intelligent Auto Mode (TypeSafe Jev)
 
-**Auto Mode** is GoshCoder's optional adaptive engineering orchestration system (introduced in `2.3.0`, independently audited in `2.3.1`, hardened in `2.3.2`, and upgraded for non-blocking live observability, autonomous hardening continuation, deterministic completion, and complete advisor feedback in `2.3.3`). It is **disabled (`Manual`) by default** so existing workflows, subscriptions, and commands remain unchanged unless you opt in.
+**Auto Mode** is GoshCoder's optional adaptive engineering orchestration system (introduced in `2.3.0`, independently audited in `2.3.1`, hardened in `2.3.2`, upgraded for non-blocking live observability and autonomous hardening in `2.3.3`, and enhanced in `2.3.4` with compact **Provider Usage** visibility, **model-first** coding-agent identity resolution, **safe in-mission profile reassignment** with audit-independence protection, **anti-audit-loop scheduling**, and **configurable rate-limit recovery**). It is **disabled (`Manual`) by default** so existing workflows, subscriptions, and commands remain unchanged unless you opt in.
 
-For the full step-by-step setup walkthrough, validated Windows PowerShell engineering-department configuration script, persistent Engineering Team sidebar controls (`F2`/`F3`/`F4`/`/sidebar`), Tiered AI Engineering methodology, troubleshooting matrix, `2.3.1` and `2.3.2` session recovery commands, live-provider acceptance checklist, and GoshDOS readiness assessment, see **[docs/auto-mode-guide.md](auto-mode-guide.md)**.
+For the full step-by-step setup walkthrough, validated Windows PowerShell engineering-department configuration script, persistent Engineering Team + Provider Usage sidebar controls (`F2`/`F3`/`F4`/`/sidebar`), safe profile reassignment commands (including replacing Neon with Astra in an existing GoshDOS session), anti-audit-loop scheduling, configurable rate-limit backoff, Tiered AI Engineering methodology, troubleshooting matrix, `2.3.1`/`2.3.2`/`2.3.3` session recovery commands, live-provider acceptance checklist, and GoshDOS readiness assessment, see **[docs/auto-mode-guide.md](auto-mode-guide.md)**.
 
 Rather than routing prompts blindly to random models, Auto Mode separates responsibilities cleanly:
 
 - **TypeSafe Jev (`decision.rs`)** evaluates structured batched questions (`choice`, `score`, `noul`) and returns calibrated recommendations — never prose, never tool execution, and never `typesafe/jev-router`.
-- **GoshCoder's Rust policy engine (`auto_lifecycle.rs`, `auto_runtime.rs`)** deterministically validates every Jev output against your configured profiles, validated structured audit results (`submit_audit_result` / `goshcoder-audit-result-v1`), rubric rules, provider-specific catalog thinking capabilities, pinned auth/billing, 8 independent budgets, permissions, and unresolved verification/advisory gates — continuing incomplete hardening autonomously while Ralph is suspended and completing fully verified hardening deterministically even if Jev is uncertain or temporarily unavailable.
+- **GoshCoder's Rust policy engine (`auto_lifecycle.rs`, `auto_runtime.rs`)** deterministically validates every Jev output against your configured profiles, validated structured audit results (`submit_audit_result` / `goshcoder-audit-result-v1`), rubric rules, provider-specific catalog thinking capabilities, pinned auth/billing, 8 independent budgets, permissions, anti-audit-loop cooldowns and checkpoint resets, and unresolved verification/advisory gates — continuing incomplete hardening autonomously while Ralph is suspended and completing fully verified hardening deterministically even if Jev is uncertain or temporarily unavailable.
 - **Independent inexpensive summarizer (`summarizer.rs`)** produces schema-validated `HandoverV1` narratives with **zero tools, zero shell/MCP access, and secret redaction**, while GoshCoder preserves authoritative runtime state directly in Rust.
-- **Persistent Engineering Team sidebar & background monitor (`activity.rs`, `background.rs`, `ui.rs`)** keeps Executor, Advisor, Arbitrator, Jev, Summarizer, Ralph, Lifecycle, and long-running background jobs (`4h` default ceiling) visible with real 25-state activity tracking while Auto Mode runs off the TUI event loop.
-- **You** retain ultimate authority through operating modes, `/auto override`, `/auto pause`, `/auto resume`, `/auto audit recover|submit`, `/sidebar`, `/auto off`, and non-blocking `Esc`.
+- **Model-first Engineering Team sidebar, Provider Usage & background monitor (`activity.rs`, `provider_usage.rs`, `background.rs`, `ui.rs`)** keeps Executor, Advisor, Arbitrator, Jev, Summarizer, Ralph, Lifecycle, long-running background jobs (`4h` default ceiling), and Provider Usage visible with real 25-state activity tracking while Auto Mode runs off the TUI event loop.
+- **You** retain ultimate authority through operating modes, `/auto profile reapply`, `/auto override`, `/auto pause`, `/auto resume`, `/auto audit recover|submit`, `/sidebar`, `/auto off`, and non-blocking `Esc`.
 
 ### Operating modes
 
