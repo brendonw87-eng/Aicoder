@@ -1,9 +1,9 @@
 # GoshCoder Intelligent Auto Mode — Practical User Guide
 
-**Applies to:** GoshCoder `2.3.4`  
+**Applies to:** GoshCoder `2.3.5`  
 **Default state:** Disabled (`Manual` mode — zero Jev API calls, no Auto Mode sidebar rows, no active orchestration loop).
 
-This guide walks you step by step from a fresh install to safe initial evaluation, Full Auto operation, the persistent model-first **Engineering Team** sidebar, compact **Provider Usage** visibility, and 25-state waiting taxonomy, safe in-mission profile reassignment (`/auto profile reapply`) with audit-independence protection and configurable rate-limit recovery, anti-audit-loop scheduling and Ralph resumption, autonomous hardening continuation and deterministic hardening completion, long-running background verification monitoring, complete mandatory advisor feedback and bounded revisions, truthful live-vs-persisted CLI status and separated accounting scopes, recovery/troubleshooting (including replacing Neon with Astra in existing GoshDOS sessions and recovering `2.3.1`/`2.3.2`/`2.3.3` sessions), Tiered AI Engineering methodology, live-provider acceptance testing, and GoshDOS orchestration readiness. Every command, flag, and JSON key in this guide matches the exact `2.3.4` Rust implementation.
+This guide walks you step by step from a fresh install to safe initial evaluation, Full Auto operation, deterministic lifecycle progression across native tools and external MCP relays (`2.3.5`), exact audit-specific advisor approval association, exactly-once durable stage dispatch and non-repeating resume recovery (including recovering an existing `2.3.4` GoshDOS completed Stage 1 session), the persistent model-first **Engineering Team** sidebar, compact **Provider Usage** visibility, and 25-state waiting taxonomy, safe in-mission profile reassignment (`/auto profile reapply`) with audit-independence protection and configurable rate-limit recovery, anti-audit-loop scheduling and Ralph restoration, autonomous hardening continuation and deterministic hardening completion, long-running background verification monitoring, complete mandatory advisor feedback and bounded revisions, truthful live-vs-persisted CLI status and separated accounting scopes, recovery/troubleshooting (`2.3.1`–`2.3.4`), Tiered AI Engineering methodology, live-provider acceptance testing, and GoshDOS orchestration readiness. Every command, flag, and JSON key in this guide matches the exact `2.3.5` Rust implementation.
 
 For the exhaustive schema and security reference, see [docs/reference.md](reference.md#intelligent-auto-mode-typesafe-jev). For coding agents, Advisor/Arbitrator basics, and usage/allowance tables, see [docs/guide.md](guide.md).
 
@@ -534,12 +534,12 @@ Jev                              $0.0006
 Task budget               $91.54 / $100
 ███████████████░
 ────────────────────────────────────────
-~/src/GoshDOS                     v2.3.4
+~/src/GoshDOS                     v2.3.5
 ```
 
-![GoshCoder 2.3.4 compact sidebar showing model-first Engineering Team cards and Provider Usage](handbook/screenshots/provider-usage-sidebar.png)
+![GoshCoder 2.3.5 compact sidebar showing model-first Engineering Team cards and Provider Usage](handbook/screenshots/provider-usage-sidebar.png)
 
-![GoshCoder 2.3.4 expanded sidebar (F2) showing full Provider Usage details](handbook/screenshots/provider-usage-expanded.png)
+![GoshCoder 2.3.5 expanded sidebar (F2) showing full Provider Usage details](handbook/screenshots/provider-usage-expanded.png)
 
 **Provider Usage & model identity guarantees (`2.3.4`):**
 - **Model-first coding-agent identity:** Discovers actual active models from supported official non-secret agent configuration (`$CODEX_HOME/config.toml`, `~/.claude/settings.json`, `ANTHROPIC_MODEL`) and official live runtime metadata (`thread/start`, `turn/start`, `account/read`, Claude `system/init` / `result.modelUsage`, Muse `session/new` / `session/modelChanged`, ACP `session/new` / `current_model_update`). Resolves aliases (`codex-cli/default`, `claude-code/opus`), distinguishes verified runtime vs. configured vs. unverified identity, shows effective reasoning effort including provider clamping, never hardcodes versions, never reads credentials, and never makes extra billable inference calls.
@@ -554,6 +554,18 @@ Task budget               $91.54 / $100
 - `F4` / `Alt+T` / `/sidebar overlay` — open or close the full-width **Engineering Team** view (always accessible down to `80×24`).
 
 **25-state waiting taxonomy:** Status bars and role cards distinguish active execution from waiting across 25 explicit states (`Idle`, `Ready`, `Starting provider`, `Connecting`, `Waiting for model`, `Receiving model output`, `Executing tool`, `Waiting for tool`, `Waiting for background process`, `Consulting advisor`, `Waiting for advisor`, `Reviewing revised submission`, `Consulting arbitrator`, `Waiting for arbitration`, `Waiting for Jev`, `Summarizing context`, `Rotating context`, `Persisting session`, `Retrying provider`, `Rate limited`, `Waiting for user approval`, `Paused`, `Cancelling`, `Failed`, `Completed`). GoshCoder never claims `"Responding"` before non-empty model text arrives, never displays inactive standby components as busy, and updates elapsed timers independently of token output.
+
+### Deterministic lifecycle progression, external MCP relay reconciliation & advisor review association (`2.3.5`)
+
+In **`2.3.5`**, every completed engineering lifecycle stage advances automatically, deterministically, and at most once — whether structured results originate from native model tools, external coding-agent MCP relays (Codex CLI, Claude Code, Muse Code, ACP), fenced JSON blocks, or manual `/auto audit submit`:
+
+- **Authoritative Rust lifecycle invariants:** Discretionary Jev decisions (`task-continuation`, low confidence, timeout, malformed JSON, HTTP `429`/`503`) can **never** pin a completed Stage 1 audit in Stage 1, block a validated Stage 2 blocking audit from entering Hardening, or veto a fully verified Hardening exit back to sustained development.
+- **Explicit 11-state `StageLifecycleState`:** Distinguishes `incomplete`, `result-submitted`, `result-validated`, `advisor-review-pending`, `advisor-revision-required`, `advisor-review-approved`, `stage-completed`, `transition-pending`, `transition-committed`, `next-stage-dispatched`, and `paused-or-blocked` across both TUI (`F2` Expanded Lifecycle details) and CLI (`goshcoder auto status`, `/auto status`, `/auto audit status`).
+- **Unified lifecycle reconciliation (`reconcile_lifecycle`):** Post-turn completion, external MCP relay completion, manual `/auto audit submit`, `/auto resume`, `goshcoder auto resume`, `goshcoder -continue` / `-resume` startup recovery, `/auto approve`, `/auto profile reapply --resume`, and background verification job completion all invoke the exact same authoritative reconciliation engine.
+- **Audit-specific advisor approval association (`AdvisorAuditApproval`):** Mandatory audit approvals are explicitly bound to `(auditId, stage, resultRevision, contentHash, advisorIdentity, consultationId, reviewPurpose, verdict, timestampMs, outstandingObjections)`. A general engineering `proceed` verdict (for example from a planning check) never silently satisfies a mandatory audit-specific review; conversely, a valid audit-specific approval is reused without redundant consultations, and any new/revised audit submission immediately invalidates earlier approvals.
+- **Stage 1 -> Stage 2 preservation & exactly-once durable dispatch (`PendingStageDispatch`):** Completing Stage 1 preserves Stage 1 findings and advisor approval in `auditStage1Result`, passes the real `auditId` (never `"audit-current"`) and prior open findings into Stage 2 reconciliation, deduplicates reconciled open findings by `findingId`, never increments unique audit cycles (`auditsInTask`), and persists a durable `PendingStageDispatch` so crashes between transition commit and prompt dispatch deliver the next-stage prompt exactly once without repeating completed work.
+- **Audit independence & honest read-only enforcement:** Stage 1 prompts withhold prior auditor conclusions (`known_unresolved_defects`) while retaining project requirements, constraints, tests, and diffs. External coding agents with official read-only mechanisms run read-only during Independent Audit while keeping GoshCoder's relay tools attached (`codex-cli` `sandboxPolicy=readOnly`, `claude-code` `--tools Read,Glob,Grep` with explicit `--allowedTools mcp__goshcoder__*`, `muse-code` `:read-only` + `denyUnmatched`); providers without official read-only enforcement report the limitation accurately and preserve the user's explicit permissions policy.
+- **Ralph mission restoration (`RalphLifecycleStatus`):** Explicitly distinguishes `Active`, `Suspended/Paused` (with preserved iteration), `NotYetCreated`, `DisabledByConfig`, and `Damaged`. Returning from audit or hardening to a `ralphEnabled` sustained profile resumes any existing loop at its exact preserved iteration or activates a fresh loop at iteration `1` when none previously existed (never inventing historical counts or creating competing loops).
 
 ### Safe in-mission profile reassignment, anti-audit-loop scheduling & configurable rate-limit recovery (`2.3.4`)
 
@@ -624,6 +636,43 @@ Press `Esc` (fullscreen) or `Ctrl+C` (line mode / CLI) to cancel an active class
 ---
 
 ## 4. Recovery and Troubleshooting
+
+### 4.0 Recovering an existing GoshDOS `2.3.4` session after completed Stage 1 (`2.3.5`)
+
+If your existing GoshDOS `2.3.4` session completed Independent Audit Stage 1 on Astra (`codex-cli/default` -> `gpt-6.3-astra`) via MCP relay (for example `audit-1-5`, Stage `1`, `completed-with-confirmed-findings`, `7` confirmed + `1` suspected, `9` total open / `4` blocking, `requiresHardening=true`, `advisor_reviewed=false`, `$9.53484` known task spend, `5` unique audit cycles, `1` archived Neon attempt, last decision `#17: independent-audit-stage-1 -> independent-audit-stage-1 (94%)`) and stayed idle in Stage 1 or repeated Stage 1 on `/auto resume`:
+
+- **Do NOT delete your session, `.ralph/`, or `~/.goshcoder/agent/auto/state-*.json`.**
+- **Do NOT reset the mission, manually edit JSON files, or rerun your engineering profile setup script.**
+
+Run these exact PowerShell commands from your GoshDOS repository directory:
+
+```powershell
+# 1. Upgrade GoshCoder to the latest 2.3.5 build from GitHub main (source build;
+#    preserves ~/.goshcoder/agent/, profiles, auth pins, budgets, and GoshDOS state).
+#    Note: `-FromSource` builds current `main` (2.3.5-dev+<sha>); without `-FromSource`,
+#    install.ps1 installs the latest published GitHub release archive.
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.ps1))) -FromSource
+goshcoder --version
+
+# 2. Inspect your preserved GoshDOS state (read-only; never mutates state):
+#    Confirms `audit-1-5` Stage 1 findings, $9.53484 task spend, Astra/Opus/Wonder
+#    assignments, auth pins, and surfaces the Stage 1 recovery notice.
+cd C:\path\to\GoshDOS
+goshcoder auto status
+goshcoder auto audit status
+
+# 3. Reopen GoshDOS interactively — in 2.3.5, `goshcoder -continue` automatically
+#    reconciles the completed unpaused Stage 1 audit on startup without repeating Stage 1:
+#    - Preserves `audit-1-5`, all 7 confirmed + 1 suspected findings, 9 open / 4 blocking,
+#      archived Neon attempt, 5 unique cycles, and $9.53484 metered spend
+#    - Automatically initiates the missing audit-specific Opus Stage 1 review
+#      (never fabricates approval and never accepts an unrelated general `proceed`)
+#    - Deterministically transitions into Stage 2 reconciliation (overriding Jev 94% retention)
+#    - Continues autonomously through Stage 2 -> Hardening -> Sustained + Ralph restoration
+goshcoder -continue
+```
+
+> **Alternative step 3 (explicit resume from CLI or inside chat):** If your session was paused (or you prefer advancing Stage 1 -> Stage 2 from the shell before opening the TUI), run `goshcoder auto resume` followed by `goshcoder -continue` — or type `/auto resume` inside the TUI. Both paths execute the exact same reconciliation engine and never re-dispatch completed Stage 1 work.
 
 ### 4.1 Safely replacing Gemini Neon with Astra (`codex-cli/default`) in an existing GoshDOS session (`2.3.4`)
 
@@ -703,7 +752,9 @@ goshcoder auto audit submit .\goshdos-audit-result.json
 
 | Symptom | What GoshCoder Does Automatically | What You Should Do |
 | --- | --- | --- |
-| **Updated global profiles (e.g. Neon -> `codex-cli/default`) disagree with paused session** | `2.3.4` detects configured-vs-runtime profile drift in both `goshcoder auto status` and TUI startup, pauses active audits to preserve audit independence, and never silently falls back to the previous provider or metered API. | Run `goshcoder auto profile reapply --resume` (or `/auto profile reapply --resume` in chat) to validate Codex/Astra, archive incomplete Neon evidence, and restart Stage 1 cleanly preserving all budgets, findings, and Ralph progress. |
+| **Completed Stage 1 (`audit-1-5`) stayed idle in `2.3.4` or `/auto resume` repeated Stage 1** | `2.3.5` reconciles persisted audit state before dispatching work, preserves Stage 1 findings/approvals, initiates missing audit-specific Opus review (rejecting unrelated general `proceed` verdicts), overrides inappropriate Jev Stage-1 retention deterministically, and advances exactly once to Stage 2. | Upgrade to `2.3.5` via `install.ps1 -FromSource` and run `goshcoder -continue` (or `goshcoder auto resume` / `/auto resume`). Never delete state or reset the mission. |
+| **Latest advisor verdict shows `proceed` while audit shows `advisor_reviewed=false`** | `2.3.5` binds mandatory audit reviews to `(auditId, stage, resultRevision, contentHash, reviewPurpose)` so unrelated engineering `proceed` verdicts cannot bypass audit review, and Full Auto automatically initiates the required audit-specific review. | Inspect `/auto audit status` or Expanded sidebar (`F2`) for `Stage state` and `Unmet prerequisite`; in Full Auto, GoshCoder resolves the missing review automatically. |
+| **Updated global profiles (e.g. Neon -> `codex-cli/default`) disagree with paused session** | `2.3.4`+ detects configured-vs-runtime profile drift in both `goshcoder auto status` and TUI startup, preserves already-completed Stage 1 results (`2.3.5`), pauses incomplete active audits to preserve audit independence, and never silently falls back to the previous provider or metered API. | Run `goshcoder auto profile reapply --resume` (or `/auto profile reapply --resume` in chat) to validate Codex/Astra, archive incomplete Neon evidence (if incomplete) or keep completed Stage 1, and continue cleanly preserving all budgets, findings, and Ralph progress. |
 | **Coding agent displays `Unverified model` or configured identity only** | When a coding agent does not expose a model in its non-secret config or live protocol metadata, GoshCoder never hardcodes or guesses the model version. | Confirm the agent's config (`~/.codex/config.toml` or `~/.claude/settings.json`); once the first turn starts, verified runtime metadata updates the card automatically. |
 | **Provider Usage shows `Allowance unavailable` or `(stale)`** | Official mechanisms vary by provider (Claude Code is passive; ACP requires `agentCapabilities.quota`; snapshots >5 min old are labeled stale with age). Missing quota is never shown as `0%`. | Normal for providers without official quota polling; check the vendor CLI directly if needed. OpenRouter key balance refreshes automatically off-thread every 5 minutes. |
 | **Provider Usage shows `Task budget` vs. `Provider key` with different numbers** | GoshCoder strictly separates your configured `$100` task limit from known metered spend, session spend, unknown/unpriced calls, and official OpenRouter `GET /api/v1/key` credit limits. | Treat `Task budget` as GoshCoder's local spending guardrail and `Provider key` (in `F2` Expanded view) as OpenRouter's key metadata. |
