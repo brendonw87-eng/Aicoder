@@ -205,7 +205,7 @@ function Install-FromSource {
         if ($LASTEXITCODE -ne 0 -or -not $ver) {
             $short = & git rev-parse --short HEAD 2>$null
             if (-not $short) { $short = 'unknown' }
-            $ver = "2.3.4-dev+$short"
+            $ver = "2.3.5-dev+$short"
         }
         $oldTarget = $env:CARGO_TARGET_DIR
         $oldVersion = $env:GOSHCODER_VERSION
