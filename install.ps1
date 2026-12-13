@@ -201,11 +201,11 @@ function Install-FromSource {
     Write-Step 'compiling (this takes a minute)'
     Push-Location $srcDir
     try {
-        $ver = & git describe --tags --dirty --match 'v*' 2>$null
+        $ver = & git describe --tags --exact-match --match 'v*' 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $ver) {
             $short = & git rev-parse --short HEAD 2>$null
             if (-not $short) { $short = 'unknown' }
-            $ver = "2.3.3-dev+$short"
+            $ver = "2.3.4-dev+$short"
         }
         $oldTarget = $env:CARGO_TARGET_DIR
         $oldVersion = $env:GOSHCODER_VERSION
