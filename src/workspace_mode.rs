@@ -147,6 +147,76 @@ pub fn visible_text_delta(event: &crate::stream::AssistantMessageEvent) -> Optio
     (event.event_type == crate::stream::EVENT_TEXT_DELTA).then_some(event.delta.as_str())
 }
 
+/// Wrap an existing provider responder with a fixed model and credential
+/// source. Initially only explicitly approved OAuth subscription models are
+/// accepted; agent sign-ins and metered sources remain disabled.
+pub fn restricted_chat_responder(
+    catalog: crate::catalog::Catalog,
+    reference: &str,
+    inner: crate::agent::AssistantResponder,
+) -> Result<crate::agent::AssistantResponder, String> {
+    use crate::advisor::BillingKind;
+    use crate::catalog::AuthMechanism;
+    let (provider, id) = reference
+        .split_once('/')
+        .ok_or("Select an explicit provider/model")?;
+    if provider.is_empty() || id.is_empty() {
+        return Err("Select an explicit provider/model".into());
+    }
+    let resolved = catalog
+        .resolve_model_requiring(reference, AuthMechanism::OauthLogin)
+        .map_err(|_| "Required subscription login unavailable".to_owned())?;
+    if crate::agents::is_agent_api(&resolved.model.api)
+        || crate::advisor::billing(provider, AuthMechanism::OauthLogin, &[]).kind
+            != BillingKind::Subscription
+    {
+        return Err("Provider billing or containment is not approved for Chat".into());
+    }
+    let expected = resolved.model;
+    Ok(std::sync::Arc::new(move |model, context, mut options| {
+        if model.provider != expected.provider || model.id != expected.id
+            || model.api != expected.api || model.base_url != expected.base_url
+            || !context.tools.is_empty()
+        {
+            return Err("Chat request violates the selected model or tool policy".into());
+        }
+        options.required_auth = Some(AuthMechanism::OauthLogin);
+        inner(model, context, options)
+    }))
+}
+
+/// Run a single prompt through the existing agent, projecting only visible
+/// text deltas. The frontend must own the agent exclusively, enforce the
+/// restricted responder above, and release its turn gate after this returns.
+/// No implicit retry is initiated here.
+pub fn run_chat_turn(
+    agent: &crate::agent::Agent,
+    prompt: &str,
+    on_text: impl Fn(&str) + Send + Sync + 'static,
+) -> Result<(), String> {
+    if prompt.trim().is_empty() || prompt.len() > 64 * 1024 {
+        return Err("Message must contain between 1 and 65536 bytes".into());
+    }
+    if !agent.state().tools.is_empty() {
+        return Err("Chat cannot run with tools enabled".into());
+    }
+    let _subscription = agent.subscribe(move |event| {
+        if let Some(text) = event.assistant_event.as_ref().and_then(visible_text_delta) {
+            on_text(text);
+        }
+    });
+    agent.prompt(prompt).map_err(|error| error.to_string())?;
+    let state = agent.state();
+    match state.messages.last() {
+        Some(crate::llm::Message::Assistant(message))
+            if !crate::stream::is_failure_stop_reason(&message.stop_reason) =>
+        {
+            Ok(())
+        }
+        _ => Err("Chat did not finish successfully".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
