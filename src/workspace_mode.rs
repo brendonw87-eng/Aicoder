@@ -493,7 +493,7 @@ pub fn serve_local_chat(
                 continue;
             }
             // A cancellation received while queued must not start a provider request.
-            if active.lock().map_or(true, |slot| slot.as_ref().is_none_or(|(id, cancelled)| id != &turn || *cancelled)) {
+            if !queued_turn_allowed(active, &turn) {
                 finish_active_turn(active, &turn);
                 let body = r#"{"error":"Turn cancelled before dispatch"}"#;
                 let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -578,6 +578,38 @@ mod generation_tests {
             panic!("simulate interrupted generation update");
         });
         assert!(!session_generation_matches(&epoch, "old"));
+    }
+}
+
+/// A queued turn must still own the gate and must not have been cancelled.
+fn queued_turn_allowed(active: &std::sync::Mutex<Option<(String, bool)>>, turn: &str) -> bool {
+    active.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|(id, cancelled)| id == turn && !*cancelled))
+}
+
+#[cfg(test)]
+mod queued_cancellation_tests {
+    use super::{queued_turn_allowed, finish_active_turn};
+    use std::sync::Mutex;
+
+    #[test]
+    fn queued_turn_requires_matching_uncancelled_gate() {
+        let active = Mutex::new(Some(("queued".to_owned(), false)));
+        assert!(queued_turn_allowed(&active, "queued"));
+        assert!(!queued_turn_allowed(&active, "stale"));
+        *active.lock().unwrap() = Some(("queued".to_owned(), true));
+        assert!(!queued_turn_allowed(&active, "queued"));
+        assert!(finish_active_turn(&active, "queued"));
+        assert!(!queued_turn_allowed(&active, "queued"));
+    }
+
+    #[test]
+    fn queued_turn_fails_closed_on_poisoned_gate() {
+        let active = Mutex::new(Some(("queued".to_owned(), false)));
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = active.lock().unwrap();
+            panic!("simulate interrupted gate update");
+        });
+        assert!(!queued_turn_allowed(&active, "queued"));
     }
 }
 
