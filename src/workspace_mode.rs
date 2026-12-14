@@ -454,7 +454,7 @@ pub fn serve_local_chat(
             let active = &active_worker;
             if switching {
                 let replacement = (|| -> Result<String, String> {
-                    if teardown_failed { return Err("Session close failed; restart workspace".into()); }
+                    ensure_teardown_healthy(teardown_failed)?;
                     let request: serde_json::Value = serde_json::from_str(&prompt).map_err(|_| "Invalid switch request")?;
                     let id = request.get("project").and_then(|v| v.as_str()).ok_or("Project required")?;
                     let resume = match request.get("session") {
@@ -469,10 +469,7 @@ pub fn serve_local_chat(
                     *worker_epoch.lock().map_err(|_| "Session generation unavailable")? = uuid::Uuid::new_v4().to_string();
                     *current_agent.lock().map_err(|_| "Agent handle unavailable")? = None;
                     if let Some(mut previous) = session.take() {
-                        if previous.prepared.runtime.close().is_err() {
-                            teardown_failed = true;
-                            return Err("Session close failed; restart workspace".into());
-                        }
+                        record_teardown_result(&mut teardown_failed, previous.prepared.runtime.close().is_ok())?;
                         drop(previous);
                     }
                     let next = ChatSession::open(&catalog, dir, &model_ref, resume.clone(), Some(memory))?;
@@ -583,6 +580,36 @@ mod generation_tests {
             panic!("simulate interrupted generation update");
         });
         assert!(!session_generation_matches(&epoch, "old"));
+    }
+}
+
+fn ensure_teardown_healthy(failed: bool) -> Result<(), String> {
+    if failed { Err("Session close failed; restart workspace".into()) } else { Ok(()) }
+}
+
+fn record_teardown_result(failed: &mut bool, closed: bool) -> Result<(), String> {
+    *failed |= !closed;
+    ensure_teardown_healthy(*failed)
+}
+
+#[cfg(test)]
+mod teardown_latch_tests {
+    use super::{ensure_teardown_healthy, record_teardown_result};
+
+    #[test]
+    fn successful_close_does_not_block_replacement() {
+        let mut failed = false;
+        assert!(record_teardown_result(&mut failed, true).is_ok());
+        assert!(ensure_teardown_healthy(failed).is_ok());
+    }
+
+    #[test]
+    fn failed_close_latches_until_worker_restart() {
+        let mut failed = false;
+        assert!(record_teardown_result(&mut failed, false).is_err());
+        assert!(ensure_teardown_healthy(failed).is_err());
+        assert!(record_teardown_result(&mut failed, true).is_err());
+        assert!(failed);
     }
 }
 
