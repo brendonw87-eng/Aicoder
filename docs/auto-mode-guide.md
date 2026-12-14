@@ -1,9 +1,9 @@
 # GoshCoder Intelligent Auto Mode — Practical User Guide
 
-**Applies to:** GoshCoder `2.3.5`  
+**Applies to:** GoshCoder `2.3.6`  
 **Default state:** Disabled (`Manual` mode — zero Jev API calls, no Auto Mode sidebar rows, no active orchestration loop).
 
-This guide walks you step by step from a fresh install to safe initial evaluation, Full Auto operation, deterministic lifecycle progression across native tools and external MCP relays (`2.3.5`), exact audit-specific advisor approval association, exactly-once durable stage dispatch and non-repeating resume recovery (including recovering an existing `2.3.4` GoshDOS completed Stage 1 session), the persistent model-first **Engineering Team** sidebar, compact **Provider Usage** visibility, and 25-state waiting taxonomy, safe in-mission profile reassignment (`/auto profile reapply`) with audit-independence protection and configurable rate-limit recovery, anti-audit-loop scheduling and Ralph restoration, autonomous hardening continuation and deterministic hardening completion, long-running background verification monitoring, complete mandatory advisor feedback and bounded revisions, truthful live-vs-persisted CLI status and separated accounting scopes, recovery/troubleshooting (`2.3.1`–`2.3.4`), Tiered AI Engineering methodology, live-provider acceptance testing, and GoshDOS orchestration readiness. Every command, flag, and JSON key in this guide matches the exact `2.3.5` Rust implementation.
+This guide walks you step by step from a fresh install to safe initial evaluation, Full Auto operation, **atomic lifecycle & profile transitions (`2.3.6`)**, profile/phase compatibility enforcement, safe-boundary profile override semantics, native Windows Codex MCP selective authorization + fenced JSON fallback, per-profile advisor timeout/retry/substitution isolation & mandatory review gates, Full Auto session restoration, accurate activity-bar/tool/Ralph sidebar status, deterministic lifecycle progression across native tools and external MCP relays (`2.3.5`), exact audit-specific advisor approval association, exactly-once durable stage dispatch and non-repeating resume recovery (including recovering an existing `2.3.5` GoshDOS Hardening/`audit`-mismatch session), the persistent model-first **Engineering Team** sidebar, compact **Provider Usage** visibility, and 25-state waiting taxonomy, safe in-mission profile reassignment (`/auto profile reapply`) with audit-independence protection and configurable rate-limit recovery, anti-audit-loop scheduling and Ralph restoration, autonomous hardening continuation and deterministic hardening completion, long-running background verification monitoring, complete mandatory advisor feedback and bounded revisions, truthful live-vs-persisted CLI status and separated accounting scopes, recovery/troubleshooting (`2.3.1`–`2.3.5`), Tiered AI Engineering methodology, live-provider workstation acceptance results, and GoshDOS orchestration readiness. Every command, flag, and JSON key in this guide matches the exact `2.3.6` Rust implementation.
 
 For the exhaustive schema and security reference, see [docs/reference.md](reference.md#intelligent-auto-mode-typesafe-jev). For coding agents, Advisor/Arbitrator basics, and usage/allowance tables, see [docs/guide.md](guide.md).
 
@@ -555,6 +555,17 @@ Task budget               $91.54 / $100
 
 **25-state waiting taxonomy:** Status bars and role cards distinguish active execution from waiting across 25 explicit states (`Idle`, `Ready`, `Starting provider`, `Connecting`, `Waiting for model`, `Receiving model output`, `Executing tool`, `Waiting for tool`, `Waiting for background process`, `Consulting advisor`, `Waiting for advisor`, `Reviewing revised submission`, `Consulting arbitrator`, `Waiting for arbitration`, `Waiting for Jev`, `Summarizing context`, `Rotating context`, `Persisting session`, `Retrying provider`, `Rate limited`, `Waiting for user approval`, `Paused`, `Cancelling`, `Failed`, `Completed`). GoshCoder never claims `"Responding"` before non-empty model text arrives, never displays inactive standby components as busy, and updates elapsed timers independently of token output.
 
+### Atomic lifecycle/profile transitions, profile overrides, native Codex MCP & runtime integration (`2.3.6`)
+
+In **`2.3.6`**, every lifecycle transition requiring a different engineering profile is validated, prepared, committed, and dispatched as one coherent transaction:
+
+- **Atomic lifecycle & profile commit:** Before dispatching work in a new lifecycle phase (`Architecture`, `Sustained`, `Specialist`, `Audit`, `Hardening`, or return to development), GoshCoder resolves the target profile, validates executor/advisor/arbitrator targets, auth pins, reasoning capabilities, and target permission boundaries, prepares context handover, preserves findings/budgets/mission state, suspends or restores Ralph as appropriate, closes live external coding sessions across permission or profile boundaries so stale read-only sessions are never reused, commits target phase + effective profile + `activeContextProfile` together, and only then dispatches work on the committed team. Any mandatory validation failure preserves the prior valid state (or rolls back pre-commit write-ahead `inFlightTx` cleanly) with the exact failure message and **zero** silent fallback to another provider or billing source.
+- **Profile/phase compatibility validation (custom-profile friendly):** GoshCoder validates profile compatibility against the active lifecycle phase by inspecting the profile's engineering role, capabilities, and policy (not hardcoded profile names). It detects and reconciles incompatible pairings (such as `Hardening` executing under an `audit` profile, an independent audit executing under an implementation profile, stale advisor/arbitrator bindings, permission mismatches, or prior-profile context ownership) before dispatching additional turns, while respecting intentionally configured compatible custom profiles.
+- **Explicit profile override lifecycle (`/auto override`):** Profile overrides now distinguish `pending`, `validated`, `applied`, and `rejected` states explicitly. If you run `/auto override <profile>` during an active executor turn, GoshCoder never interrupts a running tool or model turn unsafely; it marks the override pending, applies it at the next safe execution boundary, refuses to dispatch another incompatible turn past that boundary, rejects incompatible overrides cleanly, and restores policy selection on `/auto override clear`. Mandatory lifecycle transitions (such as Hardening exit back to sustained development) cannot be corrupted by stale overrides.
+- **Native Windows Codex CLI MCP authorization & fenced fallback:** Verified directly against native Windows `codex.exe 0.177.4` under `sandboxPolicy: readOnly` + `approvalPolicy: never`. GoshCoder attaches read-only MCP tool annotations (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`) to its orchestration relay tools and writes selective per-tool `mcp_servers.goshcoder.tools.<name>.approval_mode = "approve"` strictly on the trusted `goshcoder` relay server (excluding `resolve_audit_findings` during read-only audits) without weakening Codex's `readOnly` repository sandbox or authorizing shell/filesystem writes. Whenever MCP authorization is unavailable or declined on a provider, the structured fenced JSON fallback (`goshcoder-audit-result-v1`) plus automatic host-managed mandatory advisor review remains preserved and active.
+- **Per-profile advisor timeout isolation, mandatory review gates & authorized substitution:** Per-profile `advisorTimeoutSeconds`, `advisorRetries`, `advisorRetryOnTimeout`, and `allowArbitratorAsSubstituteAdvisor` rebase cleanly onto `advisor.json` on every profile switch (never leaking across profiles and surviving `/advisor` reconfigurations). Ordinary discretionary consultations follow the configured unavailable policy without fabricating approvals; mandatory audit and hardening approval gates **never** interpret a timeout as `proceed` and never lift a feature freeze. A 60-second unavailable-advisor cooldown suppresses redundant identical consultation loops while preserving valid matching approvals for reuse. Explicitly authorized substitute advisors operate strictly under the advisor role, preserve review independence (rejecting self-review and self-arbitration), respect billing/auth/budget pins, record the substitution reason, and restore the primary advisor automatically.
+- **Full Auto session restoration & accurate live UI state:** Resuming an active Full Auto mission via `goshcoder -continue` / `-resume` restores Full Auto even when the global `auto.json` default is `Assisted Auto` (while strictly honoring explicit `-auto=manual` and deliberate user mode switches without ever silently elevating autonomy). Consumed, rejected, or superseded pending transitions immediately clear `WaitingForUserApproval` from the bottom activity bar; external coding-agent tool calls correlate cleanly across parallel >56-char colliding-prefix IDs and context compaction (displaying `completed`, `failed`, `cancelled`, or `unknown (no completion event)` instead of sticking at `running…`); the compact Engineering Team sidebar displays Ralph's authoritative status (`Active · Iter N/M`, `Suspended · iter N/M`, `Not created`, `Disabled`, `Damaged`) matching external CLI `goshcoder auto status`; and deterministic/override decisions render `policy` / `override` instead of `0%` or synthetic `100%`.
+
 ### Deterministic lifecycle progression, external MCP relay reconciliation & advisor review association (`2.3.5`)
 
 In **`2.3.5`**, every completed engineering lifecycle stage advances automatically, deterministically, and at most once — whether structured results originate from native model tools, external coding-agent MCP relays (Codex CLI, Claude Code, Muse Code, ACP), fenced JSON blocks, or manual `/auto audit submit`:
@@ -637,7 +648,60 @@ Press `Esc` (fullscreen) or `Ctrl+C` (line mode / CLI) to cancel an active class
 
 ## 4. Recovery and Troubleshooting
 
-### 4.0 Recovering an existing GoshDOS `2.3.4` session after completed Stage 1 (`2.3.5`)
+### 4.0 Recovering an existing GoshDOS `2.3.5` session stuck in Hardening under the `audit` profile (`2.3.6`)
+
+If your existing GoshDOS `2.3.5` mission transitioned from Independent Audit Stage 2 into `Hardening` while retaining the `audit` engineering profile (for example `phase: hardening`, `activeProfile: audit`, Stage 2 `audit-1-5` completed with `10` confirmed / `5` blocking findings and Stage 2 approval `#6`, existing corrective commits already applied, outstanding mandatory hardening review after Opus advisor timeouts, pending `/auto override hardening`, stale approval banner, Ralph suspended at iteration `10/50`, and `$9.53491` known metered spend):
+
+- **Do NOT delete your session, `.ralph/`, or `~/.goshcoder/agent/auto/state-*.json`.**
+- **Do NOT reset the mission, manually edit JSON files, or recreate your engineering profiles.**
+- **Do NOT repeat Stage 1, Stage 2, or already-verified corrective implementation.**
+
+Run these exact PowerShell commands from your GoshDOS repository directory:
+
+```powershell
+# 1. Upgrade GoshCoder to the final 2.3.6 build from GitHub main (source build;
+#    preserves ~/.goshcoder/agent/, all 6 engineering profiles, auth pins,
+#    budgets, .ralph/, and GoshDOS session state).
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.ps1))) -FromSource
+goshcoder --version
+
+# 2. Inspect your preserved GoshDOS state (read-only; never mutates state):
+#    Confirms Hardening/audit mismatch detection, preserved Stage 1 & Stage 2
+#    findings/approval #6, corrective commits, $9.53491 metered spend,
+#    Ralph paused at iter 10/50, and honest decision authority labels
+#    (#18/#19 conf=policy, #20 conf=override).
+cd C:\Users\Gosh\goshdos
+goshcoder auto status
+goshcoder auto audit status
+
+# 3. Reconcile the mismatched profile atomically before opening the TUI:
+#    - Atomically applies the configured `hardening` team (Opus 5.5 High
+#      executor + Astra 6.3 XHigh advisor + Wonder Full Max arbitrator)
+#      with workspace-write permissions and a structured fresh-session handover
+#    - Clears any poisoned pre-implementation review marker (e.g. consult #7
+#      recorded at 0 changes) without discarding valid Stage 2 approval #6
+#    - Preserves all 5 unique audit cycles, Stage 1/2 evidence, corrective Git
+#      commits, $9.53491 spend, and Ralph suspended at iteration 10/50
+#    - Does NOT restart Stage 1, Stage 2, or repeat completed implementation
+goshcoder auto resume
+
+# 4. Clear the temporary `hardening` profile override once `hardening` is active
+#    so normal policy governs the deterministic return to `sustained` once
+#    hardening verification and mandatory review pass:
+goshcoder auto override clear
+
+# 5. Reopen GoshDOS interactively — 2.3.6 automatically restores Full Auto
+#    (even if your global default is Assisted Auto), displays `Ralph — Suspended
+#    (iter 10/50)` accurately in the sidebar, completes only the remaining
+#    verification/mandatory hardening review (using Astra 6.3 XHigh as advisor),
+#    and returns deterministically to `sustained` resuming `goshdos-next` at
+#    iteration 10/50:
+goshcoder -continue
+```
+
+> **In-chat alternative:** If you run `goshcoder -continue` directly after upgrading to `2.3.6`, startup reconciliation detects and applies the `hardening` profile atomically at the safe boundary; you can then run `/auto override clear` inside chat so the temporary hardening override does not hold after hardening completes. If all blocking findings, verification evidence, and mandatory hardening review are already satisfied, `2.3.6` transitions directly into `sustained` and resumes `goshdos-next` at iteration `10/50` without repeating hardening.
+
+### 4.1 Recovering an existing GoshDOS `2.3.4` session after completed Stage 1 (`2.3.5`)
 
 If your existing GoshDOS `2.3.4` session completed Independent Audit Stage 1 on Astra (`codex-cli/default` -> `gpt-6.3-astra`) via MCP relay (for example `audit-1-5`, Stage `1`, `completed-with-confirmed-findings`, `7` confirmed + `1` suspected, `9` total open / `4` blocking, `requiresHardening=true`, `advisor_reviewed=false`, `$9.53484` known task spend, `5` unique audit cycles, `1` archived Neon attempt, last decision `#17: independent-audit-stage-1 -> independent-audit-stage-1 (94%)`) and stayed idle in Stage 1 or repeated Stage 1 on `/auto resume`:
 
@@ -674,7 +738,7 @@ goshcoder -continue
 
 > **Alternative step 3 (explicit resume from CLI or inside chat):** If your session was paused (or you prefer advancing Stage 1 -> Stage 2 from the shell before opening the TUI), run `goshcoder auto resume` followed by `goshcoder -continue` — or type `/auto resume` inside the TUI. Both paths execute the exact same reconciliation engine and never re-dispatch completed Stage 1 work.
 
-### 4.1 Safely replacing Gemini Neon with Astra (`codex-cli/default`) in an existing GoshDOS session (`2.3.4`)
+### 4.2 Safely replacing Gemini Neon with Astra (`codex-cli/default`) in an existing GoshDOS session (`2.3.4`)
 
 If you already updated your global engineering profiles from OpenRouter Gemini Neon to `codex-cli/default` (`XHigh`, authenticated via ChatGPT and configured for `gpt-6.3-astra`), while your existing GoshDOS session is still paused in an interrupted audit on Gemini Neon, **do not delete your GoshDOS session, `.ralph/`, or `~/.goshcoder/agent/auto/state-*.json`**. Run these exact PowerShell commands from your GoshDOS repository directory after upgrading to `2.3.4`:
 
@@ -710,7 +774,7 @@ goshcoder -continue
 
 > **In-chat alternative:** If you open `goshcoder -continue` before running step 4, GoshCoder detects the active-audit profile drift at startup, keeps the mission safely paused (without mixing Neon and Astra or falling back to OpenRouter), and prompts you to run `/auto profile reapply --resume` inside the TUI.
 
-### 4.2 Recovering an existing GoshDOS `2.3.2` hardening session
+### 4.3 Recovering an existing GoshDOS `2.3.2` hardening session
 
 If you have an active `2.3.2` workspace session that either:
 1. **Paused after completing verified hardening** due to Jev low confidence (e.g., `Lifecycle: Paused`, `activeProfile: hardening`, `0` open blocking findings, `2` non-blocking open findings, `advisor_reviewed=true`, structured hardening resolution submitted, `last decision #8: paused -> hardening`, `52% / 85%`, `paused-low-confidence`), **or**
@@ -736,7 +800,7 @@ goshcoder -continue -auto=full
 
 > **Guarantee:** GoshCoder never invents passing test results, never marks unresolved blocking findings closed without evidence, never duplicates existing background jobs, and never restarts the mission unless you explicitly ask it to.
 
-### 4.3 Recovering an existing GoshDOS `2.3.1` session
+### 4.4 Recovering an existing GoshDOS `2.3.1` session
 
 If you are upgrading directly from `2.3.1` where an independent audit transitioned to `Implementation` (`sustained`) without a validated structured audit result, `2.3.4` retains the full non-destructive recovery path:
 
@@ -748,10 +812,16 @@ goshcoder auto audit submit .\goshdos-audit-result.json
 # or interactively: goshcoder -continue -auto=full  ->  /auto resume
 ```
 
-### 4.4 Troubleshooting matrix
+### 4.5 Troubleshooting matrix
 
 | Symptom | What GoshCoder Does Automatically | What You Should Do |
 | --- | --- | --- |
+| **Hardening stayed on the `audit` profile in `2.3.5` (or `/auto override hardening` stayed pending)** | `2.3.6` commits lifecycle phase + effective profile + permissions + fresh external session atomically, validates profile/phase compatibility, reconciles mismatched `2.3.5` sessions safely without repeating audits or completed commits, and clears stale pre-implementation review markers. | Upgrade to `2.3.6` via `install.ps1 -FromSource`, run `goshcoder auto resume`, clear the temporary override with `goshcoder auto override clear`, and reopen with `goshcoder -continue`. |
+| **Native Windows Codex rejected MCP orchestration tools (`approval policy is never`)** | `2.3.6` sets read-only MCP tool annotations and selective per-tool `mcp_servers.goshcoder.tools.<name>.approval_mode = "approve"` on the trusted GoshCoder relay while keeping `sandboxPolicy: readOnly`. If a provider still blocks MCP tools, fenced JSON fallback (`goshcoder-audit-result-v1`) + host-managed advisor review proceeds automatically. | Verified live on Windows `codex.exe 0.177.4`. No broad shell/filesystem approvals are required; keep `readOnly` audit mode intact. |
+| **Advisor timed out (`180s`) during mandatory hardening/audit review** | `2.3.6` isolates per-profile `advisorTimeoutSeconds`/`advisorRetries`/`allowArbitratorAsSubstituteAdvisor`, never treats timeouts as `proceed` or lifts a feature freeze, suppresses identical repeat loops for 60 s, and invokes an explicitly authorized substitute advisor only while barring self-review and self-arbitration. | Check `goshcoder auto profiles list` for per-profile timeout and substitution settings; opt in to `--allow-arbitrator-substitute` or raise `advisorTimeoutSeconds` on the specific profile if desired. |
+| **Resuming an active Full Auto mission entered Assisted Auto** | `2.3.6` restores the mission's persisted `lastEffectiveMode` (`Full Auto`) on `-continue` / `-resume` even when global `auto.json` defaults to `Assisted Auto`, while respecting explicit `-auto=manual`. | Run `goshcoder -continue` to resume in Full Auto, or pass `-auto=manual` intentionally when you want manual inspection. |
+| **Bottom activity bar stuck on `Awaiting transition approval` or tools stuck on `running…`** | `2.3.6` clears `WaitingForUserApproval` whenever a pending transition is approved, rejected, superseded, or cleared, and correlates parallel/long-ID external tool calls and compaction into terminal `completed`/`failed`/`cancelled`/`unknown` states. | Upgrade to `2.3.6`; no manual reset required. |
+| **Compact sidebar showed `Ralph — Inactive` while CLI reported `paused (iter 10/50)`** | `2.3.6` drives the compact Ralph sidebar card directly from authoritative `RalphLifecycleStatus`, displaying `Suspended · iter 10/50` while paused and resuming that exact mission iteration on return to `sustained`. | Verify with `goshcoder auto status` or compact sidebar; do not delete `.ralph/`. |
 | **Completed Stage 1 (`audit-1-5`) stayed idle in `2.3.4` or `/auto resume` repeated Stage 1** | `2.3.5` reconciles persisted audit state before dispatching work, preserves Stage 1 findings/approvals, initiates missing audit-specific Opus review (rejecting unrelated general `proceed` verdicts), overrides inappropriate Jev Stage-1 retention deterministically, and advances exactly once to Stage 2. | Upgrade to `2.3.5` via `install.ps1 -FromSource` and run `goshcoder -continue` (or `goshcoder auto resume` / `/auto resume`). Never delete state or reset the mission. |
 | **Latest advisor verdict shows `proceed` while audit shows `advisor_reviewed=false`** | `2.3.5` binds mandatory audit reviews to `(auditId, stage, resultRevision, contentHash, reviewPurpose)` so unrelated engineering `proceed` verdicts cannot bypass audit review, and Full Auto automatically initiates the required audit-specific review. | Inspect `/auto audit status` or Expanded sidebar (`F2`) for `Stage state` and `Unmet prerequisite`; in Full Auto, GoshCoder resolves the missing review automatically. |
 | **Updated global profiles (e.g. Neon -> `codex-cli/default`) disagree with paused session** | `2.3.4`+ detects configured-vs-runtime profile drift in both `goshcoder auto status` and TUI startup, preserves already-completed Stage 1 results (`2.3.5`), pauses incomplete active audits to preserve audit independence, and never silently falls back to the previous provider or metered API. | Run `goshcoder auto profile reapply --resume` (or `/auto profile reapply --resume` in chat) to validate Codex/Astra, archive incomplete Neon evidence (if incomplete) or keep completed Stage 1, and continue cleanly preserving all budgets, findings, and Ralph progress. |
@@ -793,11 +863,14 @@ GoshCoder Auto Mode implements the practical mechanics of **Tiered AI Engineerin
 
 ---
 
-## 6. Reproducible Live Evaluation & Acceptance Checklist
+## 6. Reproducible Live Evaluation & Workstation Verification (`2.3.6`)
 
-> **Verification boundary:** Automated verification (`1,293` passing tests), BEFORE/AFTER terminal render captures across `80×24`..`200×60`, stress testing, and the uninterrupted ≥2-hour final soak in the `2.3.4` build environment exercised the compiled release binary against loopback HTTP protocol fixtures and stand-in coding-agent bridges (`codex`, `claude`, `muse`, ACP). No live third-party API keys or external vendor CLIs were installed in the build VM; simulated tests prove GoshCoder's protocol, policy, accounting, UI, and runtime invariants — **not** live subscription allowance availability from vendor accounts, live vendor model compliance, or live Jev classification accuracy. Run the checklist below on your workstation with live credentials before unattended Full Auto deployment.
+> **Verification honesty — distinguishing live, mixed, and simulated verification:** In **`2.3.6`**, GoshCoder was verified directly on the target Windows workstation using the real installed subscription-backed coding CLIs in a disposable Git repository with isolated `GOSHCODER_AGENT_DIR` and stripped API keys (`$0.00` metered API spend):
+> - **Fully live workstation providers:** Native Windows **Codex CLI `0.177.4`** (`codex.exe`, Astra 6.3 XHigh, ChatGPT subscription), **Claude Code `2.1.302`** (`claude.exe`, Opus 5.5 High/XHigh, Claude subscription), and **Muse Code `1.4.28`** (`muse.cmd`, Ember 1.1 Max + Wonder Full 1.0 Max, Muse subscription) executed a complete 24-step autonomous engineering lifecycle (`Sustained [Ember]` -> `Audit Stage 1 [Codex Astra readOnly via live mcp-relay + Claude Opus XHigh review]` -> `Audit Stage 2 [Codex Astra via live mcp-relay + Claude Opus review + Muse Wonder Full arbitration]` -> atomic `Hardening [Claude Opus High workspace-write fixing RingBuffer.drain() + live resolve_audit_findings + Codex Astra XHigh review]` -> atomic `Sustained [Muse Ember 1.1 Max resuming Ralph iter 2/20 -> 3/20 and implementing RingBuffer.peek() with 15/15 passing unit tests, 0 duplicate audits, 0 manual overrides, 0 orphaned processes]`), plus standalone live Codex `0.177.4` read-only negative control, Codex `0.177.4` `thread/compact/start` context compaction, and standalone Muse Wonder Full 1.0 Max verification.
+> - **Mixed live/fixture verification:** The live workstation E2E used a loopback `127.0.0.1` HTTP fixture for TypeSafe Jev checkpoints and Haiku handover summaries (preventing unnecessary metered API spend), and a deterministic HTTP `503` primary advisor stub paired with **real live Claude Code `2.1.302` (`Opus High`) + real live Muse Code `1.4.28` (`Wonder Full 1.0 Max`)** to prove authorized substitute-advisor failover (`dt=113.2s`, `$0.00` metered spend, self-arbitration bar enforced).
+> - **Fully simulated verification:** Automated unit/integration suites (`1,318` passing tests across standard and hermetic runs, `3` unchanged ignored, including the 43-scenario compiled-binary `tests/runtime_integration_v236.rs` suite verified to fail `8/10` on the unmodified `2.3.5` binary and pass `10/10` on `2.3.6`), the 16-target compiled-binary stress campaign (`102.71 s`, `verdict=PASS`, `1,308` reconciliations, `105` complete cycles, `210` atomic profile transitions, `52` authorized substitutions, `52` unauthorized rejections, `104` parallel tool correlations, `0` anomalies, `0` orphans), and the uninterrupted **121.2-minute (`7,271.88 s`) final `2.3.6` release-binary soak** (`verdict=PASS`, `718` samples, `30.23 MB` median / `31.02 MB` max RSS, `0.2%` median / `0.6%` max CPU, `234` complete cycles, `468` atomic transitions, `117` advisor recoveries, `78` HTTP `429` recoveries, `0.0` USD drift across `$1.209000`, `0` anomalies, `0` orphans) use deterministic loopback HTTP fixtures and stand-in agent bridges. Live TypeSafe Jev / OpenRouter Decisions classification accuracy and live OpenRouter credit balance polling remain user-verified via Section 6.2.
 
-### 6.1 Live-Provider Acceptance Checklist (`2.3.4`)
+### 6.1 Live-Provider Acceptance Checklist (`2.3.6`)
 
 1. **Provider Usage & subscription allowance accuracy:** Open `goshcoder` with your live Muse Code, Claude Code, Codex, and OpenRouter setup. Confirm `PROVIDER USAGE` appears beneath Lifecycle in tall terminals (`160×50`, `200×60`), deduplicates Muse models (`Ember` + `Wonder Full`) and Claude `Opus` roles, displays live locally ticking reset countdowns, and reports `Allowance unavailable` honestly where an agent does not expose quota.
 2. **Model-first Engineering Team cards:** Verify that `codex-cli/default` resolves to your actual Codex model (`Astra 6.3` / `gpt-6.3-astra`) above `Codex CLI · ChatGPT subscription` with `XHIGH`, `Opus 5.5` renders above `Claude Code · Subscription`, and `Wonder Full 1.0` renders above `Muse Code · Subscription` — with zero displaced roles at `100×30`, `120×40`, and `80×24` (`F4`).
@@ -829,20 +902,20 @@ Compare live category, complexity, risk, confidence, and profile recommendations
 
 ## 7. GoshDOS Orchestration Readiness Assessment
 
-> **Scope clarification:** This assessment evaluates **GoshCoder `2.3.4` Auto Mode's suitability for orchestrating GoshDOS development** on Linux/macOS/Windows developer workstations. Porting GoshCoder itself to run natively inside GoshDOS is a separate future effort and is out of scope here.
+> **Scope clarification:** This assessment evaluates **GoshCoder `2.3.6` Auto Mode's suitability for orchestrating GoshDOS development** on Linux/macOS/Windows developer workstations. Porting GoshCoder itself to run natively inside GoshDOS is a separate future effort and is out of scope here.
 
-| GoshDOS Workload Requirement | `2.3.4` Status | Verified Evidence & Remaining Considerations |
+| GoshDOS Workload Requirement | `2.3.6` Status | Verified Evidence & Remaining Considerations |
 | --- | --- | --- |
-| **Provider Usage & model-first Engineering Team visibility** | **Verified (simulated)** | Compact `PROVIDER USAGE` rendered strictly in spare space beneath Lifecycle without displacing any Engineering Team role across `80×24`..`200×60`; model-first cards resolve actual coding-agent models (`Astra 6.3`, `Opus 5.5`, `Wonder Full 1.0`); subscription accounts deduplicated by `(provider, auth_scope)`; per-model OpenRouter spend aggregated across all 5 roles with `0.0` USD drift; `$100` task budget strictly separated from official `GET /api/v1/key` balance. |
-| **Safe in-mission profile reassignment (Neon -> Astra)** | **Hardened & verified** | Compiled-binary regression test (`tests/live_reassignment_audit_v234.rs`) reproduces the exact drifted GoshDOS Neon-to-Codex-Astra scenario: detects drift in `goshcoder auto status`, resolves `codex-cli/default` -> `Astra 6.3 (gpt-6.3-astra)`, rejects invalid binaries with zero fallback, archives incomplete Neon evidence on `reapply --resume`, preserves `$8.42` spend/findings/Ralph iter 14/audits=2, restores Full Auto on `-continue`, executes clean audit on Astra with 0 Neon calls, and resumes Ralph cleanly at iter 14->15. |
-| **Anti-audit-loop scheduling & Ralph resumption** | **Hardened & verified** | Resets periodic audit timers, Ralph checkpoints, dev turn counters, and baseline Git commit on both audit and hardening completion; separates unique audit count from attempts/restarts; deduplicates milestone/release triggers; ignores docs-only/routine commits; enforces minimum dev cooldowns while keeping configurable `15`-Ralph / `180`-min thresholds; exposes `NextAuditSchedule`. |
-| **Configurable rate-limit recovery (`HTTP 429`)** | **Hardened & verified** | Bounded `rateLimitRecovery` backoff honoring `Retry-After`, visible countdowns, `Esc` cancel, and same-provider continuation with zero silent fallback to metered APIs; non-rate-limit 5xx errors stay on fast bounded default retries. |
-| **Non-blocking TUI, autonomous hardening & deterministic completion** | **Preserved & verified** | All `2.3.3` guarantees intact (`tests/auto_mode_v233.rs` 11/11 passing, `tests/auto_mode_audit_matrix.rs` 10/10 passing, `tests/auto_mode.rs` 7/7 passing, `tests/auto_mode_hardening.rs` 3/3 passing). |
-| **Long-running guest OS tests & complete advisor feedback** | **Preserved & verified** | 4-hour background ceiling, Unix PGID / Windows Win32 liveness watchers, explicit `UnmonitoredExternal` disclosure for Claude Code `run_in_background`, full >2,500-char advisor feedback delivery, unified `maxRevisionRounds`. |
-| **Multi-hour stability & resource footprint** | **Verified (simulated)** | `1,293` passing ordinary & hermetic tests (`0` failures), stress campaign (`20` rapid turns, `0.0` USD drift, `120` resizes, `200` keys, `2.87 ms` median key latency, `28.35 MB` RSS), and uninterrupted **121.0-minute (`7,260.3 s`) compiled release-binary PTY + lifecycle soak** (`478` samples, `31.84 MB` median / `32.25 MB` max RSS, `0.20%` median / `0.67%` max CPU, `0.0 FPS` idle redraws, `0.07 ms` median active-wait key latency, `59/59` CLI cycles with `0.0` USD drift and `5/5` HTTP `429` recoveries, `180` resizes, `3/3` clean restarts, `0` orphans, `0` unexplained anomalies). |
+| **Atomic lifecycle & profile transitions (Audit ↔ Hardening ↔ Sustained)** | **Verified LIVE + simulated** | Verified end-to-end on real native Windows Codex `0.177.4`, Claude Code `2.1.302`, and Muse Code `1.4.28` (`$0.00` metered spend, loopback Jev/Summarizer): Stage 2 -> Hardening atomically activated `hardening` (`Opus High` workspace-write + `Astra XHigh` advisor), and Hardening -> Sustained atomically activated `sustained` (`Ember 1.1 Max` + `Opus High` advisor + Ralph resumed at exact iter `2/20` -> `3/20`). Also verified across `105` stress cycles and `tests/runtime_integration_v236.rs` (43 scenarios). |
+| **Native Windows Codex `0.177.4` read-only audit & selective MCP relay** | **Verified LIVE** | Verified directly on native Windows `codex.exe 0.177.4`: read-only sandbox blocks workspace writes while MCP read-only annotations + selective per-tool `mcp_servers.goshcoder.tools.<name>.approval_mode = "approve"` allow `submit_audit_result` and `consult_advisor` cleanly under `approvalPolicy: never` (fenced JSON fallback + host-managed review preserved as safety net); `thread/compact/start` compaction and clean child termination verified live. |
+| **Non-destructive GoshDOS `2.3.5` Hardening/`audit` migration** | **Verified on exact sanitized fixture** | Exact sanitized copy of live GoshDOS `2.3.5` state (`audit-1-5`, 10 confirmed / 5 blocking, approval `#6`, poisoned consult `#7`, pending `hardening` override, Ralph `10/50`, `$9.53491` spend) failed on unmodified `2.3.5` and migrated cleanly on `2.3.6` (`auto resume`): atomically applied `hardening` team, cleared poisoned consult `#7`, preserved Stage 1/2 evidence/approval `#6`/commits/`$9.53491`/Ralph `10/50`, and restored mandatory post-fix review without repeating audits or implementation. |
+| **Per-profile advisor timeout recovery & authorized substitution** | **Verified LIVE (mixed) + simulated** | Per-profile timeout/retry/substitution settings rebase cleanly without cross-profile bleed; mandatory gates never treat timeouts as `proceed`; 60 s unavailable cooldown suppresses duplicate loops; live mixed-mode probe verified real Claude Code `2.1.302` -> `503` primary stub -> real Muse Code `1.4.28` `Wonder Full 1.0 Max` authorized substitute (`113.2 s`, `$0.00` spend, self-arbitration barred). |
+| **Full Auto restoration, accurate activity/tool/Ralph sidebar & honest confidence** | **Verified LIVE + simulated** | Resuming Full Auto restores Full Auto despite Assisted global default while respecting `-auto=manual`; consumed/rejected approvals immediately clear `WaitingForUserApproval`; >56-char parallel tool IDs correlate cleanly; Ralph sidebar displays `Suspended · iter 10/50` accurately; deterministic/override history entries render `policy` / `override` instead of `0%` or `100%`. |
+| **Provider Usage, model-first cards, rate-limit recovery & background monitoring** | **Preserved & verified** | All `2.3.3`–`2.3.5` capabilities preserved intact across `1,318` passing ordinary & hermetic tests (`3` unchanged ignored), `102.71 s` stress campaign (`0` anomalies, `0` orphans), and uninterrupted **121.2-minute (`7,271.88 s`) compiled `2.3.6` release-binary soak** (`verdict=PASS`, `30.23 MB` median / `31.02 MB` max RSS, `0.2%` median / `0.6%` max CPU, `234` complete cycles, `468` atomic transitions, `0.0` USD drift, `0` anomalies, `0` leaked/orphaned children). |
 
-### Remaining boundaries before unattended GoshDOS Full Auto runs
+### Remaining boundaries & provider limitations
 
-1. **No live third-party provider verification in CI/VM:** Live Codex ChatGPT (`gpt-6.3-astra`), Muse Code, Claude Code, OpenRouter Decisions (`typesafe/jev-1.14-*`), OpenRouter Haiku/Neon, and OpenRouter `GET /api/v1/key` were exercised via realistic protocol fixtures in the build VM and must be confirmed via Section 6.1 on your Windows workstation with live accounts.
+1. **Live TypeSafe Jev / OpenRouter metered evaluation:** The `2.3.6` live workstation acceptance used real subscription-backed Codex `0.177.4`, Claude Code `2.1.302`, and Muse Code `1.4.28` (`$0.00` metered spend) paired with a loopback Jev/Summarizer server to avoid unnecessary API expenditure; live Jev classification accuracy against your rubric remains user-evaluated via Section 6.2.
 2. **Claude Code `run_in_background` process visibility:** Claude Code's `stream-json` protocol does not expose OS PIDs or out-of-turn background exit events. GoshCoder explicitly labels these jobs `UnmonitoredExternal` and requires fresh verification output before completing hardening.
-3. **Recommended upgrade & Neon->Astra sequence for GoshDOS:** Follow Section 4.1 (`install.ps1 -FromSource` -> `goshcoder auto status` -> `goshcoder auto profile reapply --resume` -> `goshcoder -continue`) without deleting your existing GoshDOS session or `.ralph/` state.
+3. **Provider-specific MCP approval behavior:** Selective per-tool `mcp_servers.goshcoder.tools.<name>.approval_mode = "approve"` was verified live on native Windows `codex.exe 0.177.4`. Older Codex versions or third-party providers that do not honor per-tool MCP approval overrides automatically fall back to GoshCoder's structured fenced JSON submission (`goshcoder-audit-result-v1`) and host-managed mandatory advisor review.
+4. **Recommended upgrade & recovery sequence for GoshDOS:** Follow Section 4.0 (`install.ps1 -FromSource` -> `goshcoder auto status` -> `goshcoder auto resume` -> `goshcoder auto override clear` -> `goshcoder -continue`) without deleting your existing GoshDOS session, `.ralph/`, or state JSON.

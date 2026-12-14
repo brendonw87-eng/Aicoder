@@ -7,7 +7,7 @@
 [![CI](https://github.com/goshitsarch-eng/GoshCoder/actions/workflows/ci.yml/badge.svg)](https://github.com/goshitsarch-eng/GoshCoder/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/goshitsarch-eng/GoshCoder)](https://github.com/goshitsarch-eng/GoshCoder/releases/latest)
 
-![GoshCoder 2.3.5 running Codex CLI, Claude Code, Muse Code, and OpenRouter together with live Provider Usage](docs/handbook/screenshots/provider-usage-sidebar.png)
+![GoshCoder 2.3.6 running Codex CLI, Claude Code, Muse Code, and OpenRouter together with live Provider Usage](docs/handbook/screenshots/provider-usage-sidebar.png)
 
 </div>
 
@@ -117,7 +117,7 @@ goshcoder run -tools "fix the tests"   # one-shot run for scripts and CI
 - **[Auto Mode Guide](docs/auto-mode-guide.md)** — Step-by-step Jev setup, engineering profiles, deterministic lifecycle & audit recovery, troubleshooting, and live acceptance checks.
 - **[Reference](docs/reference.md)** — CLI flags, slash commands, `auto.json` schema, lifecycle invariants, MCP servers, and security boundaries.
 - **[Illustrated Handbook](docs/handbook/index.html)** — Searchable browser manual with screenshots and architecture notes.
-- **[Changelog](CHANGELOG.md)** — Release history (`2.3.5` and earlier).
+- **[Changelog](CHANGELOG.md)** — Release history (`2.3.6` and earlier).
 - **[CONTINUE.md](CONTINUE.md)** — Maintainer and contributor handoff notes.
 
 ---
