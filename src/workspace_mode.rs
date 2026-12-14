@@ -472,18 +472,29 @@ pub fn serve_local_chat(
                         record_teardown_result(&mut teardown_failed, previous.prepared.runtime.close().is_ok())?;
                         drop(previous);
                     }
-                    let next = ChatSession::open(&catalog, dir, &model_ref, resume.clone(), Some(memory))?;
-                    let native_id = next.prepared.runtime.id().ok_or("New session has no persistent ID")?;
-                    if resume.as_ref().is_some_and(|expected| expected != &native_id) {
-                        return Err("Restored session identity mismatch".into());
+                    let mut next = ChatSession::open(&catalog, dir, &model_ref, resume.clone(), Some(memory))?;
+                    let registration = (|| -> Result<String, String> {
+                        let native_id = next.prepared.runtime.id().ok_or("New session has no persistent ID")?;
+                        if resume.as_ref().is_some_and(|expected| expected != &native_id) {
+                            return Err("Restored session identity mismatch".into());
+                        }
+                        if !store.get(id).is_some_and(|p| p.conversations.contains_key(&native_id)) {
+                            store.link_conversation(id, &native_id, "Workspace chat").map_err(|_| "Conversation registration failed")?;
+                        }
+                        store.select(id).map_err(|_| "Project selection failed")?;
+                        *current_agent.lock().map_err(|_| "Agent handle unavailable")? = Some(next.prepared.runtime.agent().clone());
+                        Ok(native_id)
+                    })();
+                    match registration {
+                        Ok(native_id) => {
+                            session = Some(next);
+                            Ok(native_id)
+                        }
+                        Err(error) => {
+                            record_teardown_result(&mut teardown_failed, next.prepared.runtime.close().is_ok())?;
+                            Err(error)
+                        }
                     }
-                    if !store.get(id).is_some_and(|p| p.conversations.contains_key(&native_id)) {
-                        store.link_conversation(id, &native_id, "Workspace chat").map_err(|_| "Conversation registration failed")?;
-                    }
-                    store.select(id).map_err(|_| "Project selection failed")?;
-                    *current_agent.lock().map_err(|_| "Agent handle unavailable")? = Some(next.prepared.runtime.agent().clone());
-                    session = Some(next);
-                    Ok(native_id)
                 })();
                 let (status, reply) = match replacement {
                     Ok(id) => ("200 OK", serde_json::json!({"session":id})),
