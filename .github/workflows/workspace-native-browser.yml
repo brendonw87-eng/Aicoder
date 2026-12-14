@@ -1,0 +1,26 @@
+name: Native workspace browser verification
+on:
+  push:
+    branches: [verify/native-workspace]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build Rust test executable
+        run: |
+          cargo test --locked --bin goshcoder --no-run --message-format=json > /tmp/native-build.json
+          python -c 'import json; print(next(x["executable"] for x in map(json.loads,open("/tmp/native-build.json")) if x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="goshcoder"))' > /tmp/native-binary
+          echo "AICODER_NATIVE_TEST_BINARY=$(cat /tmp/native-binary)" >> "$GITHUB_ENV"
+      - name: Install browser
+        run: |
+          python -m pip install playwright==1.51.0
+          python -m playwright install --with-deps chromium
+      - name: Native browser regression
+        run: python tests/workspace_native_browser.py

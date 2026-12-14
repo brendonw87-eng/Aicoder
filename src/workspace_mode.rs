@@ -300,6 +300,21 @@ pub fn serve_local_chat(
     token: String,
     project_id: Option<String>,
 ) -> std::io::Result<()> {
+    serve_local_chat_with_factory(session, token, project_id, ChatSession::open)
+}
+
+fn serve_local_chat_with_factory(
+    session: ChatSession,
+    token: String,
+    project_id: Option<String>,
+    open_session: impl Fn(
+        &crate::catalog::Catalog,
+        std::path::PathBuf,
+        &str,
+        Option<String>,
+        Option<String>,
+    ) -> Result<ChatSession, String>,
+) -> std::io::Result<()> {
     use std::io::{BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::time::Duration;
@@ -515,7 +530,7 @@ pub fn serve_local_chat(
                         drop(previous);
                     }
                     let mut next =
-                        ChatSession::open(&catalog, dir, &model_ref, resume.clone(), Some(memory))?;
+                        open_session(&catalog, dir, &model_ref, resume.clone(), Some(memory))?;
                     let registration = (|| -> Result<String, String> {
                         let native_id = next
                             .prepared
@@ -1510,5 +1525,78 @@ mod tests {
             assert!(!mode.allows_external_provider("antigravity"));
             assert!(!mode.allows_external_provider("unknown"));
         }
+    }
+}
+
+#[cfg(test)]
+mod native_browser_fixture {
+    use super::*;
+    use std::sync::Arc;
+
+    // Only callable by the Rust test executable; never a production CLI mode.
+    fn fixture_session(
+        catalog: &crate::catalog::Catalog,
+        workdir: std::path::PathBuf,
+        reference: &str,
+        resume: Option<String>,
+        _memory: Option<String>,
+    ) -> Result<ChatSession, String> {
+        let mut config = chat_session_config(workdir, reference.to_owned())?;
+        config.session_ref = resume;
+        let root = crate::config::agent_dir();
+        config.agent_dir = Some(root.clone());
+        config.sessions_dir = Some(root.join("sessions"));
+        let responder: crate::agent::AssistantResponder = Arc::new(|_, context, options| {
+            assert!(context.tools.is_empty());
+            let answer = crate::llm::AssistantMessage {
+                content: vec![crate::llm::ContentBlock::text("Native fixture answer")],
+                api: "test".into(),
+                provider: "test".into(),
+                model: "test-model".into(),
+                stop_reason: "stop".into(),
+                timestamp: 1,
+                ..Default::default()
+            };
+            let listener = options.assistant_event_listener.expect("stream listener");
+            let partial = crate::llm::AssistantMessage {
+                stop_reason: crate::stream::STOP_PENDING.into(),
+                ..answer.clone()
+            };
+            listener(crate::stream::AssistantMessageEvent::start(Arc::new(partial)));
+            listener(crate::stream::AssistantMessageEvent {
+                event_type: crate::stream::EVENT_TEXT_DELTA.into(),
+                delta: "Native fixture answer".into(),
+                partial: Some(Arc::new(answer.clone())),
+                ..Default::default()
+            });
+            listener(crate::stream::AssistantMessageEvent::done(
+                crate::stream::STOP_STOP,
+                Arc::new(answer.clone()),
+            ));
+            Ok(answer)
+        });
+        let prepared = crate::runtime::prepare_session(catalog, config, Some(responder), vec![])
+            .map_err(|error| error.to_string())?;
+        assert!(prepared.runtime.agent().state().tools.is_empty());
+        Ok(ChatSession { prepared })
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture; launched and terminated by native browser harness"]
+    fn serve_native_browser_fixture() {
+        let root = crate::config::agent_dir();
+        assert_eq!(std::env::var_os("AICODER_NATIVE_FIXTURE_ROOT").map(std::path::PathBuf::from), Some(root.clone()));
+        assert!(root.is_dir());
+        let catalog = crate::catalog::Catalog::with_environment(
+            None,
+            Arc::new(|name| (name == "OPENAI_API_KEY").then(|| "fixture-only".to_owned())),
+        ).expect("fixture catalog");
+        let model = catalog.provider("openai")
+            .and_then(|p| p.models().last().map(|m| m.id.clone()))
+            .expect("fixture model");
+        let session = fixture_session(&catalog, root, &format!("openai/{model}"), None, None)
+            .expect("fixture session");
+        serve_local_chat_with_factory(session, "ab".repeat(32), None, fixture_session)
+            .expect("fixture server");
     }
 }
