@@ -314,6 +314,8 @@ pub fn serve_local_chat(
     let workdir = session.prepared.config.workdir.clone();
     let agent = std::sync::Arc::new(std::sync::Mutex::new(Some(session.prepared.runtime.agent().clone())));
     let current_agent = agent.clone();
+    let epoch = std::sync::Arc::new(std::sync::Mutex::new(uuid::Uuid::new_v4().to_string()));
+    let worker_epoch = epoch.clone();
     let projects_worker = projects.clone();
     let catalog = session.prepared.catalog.clone();
     let model_ref = session.prepared.config.model_ref.clone();
@@ -329,6 +331,7 @@ pub fn serve_local_chat(
                 let Ok(mut socket) = incoming else { continue };
                 if workers.len() >= 8 { continue; }
                 let agent = agent.clone();
+                let epoch = epoch.clone();
                 let active = active.clone();
                 let tx = tx.clone();
                 let token = token.clone();
@@ -386,6 +389,13 @@ pub fn serve_local_chat(
                         }
                     }
                     Ok(Some((route, _, _))) if route == "history" => {
+                        let Ok(slot) = active.lock() else { return };
+                        if slot.is_some() {
+                            let body = r#"{"error":"Session busy"}"#;
+                            let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            return;
+                        }
+                        let Ok(generation) = epoch.lock() else { return };
                         let Ok(handle) = agent.lock() else { return };
                         let Some(agent) = handle.as_ref() else {
                             let body = r#"{"error":"No active session"}"#;
@@ -397,7 +407,7 @@ pub fn serve_local_chat(
                             crate::llm::Message::Assistant(_) => Some(serde_json::json!({"role":"assistant","text":m.text_preview()})),
                             _ => None,
                         }).collect();
-                        serde_json::json!({"messages":messages})
+                        serde_json::json!({"messages":messages,"generation":generation.as_str()})
                     }
                     Ok(Some((route, body, _))) if route == "switch" => {
                         let Ok(mut slot) = active.lock() else { return };
@@ -411,11 +421,16 @@ pub fn serve_local_chat(
                     Ok(Some((route, prompt, turn))) if route == "chat" && !prompt.trim().is_empty() => {
                         let Ok(mut slot) = active.lock() else { return };
                         if slot.is_some() { serde_json::json!({"error":"Chat busy"}) }
-                        else {
+                        else if let Some((submitted_generation, prompt)) = prompt.split_once('\n') {
+                            if !epoch.lock().is_ok_and(|generation| generation.as_str() == submitted_generation) || prompt.trim().is_empty() {
+                                let body = r#"{"error":"Conversation changed; reload history"}"#;
+                                let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                                return;
+                            }
                             *slot = Some((turn.clone(), false));
-                            if tx.try_send((socket, prompt, turn, false)).is_err() { *slot = None; }
+                            if tx.try_send((socket, prompt.to_owned(), turn, false)).is_err() { *slot = None; }
                             return;
-                        }
+                        } else { serde_json::json!({"error":"Missing conversation generation"}) }
                     }
                     _ => serde_json::json!({"error":"Invalid or unauthorized request"}),
                 };
@@ -441,6 +456,7 @@ pub fn serve_local_chat(
                     let (dir, memory) = store.session_context(id, resume.as_deref()).map_err(|_| "Invalid project or conversation ownership")?;
                     // Withdraw the publicly reachable handle before closing the
                     // old runtime. Never restore that handle on failure.
+                    *worker_epoch.lock().map_err(|_| "Session generation unavailable")? = uuid::Uuid::new_v4().to_string();
                     *current_agent.lock().map_err(|_| "Agent handle unavailable")? = None;
                     if let Some(mut previous) = session.take() {
                         previous.prepared.runtime.close().map_err(|_| "Session close failed; restart workspace")?;
@@ -721,10 +737,11 @@ el("stop").addEventListener("click",async()=>{
  try{const r=await post("/cancel",turn+"\n");const result=await r.json();el("status").textContent=result.accepted?"Cancellation requested…":"No matching active turn.";}catch{el("status").textContent="Cancellation request failed.";}
 });
 let historyLoading=false;
+let conversationGeneration=null;
 async function restoreHistory(){
  if(!valid||historyLoading)return false;
- historyLoading=true;el("send").disabled=true;
- try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages))throw Error("history");for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
+ historyLoading=true;conversationGeneration=null;el("send").disabled=true;
+ try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages)||typeof data.generation!=="string")throw Error("history");conversationGeneration=data.generation;for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
  catch{el("status").textContent="History unavailable.";el("send").disabled=true;return false;}finally{historyLoading=false;}
  el("send").disabled=switching;return true;
 }
@@ -886,7 +903,7 @@ async function switchSession(project,session=null){
   await projects("list");
   el("switchStatus").textContent="Active conversation: "+activeSession;
  }catch{
-  activeProject=null;activeSession=null;
+  activeProject=null;activeSession=null;conversationGeneration=null;
   el("messages").replaceChildren();
   el("switchStatus").textContent="Switch failed. Open a conversation again before sending.";
  }finally{switching=false;el("send").disabled=!activeSession;}
@@ -952,7 +969,7 @@ async function projects(action="list",fields={}){
 el("createProject").addEventListener("click",()=>{const name=el("projectName").value.trim();if(name)projects("create",{name});});
 projects();
 el("form").addEventListener("submit",async e=>{
- e.preventDefault();if(!valid||switching||el("send").disabled)return;
+ e.preventDefault();if(!valid||switching||!conversationGeneration||el("send").disabled)return;
  const prompt=el("prompt").value.trim();if(!prompt)return;
  controller=new AbortController();
  turn=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
@@ -960,7 +977,7 @@ el("form").addEventListener("submit",async e=>{
  message("You",prompt);el("prompt").value="";
  const output=message("Aicoder","");
  try{
-  const r=await post("/chat",turn+"\n"+prompt,controller.signal);
+  const r=await post("/chat",turn+"\n"+conversationGeneration+"\n"+prompt,controller.signal);
   if(!r.ok||!r.body)throw Error("Request failed");
   await readEvents(r.body,delta=>{output.textContent+=delta;});
   el("status").textContent="Ready";
