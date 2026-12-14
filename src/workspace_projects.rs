@@ -2,7 +2,12 @@
 //! are append-only snapshots, so an interrupted write cannot replace a
 //! previously committed snapshot. Never put credentials in project memory.
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io::{self, Write}, path::{Path, PathBuf}};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 const MAX_MEMORY_BYTES: usize = 64 * 1024;
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
@@ -31,7 +36,9 @@ pub struct ProjectStore {
 
 struct RegistryLock(PathBuf);
 impl Drop for RegistryLock {
-    fn drop(&mut self) { let _ = fs::remove_dir(&self.0); }
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -58,7 +65,13 @@ impl ProjectStore {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Some(n) = name.strip_prefix("registry-").and_then(|v| v.strip_suffix(".json")).and_then(|v| v.parse::<u64>().ok()) else { continue };
+            let Some(n) = name
+                .strip_prefix("registry-")
+                .and_then(|v| v.strip_suffix(".json"))
+                .and_then(|v| v.parse::<u64>().ok())
+            else {
+                continue;
+            };
             if latest.as_ref().is_none_or(|(old, _)| n > *old) {
                 latest = Some((n, entry.path()));
             }
@@ -70,31 +83,50 @@ impl ProjectStore {
                 }
                 let data = fs::read(path)?;
                 let registry: Registry = serde_json::from_slice(&data).map_err(io::Error::other)?;
-                if registry.selected.as_ref().is_some_and(|id| !registry.projects.contains_key(id)) {
+                if registry
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| !registry.projects.contains_key(id))
+                {
                     return Err(invalid("Invalid selected project"));
                 }
                 (n, registry)
             }
             None => (0, Registry::default()),
         };
-        Ok(Self { root: root.to_path_buf(), generation, registry, _lock: guard })
+        Ok(Self {
+            root: root.to_path_buf(),
+            generation,
+            registry,
+            _lock: guard,
+        })
     }
 
     fn commit(&mut self, next: Registry) -> io::Result<()> {
-        let generation = self.generation.checked_add(1).ok_or_else(|| invalid("Registry generation exhausted"))?;
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("Registry generation exhausted"))?;
         let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
-        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES { return Err(invalid("Registry too large")); }
+        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+            return Err(invalid("Registry too large"));
+        }
         let temporary = self.root.join(format!("pending-{}", uuid::Uuid::new_v4()));
         let target = self.root.join(format!("registry-{generation}.json"));
         let result = (|| {
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
             fs::rename(&temporary, &target)?;
             Ok::<(), io::Error>(())
         })();
-        if result.is_err() { let _ = fs::remove_file(&temporary); }
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
         result?;
         self.registry = next;
         self.generation = generation;
@@ -112,9 +144,13 @@ impl ProjectStore {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Some(generation) = name.strip_prefix("registry-")
+            let Some(generation) = name
+                .strip_prefix("registry-")
                 .and_then(|v| v.strip_suffix(".json"))
-                .and_then(|v| v.parse::<u64>().ok()) else { continue };
+                .and_then(|v| v.parse::<u64>().ok())
+            else {
+                continue;
+            };
             if generation < self.generation && entry.file_type()?.is_file() {
                 fs::remove_file(entry.path())?;
                 removed += 1;
@@ -123,53 +159,91 @@ impl ProjectStore {
         Ok(removed)
     }
 
-    pub fn list(&self) -> impl Iterator<Item = &Project> { self.registry.projects.values() }
-    pub fn get(&self, id: &str) -> Option<&Project> { self.registry.projects.get(id) }
+    pub fn list(&self) -> impl Iterator<Item = &Project> {
+        self.registry.projects.values()
+    }
+    pub fn get(&self, id: &str) -> Option<&Project> {
+        self.registry.projects.get(id)
+    }
     pub fn selected(&self) -> Option<&Project> {
-        self.registry.selected.as_deref().and_then(|id| self.get(id))
+        self.registry
+            .selected
+            .as_deref()
+            .and_then(|id| self.get(id))
     }
 
     pub fn create(&mut self, name: &str, workdir: &Path) -> io::Result<String> {
         validate_label(name)?;
         let workdir = workdir.canonicalize()?;
-        if !workdir.is_dir() { return Err(invalid("Project directory required")); }
+        if !workdir.is_dir() {
+            return Err(invalid("Project directory required"));
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let mut next = self.registry.clone();
-        next.projects.insert(id.clone(), Project { id: id.clone(), name: name.into(), workdir, memories: BTreeMap::new(), conversations: BTreeMap::new() });
+        next.projects.insert(
+            id.clone(),
+            Project {
+                id: id.clone(),
+                name: name.into(),
+                workdir,
+                memories: BTreeMap::new(),
+                conversations: BTreeMap::new(),
+            },
+        );
         self.commit(next)?;
         Ok(id)
     }
 
     pub fn select(&mut self, id: &str) -> io::Result<()> {
         let mut next = self.registry.clone();
-        if !next.projects.contains_key(id) { return Err(invalid("Unknown project")); }
+        if !next.projects.contains_key(id) {
+            return Err(invalid("Unknown project"));
+        }
         next.selected = Some(id.into());
         self.commit(next)
     }
 
     pub fn rename(&mut self, id: &str, name: &str) -> io::Result<()> {
         validate_label(name)?;
-        self.edit(id, |project| { project.name = name.into(); Ok(()) })
+        self.edit(id, |project| {
+            project.name = name.into();
+            Ok(())
+        })
     }
 
     /// Removes registry metadata, never the user's working directory.
     pub fn delete(&mut self, id: &str) -> io::Result<()> {
         let mut next = self.registry.clone();
-        if next.projects.remove(id).is_none() { return Err(invalid("Unknown project")); }
-        if next.selected.as_deref() == Some(id) { next.selected = None; }
+        if next.projects.remove(id).is_none() {
+            return Err(invalid("Unknown project"));
+        }
+        if next.selected.as_deref() == Some(id) {
+            next.selected = None;
+        }
         self.commit(next)
     }
 
-    fn edit(&mut self, id: &str, change: impl FnOnce(&mut Project) -> io::Result<()>) -> io::Result<()> {
+    fn edit(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut Project) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut next = self.registry.clone();
-        let project = next.projects.get_mut(id).ok_or_else(|| invalid("Unknown project"))?;
+        let project = next
+            .projects
+            .get_mut(id)
+            .ok_or_else(|| invalid("Unknown project"))?;
         change(project)?;
         self.commit(next)
     }
 
     /// Resolve a project and validate that a requested conversation belongs
     /// to that project before any runtime session is opened.
-    pub fn session_context(&self, id: &str, session_id: Option<&str>) -> io::Result<(PathBuf, String)> {
+    pub fn session_context(
+        &self,
+        id: &str,
+        session_id: Option<&str>,
+    ) -> io::Result<(PathBuf, String)> {
         let project = self.get(id).ok_or_else(|| invalid("Unknown project"))?;
         if let Some(session_id) = session_id {
             if !project.conversations.contains_key(session_id) {
@@ -190,12 +264,20 @@ impl ProjectStore {
     }
     pub fn put_memory(&mut self, id: &str, key: &str, value: &str) -> io::Result<()> {
         validate_label(key)?;
-        if value.len() > MAX_MEMORY_BYTES { return Err(invalid("Memory too large")); }
-        self.edit(id, |project| { project.memories.insert(key.into(), value.into()); Ok(()) })
+        if value.len() > MAX_MEMORY_BYTES {
+            return Err(invalid("Memory too large"));
+        }
+        self.edit(id, |project| {
+            project.memories.insert(key.into(), value.into());
+            Ok(())
+        })
     }
     pub fn delete_memory(&mut self, id: &str, key: &str) -> io::Result<()> {
         self.edit(id, |project| {
-            project.memories.remove(key).ok_or_else(|| invalid("Unknown memory"))?;
+            project
+                .memories
+                .remove(key)
+                .ok_or_else(|| invalid("Unknown memory"))?;
             Ok(())
         })
     }
@@ -205,14 +287,25 @@ impl ProjectStore {
     pub fn link_conversation(&mut self, id: &str, session_id: &str, title: &str) -> io::Result<()> {
         validate_label(session_id)?;
         validate_label(title)?;
-        if self.list().any(|p| p.id != id && p.conversations.contains_key(session_id)) {
+        if self
+            .list()
+            .any(|p| p.id != id && p.conversations.contains_key(session_id))
+        {
             return Err(invalid("Conversation belongs to another project"));
         }
-        self.edit(id, |project| { project.conversations.insert(session_id.into(), title.into()); Ok(()) })
+        self.edit(id, |project| {
+            project
+                .conversations
+                .insert(session_id.into(), title.into());
+            Ok(())
+        })
     }
     pub fn unlink_conversation(&mut self, id: &str, session_id: &str) -> io::Result<()> {
         self.edit(id, |project| {
-            project.conversations.remove(session_id).ok_or_else(|| invalid("Unknown conversation"))?;
+            project
+                .conversations
+                .remove(session_id)
+                .ok_or_else(|| invalid("Unknown conversation"))?;
             Ok(())
         })
     }
@@ -230,15 +323,25 @@ mod tests {
         store.select(&a).unwrap();
         store.put_memory(&a, "goal", "alpha").unwrap();
         store.put_memory(&b, "goal", "beta").unwrap();
-        store.link_conversation(&a, "session-one", "First chat").unwrap();
+        store
+            .link_conversation(&a, "session-one", "First chat")
+            .unwrap();
         assert!(store.link_conversation(&b, "session-one", "Wrong").is_err());
         assert!(store.session_context(&b, Some("session-one")).is_err());
         assert!(store.session_context("missing", None).is_err());
         let (_, context) = store.session_context(&a, Some("session-one")).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&context).unwrap()["goal"], "alpha");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&context).unwrap()["goal"],
+            "alpha"
+        );
         let (_, other) = store.session_context(&b, None).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&other).unwrap()["goal"], "beta");
-        store.put_memory(&b, "oversized", &"x".repeat(16 * 1024)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&other).unwrap()["goal"],
+            "beta"
+        );
+        store
+            .put_memory(&b, "oversized", &"x".repeat(16 * 1024))
+            .unwrap();
         assert!(store.session_context(&b, None).is_err());
         store.delete_memory(&b, "oversized").unwrap();
         assert_eq!(store.memory(&a, "goal"), Some("alpha"));
