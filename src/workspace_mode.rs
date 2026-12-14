@@ -503,7 +503,16 @@ pub fn serve_local_chat(
                 }
             });
             drop(_startup_cancel);
-            let cancelled = active.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|(id, flag)| id == &turn && *flag));
+            // Linearize completion against cancellation before publishing the
+            // terminal event. A late cancellation must not acknowledge an
+            // already completed turn, and a new turn can queue immediately.
+            let cancelled = match active.lock() {
+                Ok(mut slot) => match slot.take() {
+                    Some((id, flag)) if id == turn => flag,
+                    other => { *slot = other; true }
+                },
+                Err(_) => true,
+            };
             let event = if result.is_ok() && !cancelled {
                 serde_json::json!({"type":"done"})
             } else {
@@ -513,7 +522,6 @@ pub fn serve_local_chat(
                 let _ = writeln!(stream, "{event}").and_then(|_| stream.flush());
             }
 
-            if let Ok(mut slot) = active.lock() { *slot = None; }
         }
     });
     Ok(())
