@@ -377,7 +377,15 @@ pub fn serve_local_chat(
                     Ok(Some((route, _, turn))) if route == "cancel" => {
                         let accepted = active.lock().is_ok_and(|mut slot| {
                             if let Some((id, cancelled)) = slot.as_mut() {
-                                if id == &turn { *cancelled = true; if let Ok(handle) = agent.lock() { if let Some(agent) = handle.as_ref() { agent.abort(); } } true } else { false }
+                                if id == &turn {
+                                    // Keep the turn gate held until abort returns, so a
+                                    // cancellation cannot spill over into the next turn.
+                                    // Do not hold the agent-handle mutex during abort.
+                                    *cancelled = true;
+                                    let target = agent.lock().ok().and_then(|handle| handle.as_ref().cloned());
+                                    if let Some(target) = target { target.abort(); }
+                                    true
+                                } else { false }
                             } else { false }
                         });
                         serde_json::json!({"accepted":accepted})
