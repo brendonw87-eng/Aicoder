@@ -241,7 +241,8 @@ impl ProjectStore {
                     .unwrap_or_default(),
             );
         }
-        next.retired_conversations.extend(project.conversation_modes);
+        next.retired_conversations
+            .extend(project.conversation_modes);
         if next.selected.as_deref() == Some(id) {
             next.selected = None;
         }
