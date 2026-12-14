@@ -290,6 +290,7 @@ pub fn local_request_allowed(
 pub fn serve_local_chat(
     mut session: ChatSession,
     token: String,
+    project_id: Option<String>,
 ) -> std::io::Result<()> {
     use std::io::{BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
@@ -302,6 +303,14 @@ pub fn serve_local_chat(
     println!("Open this private workspace URL in your local browser: http://127.0.0.1:{port}/#{token}");
     let project_root = crate::config::agent_dir().join("workspace-projects");
     let projects = std::sync::Arc::new(std::sync::Mutex::new(crate::workspace_projects::ProjectStore::open(&project_root)?));
+    if let Some(id) = project_id.as_deref() {
+        let session_id = session.prepared.runtime.id().ok_or_else(|| std::io::Error::other("Project session has no persistent ID"))?;
+        let mut store = projects.lock().map_err(|_| std::io::Error::other("Project registry unavailable"))?;
+        store.session_context(id, None)?;
+        if !store.get(id).is_some_and(|p| p.conversations.contains_key(&session_id)) {
+            store.link_conversation(id, &session_id, "Workspace chat")?;
+        }
+    }
     let workdir = session.prepared.config.workdir.clone();
     let agent = session.prepared.runtime.agent().clone();
     let active = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, bool)>));
@@ -481,6 +490,12 @@ fn project_request(store: &mut crate::workspace_projects::ProjectStore, workdir:
     let Ok(request) = serde_json::from_str::<Value>(body) else { return json!({"error":"Invalid project request"}); };
     let field = |name: &str| request.get(name).and_then(Value::as_str).unwrap_or("");
     let id = field("id");
+    if field("action") == "list_conversations" {
+        return match store.get(id) {
+            Some(project) => json!({"id":project.id,"conversations":project.conversations}),
+            None => json!({"error":"Unknown project"}),
+        };
+    }
     if field("action") == "get_memory" {
         return match store.get(id) {
             Some(project) => json!({"id":project.id,"memories":project.memories}),
@@ -509,7 +524,7 @@ const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 <title>Aicoder local Chat</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 </style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
-<aside aria-label="Project registry"><h2>Projects</h2><small>Metadata only: selection does not change this active chat.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
+<aside aria-label="Project registry"><h2>Projects</h2><small>Metadata only: selection does not change this active chat.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><small>Restart the workspace with the owning project and session ID to resume a conversation.</small><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
 <form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop generation</button></form>
 <script>
 "use strict";
@@ -601,6 +616,17 @@ async function projects(action="list",fields={}){
   }
   el("projectStatus").textContent="Registry updated";
   await loadMemories(data.selected);
+  const conversations=el("conversationList");conversations.replaceChildren();
+  if(data.selected){
+   const selected=data.selected;
+   const response=await post("/projects",JSON.stringify({action:"list_conversations",id:selected}));
+   const payload=await response.json();
+   if(response.ok&&payload.id===selected&&memoryProject===selected&&payload.conversations){
+    for(const [id,title] of Object.entries(payload.conversations)){
+     const line=document.createElement("p");line.textContent=title+" — "+id;conversations.append(line);
+    }
+   }
+  }
  }catch{el("projectStatus").textContent="Project operation failed";}
 }
 el("createProject").addEventListener("click",()=>{const name=el("projectName").value.trim();if(name)projects("create",{name});});
@@ -673,7 +699,7 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let catalog = crate::catalog::Catalog::with_default_credentials()?;
     let session = ChatSession::open(&catalog, workdir, &args[1], resume, memory)?;
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    serve_local_chat(session, token)?;
+    serve_local_chat(session, token, project)?;
     Ok(())
 }
 
