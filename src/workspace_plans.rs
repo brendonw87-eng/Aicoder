@@ -358,15 +358,13 @@ impl PlanStore {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
-            if let Some(name) = name.to_str() {
-                if let Some(n) = name
+            if let Some(name) = name.to_str()
+                && let Some(n) = name
                     .strip_suffix(".json")
                     .and_then(|s| s.parse::<u64>().ok())
-                {
-                    if name == format!("{n:020}.json") {
-                        latest = latest.max(n);
-                    }
-                }
+                && name == format!("{n:020}.json")
+            {
+                latest = latest.max(n);
             }
         }
         if latest == 0 {
