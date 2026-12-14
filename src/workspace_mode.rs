@@ -422,7 +422,7 @@ pub fn serve_local_chat(
                         let Ok(mut slot) = active.lock() else { return };
                         if slot.is_some() { serde_json::json!({"error":"Chat busy"}) }
                         else if let Some((submitted_generation, prompt)) = prompt.split_once('\n') {
-                            if !epoch.lock().is_ok_and(|generation| generation.as_str() == submitted_generation) || prompt.trim().is_empty() {
+                            if !session_generation_matches(&epoch, submitted_generation) || prompt.trim().is_empty() {
                                 let body = r#"{"error":"Conversation changed; reload history"}"#;
                                 let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                                 return;
@@ -535,6 +535,35 @@ pub fn serve_local_chat(
         }
     });
     Ok(())
+}
+
+/// Called under the active-turn gate, before accepting a chat submission.
+fn session_generation_matches(epoch: &std::sync::Mutex<String>, submitted: &str) -> bool {
+    !submitted.is_empty() && epoch.lock().is_ok_and(|generation| generation.as_str() == submitted)
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::session_generation_matches;
+    use std::sync::Mutex;
+    #[test]
+    fn stale_generation_rejected_after_replacement() {
+        let epoch = Mutex::new("old".to_owned());
+        assert!(session_generation_matches(&epoch, "old"));
+        *epoch.lock().unwrap() = "new".to_owned();
+        assert!(!session_generation_matches(&epoch, "old"));
+        assert!(session_generation_matches(&epoch, "new"));
+        assert!(!session_generation_matches(&epoch, ""));
+    }
+    #[test]
+    fn poisoned_generation_fails_closed() {
+        let epoch = Mutex::new("old".to_owned());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = epoch.lock().unwrap();
+            panic!("simulate interrupted generation update");
+        });
+        assert!(!session_generation_matches(&epoch, "old"));
+    }
 }
 
 /// Atomically retire only the matching turn. Missing or poisoned state fails closed.
