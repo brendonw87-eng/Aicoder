@@ -300,7 +300,11 @@ impl ProjectStore {
         if !project.conversations.contains_key(session_id) {
             return Err(invalid("Conversation does not belong to this project"));
         }
-        Ok(project.conversation_modes.get(session_id).copied().unwrap_or_default())
+        Ok(project
+            .conversation_modes
+            .get(session_id)
+            .copied()
+            .unwrap_or_default())
     }
 
     pub fn link_conversation(&mut self, id: &str, session_id: &str, title: &str) -> io::Result<()> {
@@ -316,16 +320,22 @@ impl ProjectStore {
     ) -> io::Result<()> {
         validate_label(session_id)?;
         validate_label(title)?;
-        if self
-            .list()
-            .any(|p| p.id != id && (p.conversations.contains_key(session_id) || p.conversation_modes.contains_key(session_id)))
-        {
+        if self.list().any(|p| {
+            p.id != id
+                && (p.conversations.contains_key(session_id)
+                    || p.conversation_modes.contains_key(session_id))
+        }) {
             return Err(invalid("Conversation belongs to another project"));
         }
         self.edit(id, |project| {
             if (project.conversations.contains_key(session_id)
                 || project.conversation_modes.contains_key(session_id))
-                && project.conversation_modes.get(session_id).copied().unwrap_or_default() != mode
+                && project
+                    .conversation_modes
+                    .get(session_id)
+                    .copied()
+                    .unwrap_or_default()
+                    != mode
             {
                 return Err(invalid("Conversation mode is immutable"));
             }
@@ -338,7 +348,10 @@ impl ProjectStore {
     }
     pub fn unlink_conversation(&mut self, id: &str, session_id: &str) -> io::Result<()> {
         self.edit(id, |project| {
-            project.conversation_modes.entry(session_id.into()).or_default();
+            project
+                .conversation_modes
+                .entry(session_id.into())
+                .or_default();
             project
                 .conversations
                 .remove(session_id)
@@ -357,12 +370,17 @@ mod tests {
         let mut store = ProjectStore::open(&root).unwrap();
         let a = store.create("A", &root).unwrap();
         let b = store.create("B", &root).unwrap();
-        store.link_conversation_mode(&a, "plan", "Plan", ConversationMode::Plan).unwrap();
+        store
+            .link_conversation_mode(&a, "plan", "Plan", ConversationMode::Plan)
+            .unwrap();
         assert!(store.link_conversation(&a, "plan", "Chat").is_err());
         assert!(store.conversation_mode(&b, "plan").is_err());
         drop(store);
         let mut store = ProjectStore::open(&root).unwrap();
-        assert_eq!(store.conversation_mode(&a, "plan").unwrap(), ConversationMode::Plan);
+        assert_eq!(
+            store.conversation_mode(&a, "plan").unwrap(),
+            ConversationMode::Plan
+        );
         store.unlink_conversation(&a, "plan").unwrap();
         assert!(store.link_conversation(&a, "plan", "Chat").is_err());
         assert!(store.link_conversation(&b, "plan", "Chat").is_err());
@@ -375,10 +393,21 @@ mod tests {
         let root = std::env::temp_dir().join(format!("aicoder-legacy-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let data = serde_json::json!({"selected":"a","projects":{"a":{"id":"a","name":"A","workdir":root,"memories":{},"conversations":{"old":"Legacy"}}}});
-        fs::write(root.join("registry-1.json"), serde_json::to_vec(&data).unwrap()).unwrap();
+        fs::write(
+            root.join("registry-1.json"),
+            serde_json::to_vec(&data).unwrap(),
+        )
+        .unwrap();
         let mut store = ProjectStore::open(&root).unwrap();
-        assert_eq!(store.conversation_mode("a", "old").unwrap(), ConversationMode::Chat);
-        assert!(store.link_conversation_mode("a", "old", "Plan", ConversationMode::Plan).is_err());
+        assert_eq!(
+            store.conversation_mode("a", "old").unwrap(),
+            ConversationMode::Chat
+        );
+        assert!(
+            store
+                .link_conversation_mode("a", "old", "Plan", ConversationMode::Plan)
+                .is_err()
+        );
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

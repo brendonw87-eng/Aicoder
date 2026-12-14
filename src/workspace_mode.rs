@@ -623,7 +623,8 @@ fn serve_local_chat_with_factory(
                         .session_context(id, resume.as_deref())
                         .map_err(|_| "Invalid project or conversation ownership")?;
                     let mode = if let Some(session_id) = resume.as_deref() {
-                        let stored = store.conversation_mode(id, session_id)
+                        let stored = store
+                            .conversation_mode(id, session_id)
                             .map_err(|_| "Conversation mode unavailable")?;
                         let stored = match stored {
                             ConversationMode::Chat => WorkspaceMode::Chat,
@@ -685,7 +686,11 @@ fn serve_local_chat_with_factory(
                                     } else {
                                         "Workspace chat"
                                     },
-                                    if mode == WorkspaceMode::Plan { ConversationMode::Plan } else { ConversationMode::Chat },
+                                    if mode == WorkspaceMode::Plan {
+                                        ConversationMode::Plan
+                                    } else {
+                                        ConversationMode::Chat
+                                    },
                                 )
                                 .map_err(|_| "Conversation registration failed")?;
                         }
@@ -707,7 +712,10 @@ fn serve_local_chat_with_factory(
                     }
                 })();
                 let (status, reply) = match replacement {
-                    Ok((id, mode)) => ("200 OK", serde_json::json!({"session":id,"mode":if mode == WorkspaceMode::Plan {"plan"} else {"chat"}})),
+                    Ok((id, mode)) => (
+                        "200 OK",
+                        serde_json::json!({"session":id,"mode":if mode == WorkspaceMode::Plan {"plan"} else {"chat"}}),
+                    ),
                     Err(error) => ("409 Conflict", serde_json::json!({"error":error})),
                 };
                 finish_active_turn(active, &turn);
@@ -1502,7 +1510,11 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
         let registry = crate::workspace_projects::ProjectStore::open(&root)?;
         let (dir, memory) = registry.session_context(id, resume.as_deref())?;
         let mode = match resume.as_deref() {
-            Some(session_id) if registry.conversation_mode(id, session_id)? == ConversationMode::Plan => WorkspaceMode::Plan,
+            Some(session_id)
+                if registry.conversation_mode(id, session_id)? == ConversationMode::Plan =>
+            {
+                WorkspaceMode::Plan
+            }
             _ => WorkspaceMode::Chat,
         };
         (dir, Some(memory), mode)
@@ -1661,7 +1673,8 @@ mod tests {
 
     #[test]
     fn plan_read_tools_reject_outside_paths() {
-        let root = std::env::temp_dir().join(format!("aicoder-containment-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("aicoder-containment-{}", uuid::Uuid::new_v4()));
         let inside = root.join("inside");
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::write(root.join("outside.txt"), "outside").unwrap();
@@ -1672,7 +1685,17 @@ mod tests {
                 ("path".into(), serde_json::json!("../outside.txt")),
                 ("pattern".into(), serde_json::json!("outside")),
             ]);
-            assert!((tool.execute)(crate::agent::CancellationToken::new(), "test".into(), args, std::sync::Arc::new(|_| {})).is_err(), "{}", tool.name);
+            assert!(
+                (tool.execute)(
+                    crate::agent::CancellationToken::new(),
+                    "test".into(),
+                    args,
+                    std::sync::Arc::new(|_| {})
+                )
+                .is_err(),
+                "{}",
+                tool.name
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }
