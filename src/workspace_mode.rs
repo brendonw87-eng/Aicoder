@@ -1700,6 +1700,64 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn plan_read_tools_reject_windows_links_and_junctions() {
+        let root = std::env::temp_dir().join(format!("aicoder-links-{}", uuid::Uuid::new_v4()));
+        let inside = root.join("inside");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside sentinel").unwrap();
+        let link = inside.join("escape_link");
+        let junction = inside.join("escape_junction");
+        std::os::windows::fs::symlink_dir(&outside, &link)
+            .expect("Windows runner must support directory symbolic links");
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .output()
+            .expect("Windows junction fixture creation must run");
+        assert!(
+            output.status.success(),
+            "junction fixture creation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for name in ["escape_link", "escape_junction"] {
+            for tool in restricted_plan_tools(&inside).unwrap() {
+                let path = if tool.name == "read" {
+                    format!("{name}/secret.txt")
+                } else {
+                    name.to_owned()
+                };
+                let args = std::collections::BTreeMap::from([
+                    ("path".into(), serde_json::json!(path)),
+                    ("pattern".into(), serde_json::json!("secret")),
+                ]);
+                assert!(
+                    (tool.execute)(
+                        crate::agent::CancellationToken::new(),
+                        "test".into(),
+                        args,
+                        std::sync::Arc::new(|_| {})
+                    )
+                    .is_err(),
+                    "{} accepted {}",
+                    tool.name,
+                    name
+                );
+            }
+        }
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir(&junction).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "outside sentinel"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn plan_read_tools_reject_symlink_escape() {
