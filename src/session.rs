@@ -2355,6 +2355,21 @@ mod tests {
     }
 
     #[test]
+    fn closing_runtime_twice_is_safe_and_withdraws_recording_identity() {
+        let root = temp_root("repeat-close");
+        let cwd = root.join("workspace");
+        let mut runtime = SessionRuntime::open(options(&root, &cwd)).expect("open");
+        assert!(runtime.id().is_some());
+        runtime.agent().prompt("retain conversation").expect("prompt");
+        runtime.close().expect("first close");
+        assert!(runtime.id().is_none());
+        runtime.close().expect("second close");
+        assert!(runtime.id().is_none());
+        drop(runtime);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_clone_keeps_the_model_thinking_level_and_name_of_its_source() {
         let root = temp_root("clone-keeps");
         let cwd = root.join("workspace");
