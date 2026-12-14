@@ -301,14 +301,24 @@ pub fn serve_local_chat(
     let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String)>(1);
     std::thread::scope(|scope| {
         scope.spawn(move || {
+            let mut workers = Vec::<std::thread::JoinHandle<()>>::new();
             for incoming in listener.incoming() {
+                workers.retain(|worker| !worker.is_finished());
                 let Ok(mut socket) = incoming else { continue };
+                if workers.len() >= 8 { continue; }
+                let agent = agent.clone();
+                let active = active.clone();
+                let tx = tx.clone();
+                let token = token.clone();
+                workers.push(std::thread::spawn(move || {
                 if socket.set_read_timeout(Some(Duration::from_secs(5))).is_err()
-                    || socket.set_write_timeout(Some(Duration::from_secs(5))).is_err() { continue; }
+                    || socket.set_write_timeout(Some(Duration::from_secs(5))).is_err() { return; }
                 let request = (|| -> std::io::Result<Option<(String, String, String)>> {
                     let mut reader = BufReader::new(&mut socket);
                     let mut header = Vec::new();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
                     loop {
+                        if std::time::Instant::now() >= deadline { return Ok(None); }
                         let mut byte = [0u8; 1];
                         reader.read_exact(&mut byte)?;
                         header.push(byte[0]);
@@ -325,7 +335,10 @@ pub fn serve_local_chat(
                     let normalized = header.replacen("POST /cancel HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /history HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1);
                     let Some(length) = chat_request_length(&normalized, port, &token) else { return Ok(None) };
                     let mut body = vec![0; length];
-                    reader.read_exact(&mut body)?;
+                    for chunk in body.chunks_mut(1024) {
+                        if std::time::Instant::now() >= deadline { return Ok(None); }
+                        reader.read_exact(chunk)?;
+                    }
                     let Ok(body) = String::from_utf8(body) else { return Ok(None) };
                     if route == "history" { return Ok(Some((route.into(), body, String::new()))); }
                     let Some((turn, prompt)) = body.split_once('\n') else { return Ok(None) };
@@ -333,7 +346,7 @@ pub fn serve_local_chat(
                     Ok(Some((route.into(), prompt.into(), turn.into())))
                 })();
                 let reply = match request {
-                    Ok(Some((route, _, _))) if route == "page" => continue,
+                    Ok(Some((route, _, _))) if route == "page" => return,
                     Ok(Some((route, _, turn))) if route == "cancel" => {
                         let accepted = active.lock().is_ok_and(|mut slot| {
                             if let Some((id, cancelled)) = slot.as_mut() {
@@ -351,12 +364,12 @@ pub fn serve_local_chat(
                         serde_json::json!({"messages":messages})
                     }
                     Ok(Some((route, prompt, turn))) if route == "chat" && !prompt.trim().is_empty() => {
-                        let Ok(mut slot) = active.lock() else { continue };
+                        let Ok(mut slot) = active.lock() else { return };
                         if slot.is_some() { serde_json::json!({"error":"Chat busy"}) }
                         else {
                             *slot = Some((turn.clone(), false));
-                            if tx.send((socket, prompt, turn)).is_err() { *slot = None; }
-                            continue;
+                            if tx.try_send((socket, prompt, turn)).is_err() { *slot = None; }
+                            return;
                         }
                     }
                     _ => serde_json::json!({"error":"Invalid or unauthorized request"}),
@@ -364,7 +377,9 @@ pub fn serve_local_chat(
                 let body = reply.to_string();
                 let status = if reply.get("error").is_some() { "400 Bad Request" } else { "200 OK" };
                 let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
+                }));
             }
+            for worker in workers { let _ = worker.join(); }
         });
         for (mut socket, prompt, turn) in rx {
             let active = &active_worker;
