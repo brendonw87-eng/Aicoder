@@ -449,10 +449,12 @@ pub fn serve_local_chat(
             }
             for worker in workers { let _ = worker.join(); }
         });
+        let mut teardown_failed = false;
         for (mut socket, prompt, turn, switching) in rx {
             let active = &active_worker;
             if switching {
                 let replacement = (|| -> Result<String, String> {
+                    if teardown_failed { return Err("Session close failed; restart workspace".into()); }
                     let request: serde_json::Value = serde_json::from_str(&prompt).map_err(|_| "Invalid switch request")?;
                     let id = request.get("project").and_then(|v| v.as_str()).ok_or("Project required")?;
                     let resume = match request.get("session") {
@@ -467,7 +469,10 @@ pub fn serve_local_chat(
                     *worker_epoch.lock().map_err(|_| "Session generation unavailable")? = uuid::Uuid::new_v4().to_string();
                     *current_agent.lock().map_err(|_| "Agent handle unavailable")? = None;
                     if let Some(mut previous) = session.take() {
-                        previous.prepared.runtime.close().map_err(|_| "Session close failed; restart workspace")?;
+                        if previous.prepared.runtime.close().is_err() {
+                            teardown_failed = true;
+                            return Err("Session close failed; restart workspace".into());
+                        }
                         drop(previous);
                     }
                     let next = ChatSession::open(&catalog, dir, &model_ref, resume.clone(), Some(memory))?;
@@ -969,6 +974,8 @@ let activeProject=null,activeSession=null,switching=false;
 void restoreHistory();
 async function switchSession(project,session=null){
  if(!valid||!project||controller||switching||historyLoading)return;
+ if(el("prompt").value.trim()&&!confirm("Discard the unsent draft before switching conversations?"))return;
+ el("prompt").value="";
  switching=true;el("send").disabled=true;el("switchStatus").textContent="Switching conversation…";
  try{
   const r=await post("/switch",JSON.stringify({project,session}));const data=await r.json();
