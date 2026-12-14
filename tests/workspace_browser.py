@@ -157,12 +157,14 @@ class BrowserTests(unittest.TestCase):
         expect(self.page.locator('#projects')).to_contain_text('✓ Beta')
         expect(self.page.locator('#memoryStatus')).to_have_text('Loaded')
         self.page.locator('#newConversation').click()
-        expect(self.page.locator('#switchStatus')).to_have_text('Active conversation: new-session')
+        expect(self.page.locator('#switchStatus')).to_have_text('Active conversation: new-session (chat)')
         expect(self.page.locator('#messages article')).to_have_text('You: History new-session')
         self.page.locator('#prompt').fill('Fixture prompt')
         self.page.locator('#send').click()
         expect(self.page.locator('#messages article').last).to_have_text('Aicoder: Hello 🌏 world')
         expect(self.page.locator('#send')).to_be_enabled()
+        switches = [json.loads(b) for p,_,b in self.fixture.requests if p=='/switch']
+        self.assertEqual(switches[-1], {'project':'beta','session':None,'mode':'chat'})
         chat = [b for p,_,b in self.fixture.requests if p=='/chat']
         self.assertEqual(chat[0].split('\n',2)[1:],['generation-2','Fixture prompt'])
     def test_conflict_disables_chat(self):
