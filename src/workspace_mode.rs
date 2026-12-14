@@ -79,9 +79,114 @@ pub fn chat_session_config(
     })
 }
 
+/// Identifies a submitted turn independently of provider retries. A stale
+/// completion or cancellation must never affect a newer turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TurnId(u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TurnPhase {
+    Idle,
+    Running(TurnId),
+    Cancelling(TurnId),
+}
+
+/// Frontend-owned state machine. Callers must serialize access to this state
+/// and the actual agent dispatch; cancellation is a request, not completion.
+#[derive(Debug)]
+pub struct TurnGate {
+    next: u64,
+    phase: TurnPhase,
+}
+
+impl Default for TurnGate {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            phase: TurnPhase::Idle,
+        }
+    }
+}
+
+impl TurnGate {
+    pub fn phase(&self) -> TurnPhase {
+        self.phase
+    }
+
+    pub fn begin(&mut self) -> Result<TurnId, &'static str> {
+        if self.phase != TurnPhase::Idle {
+            return Err("A turn is already active");
+        }
+        self.next = self.next.checked_add(1).ok_or("Turn ID exhausted")?;
+        let id = TurnId(self.next);
+        self.phase = TurnPhase::Running(id);
+        Ok(id)
+    }
+
+    pub fn request_cancel(&mut self, id: TurnId) -> bool {
+        if self.phase != TurnPhase::Running(id) {
+            return false;
+        }
+        self.phase = TurnPhase::Cancelling(id);
+        true
+    }
+
+    /// Release only after the whole turn, including retry/backoff, settles.
+    pub fn finish(&mut self, id: TurnId) -> bool {
+        if self.phase != TurnPhase::Running(id) && self.phase != TurnPhase::Cancelling(id) {
+            return false;
+        }
+        self.phase = TurnPhase::Idle;
+        true
+    }
+}
+
+/// A minimal display projection; never expose tool arguments, reasoning or
+/// credentials as part of the normal streaming text channel.
+pub fn visible_text_delta(event: &crate::stream::AssistantMessageEvent) -> Option<&str> {
+    (event.event_type == crate::stream::EVENT_TEXT_DELTA).then_some(event.delta.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_keeps_turn_slot_until_matching_completion() {
+        let mut gate = TurnGate::default();
+        let first = gate.begin().expect("first turn");
+        assert!(gate.begin().is_err());
+        assert!(gate.request_cancel(first));
+        assert_eq!(gate.phase(), TurnPhase::Cancelling(first));
+        assert!(!gate.request_cancel(first));
+        assert!(gate.begin().is_err());
+        assert!(gate.finish(first));
+        let second = gate.begin().expect("next turn");
+        assert_ne!(first, second);
+        assert!(!gate.finish(first));
+        assert!(!gate.request_cancel(first));
+        assert_eq!(gate.phase(), TurnPhase::Running(second));
+        assert!(gate.finish(second));
+        assert_eq!(gate.phase(), TurnPhase::Idle);
+    }
+
+    #[test]
+    fn only_text_deltas_are_projected_to_chat() {
+        for kind in [
+            crate::stream::EVENT_THINKING_DELTA,
+            crate::stream::EVENT_TOOLCALL_DELTA,
+            crate::stream::EVENT_ERROR,
+            crate::stream::EVENT_TEXT_END,
+        ] {
+            let mut event = crate::stream::AssistantMessageEvent::new(kind);
+            event.delta = "not chat text".into();
+            assert_eq!(visible_text_delta(&event), None);
+        }
+        let mut event =
+            crate::stream::AssistantMessageEvent::new(crate::stream::EVENT_TEXT_DELTA);
+        event.delta = "hello".into();
+        assert_eq!(visible_text_delta(&event), Some("hello"));
+    }
 
     #[test]
     fn chat_config_rejects_implicit_model_and_disables_automation() {
