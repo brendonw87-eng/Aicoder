@@ -428,7 +428,11 @@ pub fn serve_local_chat(
                 let replacement = (|| -> Result<String, String> {
                     let request: serde_json::Value = serde_json::from_str(&prompt).map_err(|_| "Invalid switch request")?;
                     let id = request.get("project").and_then(|v| v.as_str()).ok_or("Project required")?;
-                    let resume = request.get("session").and_then(|v| v.as_str()).map(str::to_owned);
+                    let resume = match request.get("session") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(serde_json::Value::String(id)) if !id.is_empty() => Some(id.clone()),
+                        _ => return Err("Invalid session identity".into()),
+                    };
                     let mut store = projects_worker.lock().map_err(|_| "Project registry unavailable")?;
                     let (dir, memory) = store.session_context(id, resume.as_deref()).map_err(|_| "Invalid project or conversation ownership")?;
                     // Withdraw the publicly reachable handle before closing the
@@ -455,9 +459,9 @@ pub fn serve_local_chat(
                     Ok(id) => ("200 OK", serde_json::json!({"session":id})),
                     Err(error) => ("409 Conflict", serde_json::json!({"error":error})),
                 };
+                if let Ok(mut slot) = active.lock() { *slot = None; }
                 let reply = reply.to_string();
                 let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{reply}", reply.len());
-                if let Ok(mut slot) = active.lock() { *slot = None; }
                 continue;
             }
             let Some(session) = session.as_mut() else {
@@ -666,9 +670,9 @@ async function restoreHistory(){
  if(!valid)return;
  el("send").disabled=true;
  try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages))throw Error("history");for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
- catch{el("status").textContent="History unavailable.";}finally{el("send").disabled=switching;}
+ catch{el("status").textContent="History unavailable.";return false;}finally{el("send").disabled=switching;}
+ return true;
 }
-restoreHistory();
 let memoryProject=null,memoryEpoch=0;
 let selectedPlan=null,planEpoch=0,planBusy=false;
 function planInput(value){const i=document.createElement("input");i.value=value;i.maxLength=256;return i;}
@@ -814,6 +818,7 @@ el("exportHandover").onclick=async()=>{
  }catch{if(epoch===planEpoch)el("planStatus").textContent="Handover refused: select the current approved revision.";}
 };
 let activeProject=null,activeSession=null,switching=false;
+void restoreHistory();
 async function switchSession(project,session=null){
  if(!valid||!project||controller||switching)return;
  switching=true;el("send").disabled=true;el("switchStatus").textContent="Switching conversation…";
@@ -822,7 +827,7 @@ async function switchSession(project,session=null){
   if(!r.ok||typeof data.session!=="string")throw Error("Session switch failed");
   activeProject=project;activeSession=data.session;
   el("messages").replaceChildren();
-  await restoreHistory();
+  if(!await restoreHistory())throw Error("History unavailable");
   await projects("list");
   el("switchStatus").textContent="Active conversation: "+activeSession;
  }catch{
