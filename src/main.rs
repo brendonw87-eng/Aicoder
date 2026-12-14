@@ -56,7 +56,6 @@ pub mod ralph_cli;
 pub mod ralph_runtime;
 pub mod resources;
 pub mod runtime;
-pub mod workspace_mode;
 pub mod session;
 pub mod session_picker;
 pub mod sessionlog;
@@ -69,6 +68,7 @@ mod tui_login;
 pub mod turns;
 mod ui;
 pub mod webaccess;
+pub mod workspace_mode;
 
 use std::{
     collections::BTreeSet,
@@ -606,6 +606,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("mcp") => mcp_config::command(&args[1..]),
         Some("ralph") => ralph_cli::command(&args[1..]),
         Some("auto") => auto_command(&args[1..]),
+        Some("workspace") => workspace_mode::launch_workspace(&args[1..]),
         Some("chat") => run_interactive(&args[1..]),
         None => run_interactive(&[]),
         Some(argument) if argument.starts_with('-') => run_interactive(&args),
