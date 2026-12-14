@@ -1059,7 +1059,7 @@ el("form").addEventListener("submit",async e=>{
   await readEvents(r.body,delta=>{output.textContent+=delta;});
   el("status").textContent="Ready";
  }catch{
-  el("status").textContent=controller.signal.aborted?"Display stopped; server cancellation is best effort.":"Request failed or response was incomplete.";
+  el("status").textContent=!conversationGeneration?"Conversation changed; reopen it before sending.":controller.signal.aborted?"Display stopped; server cancellation is best effort.":"Request failed or response was incomplete.";
  }finally{controller=null;turn=null;el("send").disabled=switching||!conversationGeneration;el("stop").disabled=true;}
 });
 </script></body></html>"#;
