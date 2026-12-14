@@ -548,6 +548,30 @@ fn project_request(store: &mut crate::workspace_projects::ProjectStore, workdir:
     let Ok(request) = serde_json::from_str::<Value>(body) else { return json!({"error":"Invalid project request"}); };
     let field = |name: &str| request.get(name).and_then(Value::as_str).unwrap_or("");
     let id = field("id");
+    if field("action").starts_with("plan_") {
+        if store.get(id).is_none() { return json!({"error":"Unknown project"}); }
+        use crate::workspace_plans::{PlanStore, Approval, Milestone};
+        let result = (|| -> std::io::Result<Value> {
+            let plans = PlanStore::open(&crate::config::agent_dir().join("workspace-plans"))?;
+            let plan_id = field("plan_id");
+            let revision = || request.get("revision").and_then(Value::as_u64).ok_or_else(|| std::io::Error::other("Revision required"));
+            match field("action") {
+                "plan_list" => Ok(json!({"plans":plans.list(id)?})),
+                "plan_history" => Ok(json!({"history":plans.history(id, plan_id)?})),
+                "plan_create" => Ok(json!({"plan":plans.create(id, field("title"), field("description"))?})),
+                "plan_revise" => {
+                    let milestones: Vec<Milestone> = serde_json::from_value(request.get("milestones").cloned().unwrap_or(Value::Null)).map_err(std::io::Error::other)?;
+                    Ok(json!({"plan":plans.revise(id, plan_id, revision()?, field("title").into(), field("description").into(), milestones)?}))
+                }
+                "plan_approve" | "plan_reject" => {
+                    let approval = if field("action") == "plan_approve" { Approval::Approved } else { Approval::Rejected };
+                    Ok(json!({"plan":plans.decide(id, plan_id, revision()?, approval)?}))
+                }
+                _ => Err(std::io::Error::other("Unknown plan action")),
+            }
+        })();
+        return result.unwrap_or_else(|_| json!({"error":"Plan operation rejected"}));
+    }
     if field("action") == "list_conversations" {
         return match store.get(id) {
             Some(project) => json!({"id":project.id,"conversations":project.conversations}),
@@ -582,7 +606,7 @@ const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 <title>Aicoder local Chat</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 </style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
-<aside aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
+<aside aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p><h3>Development plans</h3><div id="planList"></div><label for="planTitle">Plan title</label><input id="planTitle" maxlength="256"><label for="planDescription">Scope and approach</label><textarea id="planDescription"></textarea><div id="planMilestones"></div><button type="button" id="addMilestone">Add milestone</button><button type="button" id="newPlan">New draft</button><button type="button" id="savePlan">Save revision</button><button type="button" id="approvePlan">Approve saved revision</button><button type="button" id="rejectPlan">Reject saved revision</button><button type="button" id="planHistory">History</button><div id="planRevisions"></div><p id="planStatus" role="status"></p><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
 <form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop generation</button></form>
 <script>
 "use strict";
@@ -631,6 +655,52 @@ async function restoreHistory(){
 }
 restoreHistory();
 let memoryProject=null,memoryEpoch=0;
+let selectedPlan=null,planEpoch=0,planBusy=false;
+function planInput(value){const i=document.createElement("input");i.value=value;i.maxLength=256;return i;}
+function addMilestone(m={title:"",tasks:[]}){
+ const section=document.createElement("section"),title=planInput(m.title),tasks=document.createElement("div"),add=document.createElement("button"),remove=document.createElement("button");
+ title.placeholder="Milestone title";title.setAttribute("aria-label","Milestone title");add.type=remove.type="button";add.textContent="Add task";remove.textContent="Remove milestone";
+ function task(t={title:"",done:false}){
+  const row=document.createElement("div"),name=planInput(t.title),check=document.createElement("input"),del=document.createElement("button");
+  name.placeholder="Task title";check.type="checkbox";check.checked=t.done;check.setAttribute("aria-label","Task completed");del.type="button";del.textContent="Remove task";del.onclick=()=>row.remove();row.append(name,check,del);tasks.append(row);
+ }
+ add.onclick=()=>task();remove.onclick=()=>section.remove();section.append(title,tasks,add,remove);el("planMilestones").append(section);m.tasks.forEach(task);
+}
+function editPlan(p){
+ selectedPlan=p;el("planTitle").value=p?.title||"";el("planDescription").value=p?.description||"";el("planMilestones").replaceChildren();el("planRevisions").replaceChildren();(p?.milestones||[]).forEach(addMilestone);
+ el("planStatus").textContent=p?"Revision "+p.revision+" • "+p.approval:"New draft";
+}
+function milestones(){return Array.from(el("planMilestones").children,s=>({title:s.children[0].value,tasks:Array.from(s.children[1].children,r=>({title:r.children[0].value,done:r.children[1].checked}))}));}
+async function planRequest(action,id,fields={}){
+ const r=await post("/projects",JSON.stringify({action,id,...fields})),data=await r.json();if(!r.ok||data.error)throw Error("Plan request rejected");return data;
+}
+async function loadPlans(id){
+ const epoch=++planEpoch;editPlan(null);el("planList").replaceChildren();if(!id)return;
+ try{const data=await planRequest("plan_list",id);if(epoch!==planEpoch||id!==memoryProject)return;
+ for(const p of data.plans){const b=document.createElement("button");b.type="button";b.textContent=p.title+" • "+p.approval;b.onclick=()=>{if(!planBusy)editPlan(p);};el("planList").append(b);}
+ }catch{if(epoch===planEpoch)el("planStatus").textContent="Plan list unavailable";}
+}
+async function planAction(action){
+ if(!valid||!memoryProject||planBusy)return;
+ const id=memoryProject,p=selectedPlan,epoch=planEpoch;
+ if(action!=="plan_create"&&!p)return;
+ if((action==="plan_approve"||action==="plan_reject")&&!confirm("Decide saved revision "+p.revision+"? Unsaved edits are not included."))return;
+ planBusy=true;
+ try{
+ const fields={plan_id:p?.id,revision:p?.revision,title:el("planTitle").value,description:el("planDescription").value,milestones:milestones()};
+ const data=await planRequest(action,id,fields);
+ if(epoch!==planEpoch||id!==memoryProject)return;
+ if(action==="plan_history"){el("planRevisions").replaceChildren();for(const revision of data.history){const item=document.createElement("pre");item.textContent=JSON.stringify(revision,null,2);el("planRevisions").append(item);}}
+ else{let saved=data.plan;if(action==="plan_create"&&fields.milestones.length){saved=(await planRequest("plan_revise",id,{...fields,plan_id:saved.id,revision:saved.revision})).plan;}
+ if(epoch===planEpoch&&id===memoryProject){await loadPlans(id);if(id===memoryProject)editPlan(saved);}}
+ }catch{if(id===memoryProject)el("planStatus").textContent="Plan operation failed. Reload before retrying.";}finally{planBusy=false;}
+}
+el("addMilestone").onclick=()=>addMilestone();
+el("newPlan").onclick=()=>{if(!planBusy)editPlan(null);};
+el("savePlan").onclick=()=>planAction(selectedPlan?"plan_revise":"plan_create");
+el("approvePlan").onclick=()=>planAction("plan_approve");
+el("rejectPlan").onclick=()=>planAction("plan_reject");
+el("planHistory").onclick=()=>planAction("plan_history");
 let activeProject=null,activeSession=null,switching=false;
 async function switchSession(project,session=null){
  if(!valid||!project||controller||switching)return;
@@ -652,7 +722,7 @@ async function switchSession(project,session=null){
 el("newConversation").addEventListener("click",()=>switchSession(memoryProject));
 el("refreshContext").addEventListener("click",()=>{if(activeProject&&activeSession&&memoryProject===activeProject)switchSession(activeProject,activeSession);});
 async function loadMemories(id){
- const epoch=++memoryEpoch;memoryProject=id||null;
+ const epoch=++memoryEpoch;memoryProject=id||null;void loadPlans(memoryProject);
  el("memoryPanel").hidden=!id;el("memoryList").replaceChildren();el("memoryKey").value="";el("memoryValue").value="";
  if(!id)return;
  el("memoryStatus").textContent="Loading…";
