@@ -6595,6 +6595,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn bash(command: &str) -> llm::AssistantMessage {
         call("bash", json!({ "command": command }))
     }

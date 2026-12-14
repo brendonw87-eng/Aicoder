@@ -1329,9 +1329,13 @@ impl Store {
 /// directory that already exists keeps whatever mode its owner chose, which
 /// may deliberately be shared with other users or tools.
 fn create_private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    builder.mode(0o700);
+    let builder = {
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
     builder.create(path)
 }
 

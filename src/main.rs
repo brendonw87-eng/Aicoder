@@ -385,13 +385,16 @@ mod interrupt {
     mod sys {
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn SetConsoleCtrlHandler(handler: usize, add: i32) -> i32;
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
         }
 
         pub fn ignore() -> usize {
             // SAFETY: a null handler toggles the process's Ctrl-C flag.
             unsafe {
-                SetConsoleCtrlHandler(0, 1);
+                SetConsoleCtrlHandler(None, 1);
             }
             0
         }
@@ -403,7 +406,7 @@ mod interrupt {
         pub fn reset_default() {
             // SAFETY: a null handler toggles the process's Ctrl-C flag.
             unsafe {
-                SetConsoleCtrlHandler(0, 0);
+                SetConsoleCtrlHandler(None, 0);
             }
         }
     }

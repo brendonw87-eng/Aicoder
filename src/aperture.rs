@@ -637,6 +637,7 @@ fn atomic_private_write(path: &Path, bytes: &[u8], operation: &'static str) -> R
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
     let parent_existed = parent.exists();
     fs::create_dir_all(parent).map_err(|source| ApertureError::Io {
         operation: "create Aperture directory",
