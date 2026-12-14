@@ -582,7 +582,7 @@ const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 <title>Aicoder local Chat</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 </style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
-<aside aria-label="Project registry"><h2>Projects</h2><small>Metadata only: selection does not change this active chat.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><small>Restart the workspace with the owning project and session ID to resume a conversation.</small><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
+<aside aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
 <form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop generation</button></form>
 <script>
 "use strict";
@@ -627,10 +627,30 @@ async function restoreHistory(){
  if(!valid)return;
  el("send").disabled=true;
  try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages))throw Error("history");for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
- catch{el("status").textContent="History unavailable.";}finally{el("send").disabled=false;}
+ catch{el("status").textContent="History unavailable.";}finally{el("send").disabled=switching;}
 }
 restoreHistory();
 let memoryProject=null,memoryEpoch=0;
+let activeProject=null,activeSession=null,switching=false;
+async function switchSession(project,session=null){
+ if(!valid||!project||controller||switching)return;
+ switching=true;el("send").disabled=true;el("switchStatus").textContent="Switching conversation…";
+ try{
+  const r=await post("/switch",JSON.stringify({project,session}));const data=await r.json();
+  if(!r.ok||typeof data.session!=="string")throw Error("Session switch failed");
+  activeProject=project;activeSession=data.session;
+  el("messages").replaceChildren();
+  await restoreHistory();
+  await projects("list");
+  el("switchStatus").textContent="Active conversation: "+activeSession;
+ }catch{
+  activeProject=null;activeSession=null;
+  el("messages").replaceChildren();
+  el("switchStatus").textContent="Switch failed. Open a conversation again before sending.";
+ }finally{switching=false;el("send").disabled=!activeSession;}
+}
+el("newConversation").addEventListener("click",()=>switchSession(memoryProject));
+el("refreshContext").addEventListener("click",()=>{if(activeProject&&activeSession&&memoryProject===activeProject)switchSession(activeProject,activeSession);});
 async function loadMemories(id){
  const epoch=++memoryEpoch;memoryProject=id||null;
  el("memoryPanel").hidden=!id;el("memoryList").replaceChildren();el("memoryKey").value="";el("memoryValue").value="";
@@ -681,7 +701,7 @@ async function projects(action="list",fields={}){
    const payload=await response.json();
    if(response.ok&&payload.id===selected&&memoryProject===selected&&payload.conversations){
     for(const [id,title] of Object.entries(payload.conversations)){
-     const line=document.createElement("p");line.textContent=title+" — "+id;conversations.append(line);
+     const line=document.createElement("button");line.type="button";line.textContent=(activeSession===id?"✓ ":"")+title+" — "+id;line.addEventListener("click",()=>switchSession(selected,id));conversations.append(line);
     }
    }
   }
@@ -690,7 +710,7 @@ async function projects(action="list",fields={}){
 el("createProject").addEventListener("click",()=>{const name=el("projectName").value.trim();if(name)projects("create",{name});});
 projects();
 el("form").addEventListener("submit",async e=>{
- e.preventDefault();if(!valid||el("send").disabled)return;
+ e.preventDefault();if(!valid||switching||el("send").disabled)return;
  const prompt=el("prompt").value.trim();if(!prompt)return;
  controller=new AbortController();
  turn=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
@@ -704,7 +724,7 @@ el("form").addEventListener("submit",async e=>{
   el("status").textContent="Ready";
  }catch{
   el("status").textContent=controller.signal.aborted?"Display stopped; server cancellation is best effort.":"Request failed or response was incomplete.";
- }finally{controller=null;turn=null;el("send").disabled=false;el("stop").disabled=true;}
+ }finally{controller=null;turn=null;el("send").disabled=switching;el("stop").disabled=true;}
 });
 </script></body></html>"#;
 
