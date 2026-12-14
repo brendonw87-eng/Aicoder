@@ -37,13 +37,15 @@ class NativeBrowser(unittest.TestCase):
                     browser = pw.chromium.launch()
                     try:
                         context = browser.new_context()
-                        context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin+"/") else route.abort())
+                        context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin+"/") or route.request.url == "about:blank" else route.abort())
                         page = context.new_page()
                         errors = []
                         page.on("pageerror", lambda e: errors.append(str(e)))
                         page.goto(origin+"/#"+"cd"*32)
                         expect(page.locator("#status")).to_have_text("History unavailable.")
                         expect(page.locator("#send")).to_be_disabled()
+                        # A fragment-only navigation does not rerun the page script.
+                        page.goto("about:blank")
                         page.goto(url)
                         expect(page.locator("#send")).to_be_enabled()
                         self.assertEqual(page.url,origin+"/")
@@ -63,8 +65,8 @@ class NativeBrowser(unittest.TestCase):
                         page.locator("#planDescription").fill("Native scope")
                         page.locator("#savePlan").click()
                         expect(page.locator("#planStatus")).to_have_text("Revision 1 • Draft")
-                        page.reload()
-                        # Fragment was removed; explicitly reopen the private URL.
+                        # Force a fresh document so the private fragment is read again.
+                        page.goto("about:blank")
                         page.goto(url)
                         expect(page.locator("#messages")).to_contain_text("Native question")
                         expect(page.locator("#messages")).to_contain_text("Native fixture answer")
