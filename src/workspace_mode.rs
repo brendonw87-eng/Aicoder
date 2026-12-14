@@ -217,9 +217,82 @@ pub fn run_chat_turn(
     }
 }
 
+/// Own the prepared session for the lifetime of a local frontend. Never
+/// expose the underlying mutable agent to browser requests.
+pub struct ChatSession {
+    prepared: crate::runtime::PreparedSession,
+}
+
+impl ChatSession {
+    /// Only construct after the operator explicitly selects a subscription
+    /// model and authorizes its use. The responder pins authentication.
+    pub fn open(
+        catalog: &crate::catalog::Catalog,
+        workdir: std::path::PathBuf,
+        reference: &str,
+    ) -> Result<Self, String> {
+        let inner = crate::providers::assistant_responder_from_catalog(
+            std::sync::Arc::new(catalog.clone()),
+            crate::providers::ProviderConfig::default(),
+        ).map_err(|_| "Provider initialization failed".to_owned())?;
+        let responder = restricted_chat_responder(catalog.clone(), reference, inner)?;
+        let config = chat_session_config(workdir, reference.to_owned())?;
+        let prepared = crate::runtime::prepare_session(catalog, config, Some(responder), vec![])
+            .map_err(|_| "Chat session initialization failed".to_owned())?;
+        if !prepared.runtime.agent().state().tools.is_empty()
+            || prepared.ralph.is_some() || prepared.planner.is_some()
+        {
+            return Err("Unexpected tools or extensions in Chat session".into());
+        }
+        Ok(Self { prepared })
+    }
+
+    /// Exclusive borrow prevents overlapping submissions through this API.
+    pub fn send(
+        &mut self,
+        prompt: &str,
+        on_text: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        run_chat_turn(self.prepared.runtime.agent(), prompt, on_text)
+    }
+}
+
+/// Reject non-loopback hosts and cross-origin browser requests. This is one
+/// layer of the future HTTP boundary; it does not replace a session token.
+pub fn local_request_allowed(
+    port: u16,
+    host: &str,
+    origin: &str,
+    expected_token: &str,
+    supplied_token: &str,
+) -> bool {
+    let expected_host = format!("127.0.0.1:{port}");
+    let expected_origin = format!("http://{expected_host}");
+    port != 0
+        && host == expected_host
+        && origin == expected_origin
+        && expected_token.len() >= 32
+        && expected_token == supplied_token
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_boundary_rejects_cross_origin_and_missing_credentials() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let valid = |host, origin, supplied| {
+            local_request_allowed(8765, host, origin, token, supplied)
+        };
+        assert!(valid("127.0.0.1:8765", "http://127.0.0.1:8765", token));
+        assert!(!valid("evil.example", "http://127.0.0.1:8765", token));
+        assert!(!valid("127.0.0.1:8765", "https://evil.example", token));
+        assert!(!valid("127.0.0.1:8765", "", token));
+        assert!(!valid("127.0.0.1:8765", "http://127.0.0.1:8765", ""));
+        assert!(!local_request_allowed(8765, "127.0.0.1:8765",
+            "http://127.0.0.1:8765", "", ""));
+    }
 
     #[test]
     fn cancellation_keeps_turn_slot_until_matching_completion() {
