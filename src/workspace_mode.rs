@@ -491,8 +491,7 @@ pub fn serve_local_chat(
                             Ok(native_id)
                         }
                         Err(error) => {
-                            record_teardown_result(&mut teardown_failed, next.prepared.runtime.close().is_ok())?;
-                            Err(error)
+                            reject_replacement(&mut teardown_failed, error, || next.prepared.runtime.close().is_ok())
                         }
                     }
                 })();
@@ -603,9 +602,33 @@ fn record_teardown_result(failed: &mut bool, closed: bool) -> Result<(), String>
     ensure_teardown_healthy(*failed)
 }
 
+/// Preserve the registration error only when the rejected runtime closes safely.
+fn reject_replacement<T>(failed: &mut bool, error: String, close: impl FnOnce() -> bool) -> Result<T, String> {
+    record_teardown_result(failed, close())?;
+    Err(error)
+}
+
 #[cfg(test)]
 mod teardown_latch_tests {
-    use super::{ensure_teardown_healthy, record_teardown_result};
+    use super::{ensure_teardown_healthy, record_teardown_result, reject_replacement};
+
+    #[test]
+    fn rejected_replacement_closes_once_and_preserves_registration_error() {
+        let mut failed = false;
+        let mut calls = 0;
+        let result = reject_replacement::<()>(&mut failed, "identity mismatch".into(), || { calls += 1; true });
+        assert_eq!(result, Err("identity mismatch".into()));
+        assert_eq!(calls, 1);
+        assert!(!failed);
+    }
+
+    #[test]
+    fn rejected_replacement_close_failure_latches_and_requires_restart() {
+        let mut failed = false;
+        let result = reject_replacement::<()>(&mut failed, "registration failed".into(), || false);
+        assert_eq!(result, Err("Session close failed; restart workspace".into()));
+        assert!(ensure_teardown_healthy(failed).is_err());
+    }
 
     #[test]
     fn successful_close_does_not_block_replacement() {
