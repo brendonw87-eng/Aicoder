@@ -56,6 +56,7 @@ pub mod ralph_cli;
 pub mod ralph_runtime;
 pub mod resources;
 pub mod runtime;
+pub mod workspace_mode;
 pub mod session;
 pub mod session_picker;
 pub mod sessionlog;
