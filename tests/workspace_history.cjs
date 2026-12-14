@@ -37,3 +37,8 @@ test('missing session generation keeps submission disabled',async()=>{
  const h=harness(async()=>({ok:true,json:async()=>({messages:[]})}));
  assert.equal(await h.restore(),false);assert.equal(h.elements.send.disabled,true);
 });
+
+test('empty session generation keeps submission disabled',async()=>{
+ const h=harness(async()=>({ok:true,json:async()=>({generation:' ',messages:[]})}));
+ assert.equal(await h.restore(),false);assert.equal(h.elements.send.disabled,true);
+});
