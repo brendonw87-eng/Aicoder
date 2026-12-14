@@ -321,26 +321,37 @@ pub fn serve_local_chat(
             Ok(String::from_utf8(body).ok())
         })();
         if matches!(&request, Ok(Some(prompt)) if prompt.is_empty()) { continue; }
-        let (status, payload) = match request {
-            Ok(Some(prompt)) => {
-                let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-                let sink = text.clone();
-                let result = session.send(&prompt, move |delta| {
-                    if let Ok(mut output) = sink.lock() {
-                        if output.len().saturating_add(delta.len()) <= 1024 * 1024 {
-                            output.push_str(delta);
-                        }
-                    }
-                });
-                match result {
-                    Ok(()) => ("200 OK", serde_json::json!({"text": text.lock().map(|v| v.clone()).unwrap_or_default()})),
-                    Err(_) => ("502 Bad Gateway", serde_json::json!({"error":"Chat request failed"})),
-                }
+        if let Ok(Some(prompt)) = request {
+            // Close-delimited NDJSON: each delta is encoded separately and
+            // flushed. A terminal event is required to distinguish success
+            // from a truncated connection.
+            if write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n").is_err() {
+                continue;
             }
-            _ => ("400 Bad Request", serde_json::json!({"error":"Invalid or unauthorized request"})),
-        };
-        let body = payload.to_string();
-        let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}", body.len());
+            let writer = std::sync::Arc::new(std::sync::Mutex::new(socket));
+            let sink = writer.clone();
+            let agent = session.prepared.runtime.agent().clone();
+            let result = session.send(&prompt, move |delta| {
+                let event = serde_json::json!({"type":"delta","text":delta});
+                let sent = sink.lock().is_ok_and(|mut stream| {
+                    writeln!(stream, "{event}").and_then(|_| stream.flush()).is_ok()
+                });
+                if !sent {
+                    agent.abort();
+                }
+            });
+            let event = if result.is_ok() {
+                serde_json::json!({"type":"done"})
+            } else {
+                serde_json::json!({"type":"error","message":"Chat request failed or was cancelled"})
+            };
+            if let Ok(mut stream) = writer.lock() {
+                let _ = writeln!(stream, "{event}").and_then(|_| stream.flush());
+            }
+        } else {
+            let body = r#"{"error":"Invalid or unauthorized request"}"#;
+            let _ = write!(socket, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
     }
     Ok(())
 }
@@ -380,7 +391,7 @@ const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 </style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
 <p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
-<form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button></form>
+<form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop display</button></form>
 <script>
 "use strict";
 const token=location.hash.slice(1);
@@ -389,18 +400,48 @@ const el=id=>document.getElementById(id);
 const valid=/^[a-f0-9]{64}$/i.test(token);
 el("send").disabled=!valid;
 el("status").textContent=valid?"Ready":"Open the private URL printed by Aicoder.";
-function message(role,text){const a=document.createElement("article");a.textContent=role+": "+text;el("messages").append(a);}
+function message(role,text){const a=document.createElement("article");a.textContent=role+": "+text;el("messages").append(a);return a;}
+async function readEvents(stream,onDelta){
+ const reader=stream.getReader(),decoder=new TextDecoder("utf-8",{fatal:true});
+ let buffer="",done=false,total=0;
+ try{
+  while(true){
+   const part=await reader.read();
+   buffer+=decoder.decode(part.value,{stream:!part.done});
+   let index;
+   while((index=buffer.indexOf("\n"))>=0){
+    const line=buffer.slice(0,index);buffer=buffer.slice(index+1);
+    if(line.length>1048576||done)throw Error("Invalid event sequence");
+    const event=JSON.parse(line);
+    if(event.type==="delta"&&typeof event.text==="string"){
+     total+=event.text.length;if(total>1048576)throw Error("Response limit exceeded");
+     onDelta(event.text);
+    }else if(event.type==="done"){done=true;}
+    else{throw Error("Generation failed");}
+   }
+   if(buffer.length>1048576)throw Error("Event limit exceeded");
+   if(part.done)break;
+  }
+  if(buffer||!done)throw Error("Incomplete response");
+ }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
+}
+let controller=null;
+el("stop").addEventListener("click",()=>{if(controller)controller.abort();});
 el("form").addEventListener("submit",async e=>{
  e.preventDefault();if(!valid||el("send").disabled)return;
  const prompt=el("prompt").value.trim();if(!prompt)return;
- el("send").disabled=true;el("status").textContent="Waiting for AI response…";
+ controller=new AbortController();
+ el("send").disabled=true;el("stop").disabled=false;el("status").textContent="Waiting for AI response…";
  message("You",prompt);el("prompt").value="";
+ const output=message("Aicoder","");
  try{
-  const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body:prompt,credentials:"omit",redirect:"error",cache:"no-store"});
-  const data=await r.json();if(!r.ok||typeof data.text!=="string")throw Error("Request failed");
-  message("Aicoder",data.text);el("status").textContent="Ready";
- }catch{el("status").textContent="Request failed. Check the local server and selected model.";}
- finally{el("send").disabled=false;}
+  const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body:prompt,credentials:"omit",redirect:"error",cache:"no-store",signal:controller.signal});
+  if(!r.ok||!r.body)throw Error("Request failed");
+  await readEvents(r.body,delta=>{output.textContent+=delta;});
+  el("status").textContent="Ready";
+ }catch{
+  el("status").textContent=controller.signal.aborted?"Display stopped; server cancellation is best effort.":"Request failed or response was incomplete.";
+ }finally{controller=null;el("send").disabled=false;el("stop").disabled=true;}
 });
 </script></body></html>"#;
 
