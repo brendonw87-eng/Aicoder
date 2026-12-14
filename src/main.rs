@@ -893,6 +893,7 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 auto_lifecycle::ContinuationAction::PauseWithReason { reason } => {
                     prepared.auto.pause(Some(reason.clone()));
                     prepared.auto.sync_session_label(&prepared.runtime);
+                    prepared.sync_auto_runtime();
                     eprintln!("auto: paused — {reason}");
                     break;
                 }
@@ -3165,6 +3166,7 @@ fn drain_interactive_events(
                 // `turns::finish_run` may still be retrying or running overflow/threshold
                 // compaction before sending the final result on `turn_results`!
                 view.retry = None;
+                view.recent_tool.clear();
                 if view.turn_pending {
                     view.activity = "Finalizing turn".to_owned();
                 }
@@ -3201,6 +3203,7 @@ fn drain_interactive_events(
             continue;
         }
         view.turn_pending = false;
+        view.recent_tool.clear();
         let turn_failed = result.is_err();
         if let Err(error) = result {
             append_view_message(view, MessageRole::Error, error);
@@ -7010,16 +7013,31 @@ fn dispatch_runtime_slash_command<'a>(
                 },
             }
             view.activity = "Agent permissions".to_owned();
-            append_view_message(
-                view,
-                MessageRole::Notice,
-                agent_permissions_message(
-                    bridge.permissions(),
-                    agents::saved_permissions(&settings),
-                    agents::is_agent_api(&prepared.runtime.agent().state().model.api),
-                    prepared.config.enable_tools,
-                ),
+            let cur_model = prepared.runtime.agent().state().model;
+            let planning = prepared
+                .planner
+                .as_ref()
+                .is_some_and(|p| p.manager().state().phase == plannotator::Phase::Planning);
+            let effective_perm = bridge.effective_coding_permissions(&cur_model.provider, planning);
+            let mut perm_msg = agent_permissions_message(
+                bridge.permissions(),
+                agents::saved_permissions(&settings),
+                agents::is_agent_api(&cur_model.api),
+                prepared.config.enable_tools,
             );
+            if effective_perm == agents::Permissions::ReadOnly
+                && bridge.permissions() != agents::Permissions::ReadOnly
+            {
+                let reason = if bridge.is_audit_read_only() {
+                    "Independent Audit read-only enforcement"
+                } else {
+                    "Planner read-only mode"
+                };
+                perm_msg.push_str(&format!(
+                    "\nEffective now: read-only ({reason}); configured base permissions apply automatically once this phase ends."
+                ));
+            }
+            append_view_message(view, MessageRole::Notice, perm_msg);
             CommandDispatch::Handled
         }
         "/trust" => {
@@ -7142,6 +7160,9 @@ fn dispatch_runtime_slash_command<'a>(
                     reset_view_transcript(view, prepared);
                     app.scroll_to_bottom();
                     view.activity = format!("Resumed session {}", short_id(&handle.id));
+                    if prepared.auto.should_auto_reconcile_on_startup() {
+                        start_auto_job(view, prepared, AutoJobKind::StartupReconcile);
+                    }
                 }
                 Err(error) => append_view_message(view, MessageRole::Error, error.to_string()),
             }
@@ -8078,7 +8099,7 @@ struct TranscriptMemo {
 /// [`agent::Snapshot::messages_key`].
 type MessagesKey = (u64, usize);
 /// The finished messages, the notice edits, and the pastes: count and bytes.
-type TranscriptKey = (MessagesKey, u64, (usize, usize));
+type TranscriptKey = (MessagesKey, u64, (usize, usize), bool, usize);
 /// The finished messages and the prompt's and tools' sizes.
 type ContextKey = (MessagesKey, usize, usize);
 /// Live Auto Mode state key so header titles and open Auto panels track every
@@ -8105,7 +8126,11 @@ fn finished_transcript(
     pasted: &[String],
 ) -> (Vec<Message>, usize) {
     let (mut result, arriving_at) = splice_transcript(
-        agent_messages(&state.messages),
+        agent_messages_with_runtime(
+            &state.messages,
+            state.is_streaming,
+            &state.pending_tool_calls,
+        ),
         notices,
         state.messages.len(),
     );
@@ -8146,6 +8171,8 @@ fn refresh_runtime_app(
             app.pasted_blocks.len(),
             app.pasted_blocks.iter().map(String::len).sum(),
         ),
+        state.is_streaming,
+        state.pending_tool_calls.len(),
     );
     if memo.key != Some(key) {
         (memo.finished, memo.arriving_at) =
@@ -8153,16 +8180,20 @@ fn refresh_runtime_app(
         memo.key = Some(key);
     }
     let arriving = state.streaming_message.as_ref().map(|message| {
-        agent_messages(std::slice::from_ref(message))
-            .into_iter()
-            .map(|(_, mut message)| {
-                message.streaming = message.role == MessageRole::Assistant;
-                if message.role == MessageRole::User {
-                    message.text = summarize_large_pastes(&message.text, &app.pasted_blocks);
-                }
-                message
-            })
-            .collect::<Vec<_>>()
+        agent_messages_with_runtime(
+            std::slice::from_ref(message),
+            true,
+            &state.pending_tool_calls,
+        )
+        .into_iter()
+        .map(|(_, mut message)| {
+            message.streaming = message.role == MessageRole::Assistant;
+            if message.role == MessageRole::User {
+                message.text = summarize_large_pastes(&message.text, &app.pasted_blocks);
+            }
+            message
+        })
+        .collect::<Vec<_>>()
     });
     match (&arriving, memo.shown) {
         // Nothing finished changed and nothing is arriving: what is shown
@@ -8771,6 +8802,20 @@ fn interactive_status_with_activity(
         }
     }
 
+    // Invariant guard: a consumed, rejected, or superseded approval request
+    // must NEVER remain displayed in the bottom activity bar.
+    if snap
+        .role(activity::RoleId::Lifecycle)
+        .is_some_and(|r| r.state == activity::ActivityState::WaitingForUserApproval)
+        && prepared.auto.state_snapshot().pending_transition.is_none()
+    {
+        prepared.activity.clear_role(
+            activity::RoleId::Lifecycle,
+            activity::ActivityState::Idle,
+            prepared.auto.state_snapshot().phase.title(),
+        );
+    }
+    let snap = prepared.activity.snapshot();
     if let Some((role_id, role_act)) = snap.focal_active() {
         let elapsed_ms = role_act
             .elapsed_ms(now_ms)
@@ -8832,7 +8877,7 @@ fn interactive_status_with_activity(
             && age_ms >= 5_000
         {
             headline.push_str(&format!(
-                " · last event {} ago",
+                " · last event {}",
                 activity::format_age_ms(age_ms)
             ));
         }
@@ -8920,8 +8965,20 @@ fn live_activity(view: &InteractiveView, state: &agent::State) -> String {
     view.activity.clone()
 }
 
+#[cfg(test)]
 fn agent_messages(messages: &[llm::Message]) -> Vec<(usize, Message)> {
+    agent_messages_with_runtime(messages, false, &[])
+}
+
+fn agent_messages_with_runtime(
+    messages: &[llm::Message],
+    is_streaming: bool,
+    pending_tool_calls: &[String],
+) -> Vec<(usize, Message)> {
     let pairing = llm::ToolPairing::new(messages.iter().map(Some));
+    let last_assistant_index = messages
+        .iter()
+        .rposition(|m| matches!(m, llm::Message::Assistant(_)));
     let mut result = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let mut push = |message: Message| result.push((index, message));
@@ -9012,7 +9069,23 @@ fn agent_messages(messages: &[llm::Message]) -> Vec<(usize, Message)> {
                                 _ => None,
                             }
                         });
-                    push(tool_view_message(call, matched));
+                    let unmatched_label = if assistant.stop_reason == stream::STOP_ABORTED {
+                        "cancelled"
+                    } else if assistant.stop_reason == stream::STOP_ERROR {
+                        "failed (interrupted)"
+                    } else if is_streaming
+                        && (pending_tool_calls.iter().any(|id| id == &call.id)
+                            || last_assistant_index == Some(index))
+                    {
+                        "running…"
+                    } else {
+                        "unknown (no completion event)"
+                    };
+                    push(tool_view_message_with_status(
+                        call,
+                        matched,
+                        unmatched_label,
+                    ));
                 }
             }
             llm::Message::ToolResult(tool_result) => {
@@ -9130,18 +9203,29 @@ fn content_text(content: &[llm::ContentBlock]) -> String {
         .join("\n")
 }
 
+#[cfg(test)]
 fn tool_view_message(call: &llm::ToolCall, result: Option<&llm::ToolResultMessage>) -> Message {
+    tool_view_message_with_status(call, result, "running…")
+}
+
+fn tool_view_message_with_status(
+    call: &llm::ToolCall,
+    result: Option<&llm::ToolResultMessage>,
+    unmatched_label: &str,
+) -> Message {
     // A call a driven agent made reads as GoshCoder's own tool of that kind.
     let local = agents::local_view(call);
     let call = local.as_ref().unwrap_or(call);
     if call.name == advisor::TOOL_NAME {
-        return advisor_ui::card(call, result);
+        return advisor_ui::card_with_status(call, result, unmatched_label);
     }
     if call.name == advisor::RESPONSE_TOOL_NAME {
         return advisor_ui::response_card(call, result);
     }
     let detail = result.map_or_else(String::new, |result| content_text(&result.content));
-    let is_error = result.is_some_and(|result| result.is_error);
+    let is_error = result
+        .map(|result| result.is_error)
+        .unwrap_or_else(|| unmatched_label.starts_with("failed"));
     // A successful edit shows the change itself, as pi's edit renderer does,
     // rather than the one-line "Edited path" the model receives.
     if call.name == "edit"
@@ -9159,7 +9243,7 @@ fn tool_view_message(call: &llm::ToolCall, result: Option<&llm::ToolResultMessag
         };
     }
     let text = match result {
-        None => "running…".to_owned(),
+        None => unmatched_label.to_owned(),
         Some(_) if is_error => first_line(&detail),
         Some(_)
             if matches!(
@@ -9745,11 +9829,28 @@ fn runtime_sidebar(
         )));
     }
     lines.push(state::SidebarLine::meta(storage));
-    // Said for as long as it holds: the agent is allowed everything.
+    // Reflect the actual effective permission policy for the current phase.
     if agents::is_agent_api(&state.model.api)
-        && agents::bridge().is_some_and(|bridge| bridge.permissions() == agents::Permissions::Full)
+        && let Some(bridge) = agents::bridge()
     {
-        lines.push(state::SidebarLine::accent("full permissions · allow all"));
+        let planning = prepared
+            .planner
+            .as_ref()
+            .is_some_and(|p| p.manager().state().phase == plannotator::Phase::Planning);
+        match bridge.effective_coding_permissions(&state.model.provider, planning) {
+            agents::Permissions::ReadOnly => {
+                let tag = if bridge.is_audit_read_only() {
+                    "read-only · independent audit"
+                } else {
+                    "read-only · planning"
+                };
+                lines.push(state::SidebarLine::meta(tag));
+            }
+            agents::Permissions::Full => {
+                lines.push(state::SidebarLine::accent("full permissions · allow all"));
+            }
+            agents::Permissions::Ask => {}
+        }
     }
     let token_line = match context.tokens {
         Some(tokens) => format!(
@@ -10171,6 +10272,10 @@ fn format_jev_compact_status(d: &auto_lifecycle::DecisionHistoryEntry) -> (Strin
         "retained" | "retained-low-confidence" => "Retained",
         "paused-low-confidence" | "paused-budget" | "paused" => "Paused",
         "deterministic-hardening-complete" => "Completed",
+        "deterministic-policy" => "Policy",
+        "user-override" => "User override",
+        "profile-reapplied" | "profile-reapplied-audit-restarted" => "Profile reapplied",
+        "awaiting-approval" => "Awaiting approval",
         "audit-recovered" => "Recovered",
         other if !other.is_empty() => other,
         _ => "Recorded",
@@ -10180,6 +10285,7 @@ fn format_jev_compact_status(d: &auto_lifecycle::DecisionHistoryEntry) -> (Strin
         auto_lifecycle::DecisionAuthority::DeterministicPolicy
             | auto_lifecycle::DecisionAuthority::DeterministicFallback
     );
+    let is_override = d.decision_authority == auto_lifecycle::DecisionAuthority::UserOverride;
     let warn = d.policy_outcome.contains("paused") || d.policy_outcome.contains("error");
     match (d.effective_confidence(), d.applied_threshold) {
         (Some(conf), Some(thr)) => (
@@ -10191,7 +10297,14 @@ fn format_jev_compact_status(d: &auto_lifecycle::DecisionHistoryEntry) -> (Strin
             warn,
         ),
         (Some(conf), None) => (format!("{outcome_word} · {:.0}%", conf * 100.0), warn),
-        (None, _) if is_det => (format!("Deterministic · {outcome_word}"), warn),
+        (None, _) if is_override => (outcome_word.to_owned(), warn),
+        (None, _) if is_det => {
+            if outcome_word == "Policy" {
+                ("Deterministic policy".to_owned(), warn)
+            } else {
+                (format!("Deterministic · {outcome_word}"), warn)
+            }
+        }
         (None, _) => (format!("{outcome_word} · conf unavailable"), warn),
     }
 }
@@ -10754,8 +10867,14 @@ fn build_team_sidebar(
         (
             "Timeout / Retries".to_owned(),
             format!(
-                "{}s · {} retries",
-                advisor_overview.settings.timeout_seconds, advisor_overview.settings.retries
+                "{}s · {} retries (timeout retry: {})",
+                advisor_overview.settings.timeout_seconds,
+                advisor_overview.settings.retries,
+                if advisor_overview.settings.retry_on_timeout {
+                    "on"
+                } else {
+                    "off"
+                }
             ),
         ),
         (
@@ -10869,12 +10988,7 @@ fn build_team_sidebar(
         .is_some_and(|r| r.substituted_by_arbitrator)
     {
         "barred from arbitrating own substitute verdict"
-    } else if auto_overview
-        .settings
-        .profiles
-        .get(&auto_overview.active_profile)
-        .is_some_and(|p| p.allow_arbitrator_as_substitute_advisor)
-    {
+    } else if advisor_overview.settings.allow_arbitrator_as_substitute {
         "authorized substitute (conflict-barred if used)"
     } else {
         "independent only (substitution off)"
@@ -11206,85 +11320,114 @@ fn build_team_sidebar(
     };
 
     // -----------------------------------------------------------------------
-    // 6. Mission manager (Ralph) role card
+    // 6. Mission manager (Ralph) role card — driven directly by authoritative
+    //    `auto_overview.ralph_status` so compact & expanded sidebar match CLI!
     let ralph_loop = prepared
         .ralph
         .as_ref()
         .and_then(|r| r.current().ok().flatten());
-    let ralph_suspended = auto_state.suspended_ralph_loop.is_some()
-        || (prepared.auto.is_active()
-            && matches!(
-                auto_state.phase,
-                auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-                    | auto_lifecycle::LifecyclePhase::IndependentAuditStage2
-                    | auto_lifecycle::LifecyclePhase::Hardening
-            )
-            && (ralph_loop.is_some() || auto_state.ralph_mission_authorized));
-    let (ralph_status, ralph_active, ralph_warning) = if ralph_suspended {
-        let phase_l = auto_state.phase.title().to_ascii_lowercase();
-        (format!("Suspended during {phase_l}"), false, false)
-    } else if let Some(ref lp) = ralph_loop {
-        if lp.active {
-            let max_str = if lp.max_iterations > 0 {
-                lp.max_iterations.to_string()
-            } else {
-                "∞".to_owned()
-            };
-            (
-                format!("Active · iter {}/{max_str}", lp.iteration),
-                true,
-                false,
-            )
-        } else if lp.status == ralph::LoopStatus::Paused {
-            (format!("Paused · iter {}", lp.iteration), false, true)
-        } else {
-            (
-                format!("{} · iter {}", lp.status.as_str(), lp.iteration),
-                false,
-                false,
-            )
-        }
-    } else if auto_state.ralph_mission_authorized {
-        ("Authorized · awaiting sustained".to_owned(), false, false)
-    } else {
-        ("Inactive".to_owned(), false, false)
-    };
-    let mut ralph_details = vec![("State".to_owned(), ralph_status.clone())];
-    if let Some(ref lp) = ralph_loop {
-        ralph_details.push(("Mission".to_owned(), lp.name.clone()));
-        ralph_details.push((
-            "Iteration".to_owned(),
-            if lp.max_iterations > 0 {
-                format!("{} / {}", lp.iteration, lp.max_iterations)
-            } else {
-                format!("{} (unbounded)", lp.iteration)
-            },
-        ));
-        if lp.reflect_every > 0 {
-            ralph_details.push((
-                "Reflection".to_owned(),
-                format!(
-                    "every {} · last at {}",
-                    lp.reflect_every, lp.last_reflection_at
-                ),
-            ));
-        }
-    } else if let Some(ref name) = auto_state.suspended_ralph_loop {
-        ralph_details.push(("Mission".to_owned(), name.clone()));
-    }
-    if ralph_suspended {
-        ralph_details.push((
-            "Suspension".to_owned(),
-            format!(
-                "{} phase (preserves exact iteration count)",
-                auto_state.phase.title()
-            ),
-        ));
-        ralph_details.push((
-            "Resumes when".to_owned(),
-            "required audit/hardening gates pass".to_owned(),
-        ));
-    }
+    let (ralph_status, ralph_active, ralph_warning, ralph_error, ralph_details) =
+        match &auto_overview.ralph_status {
+            auto_lifecycle::RalphLifecycleStatus::Active {
+                name,
+                iteration,
+                max_iterations,
+                owned_by_other_session,
+            } => {
+                let max_str = if *max_iterations > 0 {
+                    max_iterations.to_string()
+                } else {
+                    "∞".to_owned()
+                };
+                let status = if *owned_by_other_session {
+                    format!("Active (prior session) · iter {iteration}/{max_str}")
+                } else {
+                    format!("Active · iter {iteration}/{max_str}")
+                };
+                let mut details = vec![
+                    ("State".to_owned(), status.clone()),
+                    ("Mission".to_owned(), name.clone()),
+                    (
+                        "Iteration".to_owned(),
+                        if *max_iterations > 0 {
+                            format!("{iteration} / {max_iterations}")
+                        } else {
+                            format!("{iteration} (unbounded)")
+                        },
+                    ),
+                ];
+                if let Some(ref lp) = ralph_loop
+                    && lp.reflect_every > 0
+                {
+                    details.push((
+                        "Reflection".to_owned(),
+                        format!(
+                            "every {} · last at {}",
+                            lp.reflect_every, lp.last_reflection_at
+                        ),
+                    ));
+                }
+                (status, true, false, false, details)
+            }
+            auto_lifecycle::RalphLifecycleStatus::Suspended {
+                name,
+                iteration,
+                max_iterations,
+            } => {
+                let max_str = if *max_iterations > 0 {
+                    max_iterations.to_string()
+                } else {
+                    "∞".to_owned()
+                };
+                let status = format!("Suspended · iter {iteration}/{max_str}");
+                let details = vec![
+                    ("State".to_owned(), status.clone()),
+                    ("Mission".to_owned(), name.clone()),
+                    (
+                        "Iteration".to_owned(),
+                        if *max_iterations > 0 {
+                            format!("{iteration} / {max_iterations} (preserved)")
+                        } else {
+                            format!("{iteration} (preserved)")
+                        },
+                    ),
+                    (
+                        "Suspension".to_owned(),
+                        format!(
+                            "{} phase (preserves exact iteration count)",
+                            auto_state.phase.title()
+                        ),
+                    ),
+                    (
+                        "Resumes when".to_owned(),
+                        "required audit/hardening gates pass".to_owned(),
+                    ),
+                ];
+                (status, false, false, false, details)
+            }
+            auto_lifecycle::RalphLifecycleStatus::NotYetCreated => {
+                let status = if auto_state.ralph_mission_authorized {
+                    "Authorized · not created".to_owned()
+                } else {
+                    "Not created".to_owned()
+                };
+                let details = vec![("State".to_owned(), status.clone())];
+                (status, false, false, false, details)
+            }
+            auto_lifecycle::RalphLifecycleStatus::DisabledByConfig => {
+                let status = "Disabled".to_owned();
+                let details = vec![("State".to_owned(), status.clone())];
+                (status, false, false, false, details)
+            }
+            auto_lifecycle::RalphLifecycleStatus::MissingOrDamaged { detail } => {
+                let status = "Damaged".to_owned();
+                let details = vec![
+                    ("State".to_owned(), status.clone()),
+                    ("Error".to_owned(), detail.clone()),
+                ];
+                (status, false, true, true, details)
+            }
+        };
     let ralph_card = state::TeamRoleCard {
         role: RoleId::MissionManager,
         role_label: "Mission manager".to_owned(),
@@ -11296,7 +11439,7 @@ fn build_team_sidebar(
         active: ralph_active,
         waiting: false,
         warning: ralph_warning,
-        error: false,
+        error: ralph_error,
         details: ralph_details,
     };
 
@@ -12069,22 +12212,35 @@ fn session_status(
         "Arbitrator: on, no model chosen (/advisor)".to_owned()
     };
     let agents = {
-        let current =
-            agents::bridge().map_or(agents::Permissions::Ask, |bridge| bridge.permissions());
+        let cur_model = prepared.runtime.agent().state().model;
+        let planning = prepared
+            .planner
+            .as_ref()
+            .is_some_and(|p| p.manager().state().phase == plannotator::Phase::Planning);
+        let (base_perm, eff_perm, audit_ro) = agents::bridge().map_or(
+            (agents::Permissions::Ask, agents::Permissions::Ask, false),
+            |bridge| {
+                (
+                    bridge.permissions(),
+                    bridge.effective_coding_permissions(&cur_model.provider, planning),
+                    bridge.is_audit_read_only(),
+                )
+            },
+        );
         let saved = agents::saved_permissions(&config::agent_settings_path());
-        let kept = match (current, saved) {
+        let kept = match (base_perm, saved) {
             (agents::Permissions::Full, agents::Permissions::Full) => ", saved for every session",
             (agents::Permissions::Full, _) => ", this session only",
             (_, agents::Permissions::Full) => ", this session only; full is saved for the next",
             _ => "",
         };
-        format!(
-            "Coding agents: {}{kept} (/permissions)",
-            match current {
-                agents::Permissions::Full => "full permissions (yolo)",
-                _ => "ask before a step",
-            }
-        )
+        let eff_str = match eff_perm {
+            agents::Permissions::ReadOnly if audit_ro => "read-only (independent audit)",
+            agents::Permissions::ReadOnly => "read-only (planning)",
+            agents::Permissions::Full => "full permissions (yolo)",
+            agents::Permissions::Ask => "ask before a step",
+        };
+        format!("Coding agents: {eff_str}{kept} (/permissions)")
     };
     let auto_line = if prepared.auto.is_active() {
         let st = prepared.auto.state_snapshot();
@@ -13637,5 +13793,180 @@ mod tests {
         };
         let (label2, _) = format_jev_compact_status(&retained);
         assert_eq!(label2, "Retained · 57% / 70%");
+    }
+
+    #[test]
+    fn v236_external_tool_calls_never_stick_as_running_after_completion_abort_or_orphan() {
+        let make_call = |id: &str| {
+            llm::ContentBlock::ToolCall(llm::ToolCall {
+                id: id.to_owned(),
+                name: "codex_shell".to_owned(),
+                namespace: String::new(),
+                arguments: BTreeMap::from([(
+                    "command".to_owned(),
+                    serde_json::json!("cargo test"),
+                )]),
+                thought_signature: String::new(),
+            })
+        };
+        // 1. Aborted assistant turn -> unmatched tool renders "cancelled", never "running…"
+        let aborted = vec![llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![make_call("c_abort")],
+            stop_reason: stream::STOP_ABORTED.to_owned(),
+            ..llm::AssistantMessage::default()
+        }))];
+        let rendered_abort = agent_messages_with_runtime(&aborted, false, &[]);
+        assert!(
+            rendered_abort
+                .iter()
+                .any(|(_, m)| m.role == MessageRole::Tool
+                    && m.text.contains("cancelled")
+                    && !m.text.contains("running")),
+            "aborted tool call must display cancelled: {rendered_abort:?}"
+        );
+
+        // 2. Errored assistant turn -> unmatched tool renders "failed (interrupted)"
+        let errored = vec![llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![make_call("c_err")],
+            stop_reason: stream::STOP_ERROR.to_owned(),
+            error_message: "stream dropped".to_owned(),
+            ..llm::AssistantMessage::default()
+        }))];
+        let rendered_err = agent_messages_with_runtime(&errored, false, &[]);
+        assert!(
+            rendered_err.iter().any(
+                |(_, m)| m.role == MessageRole::Tool && m.text.contains("failed (interrupted)")
+            ),
+            "errored tool call must display failed (interrupted): {rendered_err:?}"
+        );
+
+        // 3. Turn ended cleanly without tool result -> explicit "unknown (no completion event)"
+        let orphaned = vec![llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![make_call("c_orphan")],
+            stop_reason: stream::STOP_STOP.to_owned(),
+            ..llm::AssistantMessage::default()
+        }))];
+        let rendered_orphan = agent_messages_with_runtime(&orphaned, false, &[]);
+        assert!(
+            rendered_orphan
+                .iter()
+                .any(|(_, m)| m.role == MessageRole::Tool
+                    && m.text.contains("unknown (no completion event)")
+                    && !m.text.contains("running")),
+            "orphaned tool call must display unknown (no completion event): {rendered_orphan:?}"
+        );
+
+        // 4. Actively streaming + listed in pending_tool_calls -> displays "running…"
+        let pending = vec!["c_live".to_owned()];
+        let live = vec![llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![make_call("c_live")],
+            stop_reason: String::new(),
+            ..llm::AssistantMessage::default()
+        }))];
+        let rendered_live = agent_messages_with_runtime(&live, true, &pending);
+        assert!(
+            rendered_live
+                .iter()
+                .any(|(_, m)| m.role == MessageRole::Tool && m.text.contains("running")),
+            "live pending tool call must display running…: {rendered_live:?}"
+        );
+
+        // 5. Parallel tool calls with >56-char shared prefix get distinct SHA-256 suffixed IDs
+        let id_a =
+            agents::call_id("item_very_long_shared_prefix_0123456789abcdefghijklmnopqrstuvwxyz_A");
+        let id_b =
+            agents::call_id("item_very_long_shared_prefix_0123456789abcdefghijklmnopqrstuvwxyz_B");
+        assert_ne!(id_a, id_b, "long colliding-prefix IDs must remain distinct");
+        assert!(id_a.len() <= 64 && id_b.len() <= 64);
+    }
+
+    #[test]
+    fn v236_ralph_sidebar_displays_suspended_iteration_and_all_lifecycle_states() {
+        let dir =
+            std::env::temp_dir().join(format!("goshcoder-ralph-sidebar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let catalog = catalog::Catalog::with_environment(
+            None,
+            Arc::new(|key| (key == "OPENAI_API_KEY").then(|| "sk-test-ralph-sidebar".to_owned())),
+        )
+        .unwrap();
+        let cfg = runtime::SessionConfig {
+            workdir: dir.join("work"),
+            sessions_dir: Some(dir.join("agent/sessions")),
+            no_session: true,
+            enable_tools: true,
+            enable_ralph: true,
+            ..Default::default()
+        };
+        let prepared = runtime::prepare_session(&catalog, cfg, None, Vec::new()).unwrap();
+        let state = prepared.runtime.agent().state();
+        let view = InteractiveView::default();
+
+        // Write a paused `.ralph/goshdos-next.state.json` at iteration 10/50 matching production.
+        let ralph_dir = dir.join("work/.ralph");
+        std::fs::create_dir_all(&ralph_dir).unwrap();
+        std::fs::write(ralph_dir.join("goshdos-next.md"), "# GoshDOS\n- [ ] work\n").unwrap();
+        std::fs::write(
+            ralph_dir.join("goshdos-next.state.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "goshdos-next",
+                "taskFile": ".ralph/goshdos-next.md",
+                "iteration": 10,
+                "maxIterations": 50,
+                "itemsPerIteration": 1,
+                "reflectEvery": 5,
+                "reflectInstructions": "",
+                "active": false,
+                "status": "paused",
+                "startedAt": "2026-12-13T00:00:00Z",
+                "lastReflectionAt": 10,
+                "ownerSessionId": "prior-session"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (team, _) = build_team_sidebar(
+            &prepared,
+            &catalog,
+            &state,
+            &view,
+            &ContextUsage {
+                tokens: None,
+                limit: 200_000,
+                percent: None,
+                cost: 0.0,
+            },
+            None,
+            &ActivitySummary::default(),
+        );
+        let ralph_card = team
+            .roles
+            .iter()
+            .find(|r| r.role == activity::RoleId::MissionManager)
+            .expect("Ralph role card");
+        assert!(
+            ralph_card.status_line.contains("Suspended")
+                && ralph_card.status_line.contains("10/50"),
+            "compact sidebar must show Suspended · iter 10/50 instead of Inactive, got {:?}",
+            ralph_card.status_line
+        );
+
+        // Stale WaitingForUserApproval on RoleId::Lifecycle with no pending transition must clear!
+        prepared.activity.set_role(
+            activity::RoleId::Lifecycle,
+            activity::ActivityState::WaitingForUserApproval,
+            "Auto Mode",
+            "Awaiting transition approval",
+            Some("Run /auto approve or /auto reject".to_owned()),
+            None,
+        );
+        let (bar, _) = interactive_status_with_activity(&view, &prepared, &state, false);
+        assert!(
+            !bar.contains("Awaiting transition approval"),
+            "stale approval indicator must be cleared immediately when no pending transition exists: {bar}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

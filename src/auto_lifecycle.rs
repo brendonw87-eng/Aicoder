@@ -378,6 +378,7 @@ pub enum DecisionTrigger {
     AuditStage1Complete,
     AuditComplete,
     HardeningComplete,
+    LifecycleRecovery,
     ProviderUnavailable,
     ExplicitUserRequest,
     DryRunEvaluation,
@@ -397,6 +398,7 @@ impl DecisionTrigger {
             Self::AuditStage1Complete => "audit-stage-1-complete",
             Self::AuditComplete => "audit-complete",
             Self::HardeningComplete => "hardening-complete",
+            Self::LifecycleRecovery => "lifecycle-recovery",
             Self::ProviderUnavailable => "provider-unavailable",
             Self::ExplicitUserRequest => "explicit-user-request",
             Self::DryRunEvaluation => "dry-run-evaluation",
@@ -415,6 +417,7 @@ impl DecisionTrigger {
                 | Self::AuditStage1Complete
                 | Self::AuditComplete
                 | Self::HardeningComplete
+                | Self::LifecycleRecovery
                 | Self::ProviderUnavailable
         )
     }
@@ -1813,24 +1816,60 @@ impl Default for OrchestrationPlan {
 
 impl OrchestrationPlan {
     /// Returns the truthful Jev confidence if available (`None` when unavailable
-    /// or when Jev was not consulted).
+    /// or when Jev was not consulted — deterministic policy and user overrides
+    /// never fabricate a `0%` or `100%` model confidence score).
     pub fn effective_jev_confidence(&self) -> Option<f64> {
-        self.jev_confidence.or(
-            if matches!(
-                self.jev_recommendation_status.as_str(),
-                "confidence-unavailable"
-                    | "decision-engine-error"
-                    | "jev-unavailable"
-                    | "deterministic-hardening-complete-jev-unavailable"
-            ) || matches!(
-                self.confidence_kind.as_str(),
-                "deterministic-policy" | "deterministic-fallback" | "unavailable"
-            ) {
-                None
-            } else {
-                Some(self.overall_confidence)
-            },
-        )
+        let non_jev_status = matches!(
+            self.jev_recommendation_status.as_str(),
+            "confidence-unavailable"
+                | "decision-engine-error"
+                | "jev-unavailable"
+                | "deterministic-hardening-complete-jev-unavailable"
+                | "deterministic-stage-progression"
+                | "deterministic-audit-hardening"
+                | "deterministic-periodic-audit"
+                | "profile-reapplied"
+                | "user-override"
+                | "crash-recovery"
+                | "recovered-231-session"
+                | "recovered-232-hardening"
+        );
+        let non_jev_kind = matches!(
+            self.confidence_kind.as_str(),
+            "deterministic-policy"
+                | "deterministic-fallback"
+                | "deterministic-stage-progression"
+                | "deterministic-recovery"
+                | "user-override"
+                | "unavailable"
+        );
+        if non_jev_status || non_jev_kind {
+            // Only return a Jev confidence if Jev genuinely returned a non-zero
+            // calibrated score alongside an advisory evaluation.
+            return self
+                .jev_confidence
+                .filter(|c| c.is_finite() && *c > 0.0 && self.applied_threshold.is_some())
+                .map(|c| c.clamp(0.0, 1.0));
+        }
+        if matches!(
+            self.decision_authority,
+            DecisionAuthority::DeterministicPolicy | DecisionAuthority::UserOverride
+        ) {
+            return self
+                .jev_confidence
+                .filter(|c| c.is_finite() && *c > 0.0 && self.applied_threshold.is_some())
+                .map(|c| c.clamp(0.0, 1.0));
+        }
+        self.jev_confidence
+            .or_else(|| {
+                if self.overall_confidence == 0.0 && self.applied_threshold.is_none() {
+                    None
+                } else {
+                    Some(self.overall_confidence)
+                }
+            })
+            .filter(|c| c.is_finite())
+            .map(|c| c.clamp(0.0, 1.0))
     }
 
     /// Returns the canonical policy outcome label recorded in decision history,
@@ -1904,27 +1943,83 @@ pub struct DecisionHistoryEntry {
 }
 
 impl DecisionHistoryEntry {
+    /// Returns `true` when this history entry represents a deterministic policy
+    /// or explicit user-override action rather than a model-scored Jev decision.
+    pub fn is_non_jev_authority(&self) -> bool {
+        matches!(
+            self.decision_authority,
+            DecisionAuthority::DeterministicPolicy | DecisionAuthority::UserOverride
+        ) || matches!(
+            self.confidence_kind.as_str(),
+            "deterministic-policy"
+                | "deterministic-stage-progression"
+                | "deterministic-recovery"
+                | "user-override"
+        ) || matches!(
+            self.jev_recommendation_status.as_str(),
+            "deterministic-stage-progression"
+                | "deterministic-audit-hardening"
+                | "deterministic-periodic-audit"
+                | "deterministic-hardening-complete-jev-unavailable"
+                | "recovered-231-session"
+                | "recovered-232-hardening"
+                | "stage-1-completed"
+                | "profile-reapplied"
+                | "crash-recovery"
+        ) || matches!(
+            self.trigger.as_str(),
+            "crash-recovery" | "audit-recovery" | "audit-stage-1-complete" | "profile_reapply"
+        )
+    }
+
     /// Returns calibrated Jev confidence when genuinely available, or `None`
-    /// when missing/unavailable/deterministic-only (never fabricating `0%`).
+    /// when missing/unavailable/deterministic-only (never fabricating `0%`
+    /// for deterministic progression or `100%` for user overrides).
     pub fn effective_confidence(&self) -> Option<f64> {
-        if let Some(c) = self.jev_confidence {
-            return c.is_finite().then(|| c.clamp(0.0, 1.0));
-        }
-        if matches!(
+        let explicitly_non_jev_status = matches!(
             self.jev_recommendation_status.as_str(),
             "confidence-unavailable"
                 | "decision-engine-error"
                 | "jev-unavailable"
                 | "deterministic-hardening-complete-jev-unavailable"
+                | "deterministic-stage-progression"
+                | "deterministic-audit-hardening"
                 | "recovered-231-session"
                 | "recovered-232-hardening"
                 | "stage-1-completed"
+                | "profile-reapplied"
+                | "crash-recovery"
         ) || matches!(
             self.confidence_kind.as_str(),
-            "deterministic-policy" | "deterministic-fallback" | "unavailable"
+            "deterministic-policy"
+                | "deterministic-fallback"
+                | "deterministic-stage-progression"
+                | "deterministic-recovery"
+                | "user-override"
+                | "unavailable"
         ) || matches!(
             self.trigger.as_str(),
-            "crash-recovery" | "audit-recovery" | "audit-stage-1-complete"
+            "crash-recovery" | "audit-recovery" | "audit-stage-1-complete" | "profile_reapply"
+        );
+        if explicitly_non_jev_status || self.decision_authority == DecisionAuthority::UserOverride {
+            // Even if a legacy 2.3.5 record persisted `jevConfidence: 0.0` or
+            // fabricated `1.0` for a user override, deterministic-only and
+            // user-override decisions display their true authority, not a
+            // synthetic percentage.
+            return None;
+        }
+        if let Some(c) = self.jev_confidence {
+            if c == 0.0
+                && (self.applied_threshold.is_none()
+                    || self.decision_authority != DecisionAuthority::JevValidated)
+            {
+                return None;
+            }
+            return c.is_finite().then(|| c.clamp(0.0, 1.0));
+        }
+        if matches!(
+            self.decision_authority,
+            DecisionAuthority::DeterministicPolicy | DecisionAuthority::UserOverride
         ) {
             return None;
         }
@@ -1939,11 +2034,19 @@ impl DecisionHistoryEntry {
             .then(|| self.confidence.clamp(0.0, 1.0))
     }
 
-    /// Formats confidence truthfully for UI/CLI: `"57%"` or `"unavailable"`.
+    /// Formats confidence truthfully for UI/CLI: `"94%"`, `"policy"` for
+    /// deterministic decisions, `"override"` for user overrides, or
+    /// `"unavailable"` when Jev did not return a calibrated confidence score.
     pub fn format_confidence(&self) -> String {
         match self.effective_confidence() {
             Some(c) => format!("{:.0}%", c * 100.0),
-            None => "unavailable".to_owned(),
+            None => match self.decision_authority {
+                DecisionAuthority::DeterministicPolicy => "policy".to_owned(),
+                DecisionAuthority::UserOverride => "override".to_owned(),
+                DecisionAuthority::JevValidated | DecisionAuthority::DeterministicFallback => {
+                    "unavailable".to_owned()
+                }
+            },
         }
     }
 }
@@ -2143,6 +2246,101 @@ pub enum RecoveryOutcome {
 // ---------------------------------------------------------------------------
 // Persisted Workspace Auto Mode State
 
+/// Lifecycle status of an explicit user profile/phase override.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverrideStatus {
+    /// Requested while a turn/tool was active or loaded from legacy state;
+    /// awaiting the next safe execution boundary.
+    #[default]
+    Pending,
+    /// Validated against profile, auth, reasoning, and phase-compatibility
+    /// checks; queued for atomic application at the next safe boundary.
+    Validated,
+    /// Atomically applied to the live runtime and persisted state.
+    Applied,
+    /// Rejected during validation (never corrupts active runtime state).
+    Rejected,
+    /// Superseded by a mandatory lifecycle transition (e.g., Audit -> Hardening
+    /// or Hardening -> Sustained).
+    Superseded,
+}
+
+impl OverrideStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Validated => "validated",
+            Self::Applied => "applied",
+            Self::Rejected => "rejected",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
+/// Authoritative persisted state for an explicit `/auto override` request,
+/// clearly separating a requested override from an applied override.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UserProfileOverrideState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_phase: Option<LifecyclePhase>,
+    pub status: OverrideStatus,
+    /// Lifecycle phase in which the override was requested so a temporary
+    /// phase-specific override (such as `hardening` during Hardening) cannot
+    /// block or corrupt a subsequent mandatory transition (such as returning
+    /// to Sustained development).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_phase: Option<LifecyclePhase>,
+    pub requested_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Specific runtime/lifecycle consistency violation detected before dispatch.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RuntimeConsistencyIssue {
+    pub code: String,
+    pub message: String,
+    pub requires_reconciliation: bool,
+}
+
+/// Structured report of lifecycle/profile/permission/context/override consistency.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RuntimeConsistencyReport {
+    pub phase: LifecyclePhase,
+    pub active_profile: String,
+    pub issues: Vec<RuntimeConsistencyIssue>,
+}
+
+impl RuntimeConsistencyReport {
+    pub fn is_consistent(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    pub fn needs_reconciliation(&self) -> bool {
+        self.issues.iter().any(|i| i.requires_reconciliation)
+    }
+
+    pub fn summary(&self) -> String {
+        if self.issues.is_empty() {
+            "Consistent".to_owned()
+        } else {
+            self.issues
+                .iter()
+                .map(|i| i.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+    }
+}
+
 /// Complete persisted orchestration state per workspace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -2165,6 +2363,12 @@ pub struct PersistedAutoState {
     pub return_profile: Option<String>,
     pub user_override_profile: Option<String>,
     pub user_override_phase: Option<LifecyclePhase>,
+    /// Structured override lifecycle state (requested vs validated vs applied vs rejected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_state: Option<UserProfileOverrideState>,
+    /// Engineering profile that owns the currently active external/native session context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_context_profile: Option<String>,
     pub task_started_at_ms: i64,
     pub last_decision_at_ms: i64,
     pub decisions_in_task: u32,
@@ -2440,6 +2644,8 @@ impl Default for PersistedAutoState {
             return_profile: None,
             user_override_profile: None,
             user_override_phase: None,
+            override_state: None,
+            active_context_profile: None,
             task_started_at_ms: 0,
             last_decision_at_ms: 0,
             decisions_in_task: 0,
@@ -2874,14 +3080,136 @@ impl PersistedAutoState {
                 && entry.rationale.to_ascii_lowercase().contains("audit clean")
         })?;
         Some(format!(
-            "Detected unvalidated audit-complete transition #{} ({} -> {}, profile {} -> {}, conf {:.0}%) from a prior session with no structured audit result recorded. Original audit transcript and Stage-1 report were preserved; run `/auto audit recover` to re-enter Independent Audit Stage 2 and submit a validated audit result before resuming feature work.",
+            "Detected unvalidated audit-complete transition #{} ({} -> {}, profile {} -> {}, conf {}) from a prior session with no structured audit result recorded. Original audit transcript and Stage-1 report were preserved; run `/auto audit recover` to re-enter Independent Audit Stage 2 and submit a validated audit result before resuming feature work.",
             suspect.id,
             suspect.from_phase,
             suspect.to_phase,
             suspect.from_profile,
             suspect.to_profile,
-            suspect.confidence * 100.0
+            suspect.format_confidence()
         ))
+    }
+
+    /// Returns the effective structured user-override state, synthesizing a
+    /// backward-compatible state when loading legacy 2.3.5 JSON that only
+    /// persisted `userOverrideProfile` / `userOverridePhase`.
+    pub fn effective_override_state(&self) -> Option<UserProfileOverrideState> {
+        if let Some(ref ov) = self.override_state {
+            return Some(ov.clone());
+        }
+        if self.user_override_profile.is_none() && self.user_override_phase.is_none() {
+            return None;
+        }
+        let matches_active = self
+            .user_override_profile
+            .as_deref()
+            .is_none_or(|p| p == self.active_profile)
+            && self.user_override_phase.is_none_or(|ph| ph == self.phase);
+        Some(UserProfileOverrideState {
+            requested_profile: self.user_override_profile.clone(),
+            requested_phase: self.user_override_phase,
+            status: if matches_active {
+                OverrideStatus::Applied
+            } else {
+                OverrideStatus::Pending
+            },
+            scope_phase: if self.phase.is_audit() || self.phase == LifecyclePhase::Hardening {
+                Some(self.phase)
+            } else {
+                None
+            },
+            requested_at_ms: self.last_decision_at_ms,
+            applied_at_ms: matches_active.then_some(self.last_decision_at_ms),
+            reason: (!matches_active).then_some(
+                "legacy persisted override not yet applied to active runtime".to_owned(),
+            ),
+        })
+    }
+
+    /// Returns `true` when there is a pending/validated override that has not
+    /// yet been applied to `active_profile` / `phase`.
+    pub fn has_pending_override_to_apply(&self) -> bool {
+        self.effective_override_state().is_some_and(|ov| {
+            matches!(
+                ov.status,
+                OverrideStatus::Pending | OverrideStatus::Validated
+            ) && (ov
+                .requested_profile
+                .as_deref()
+                .is_some_and(|p| p != self.active_profile)
+                || ov.requested_phase.is_some_and(|ph| ph != self.phase))
+        })
+    }
+
+    /// Detects a legacy 2.3.5 poisoned `hardeningAdvisorReviewed = true` flag
+    /// set by an unrelated pre-implementation consultation (e.g., `planning` at
+    /// 0 changes) while no bound `hardeningAdvisorApproval` exists and blocking
+    /// findings or structured resolutions remain unsatisfied.
+    pub fn has_unverified_legacy_hardening_advisor_flag(&self) -> bool {
+        if self.phase != LifecyclePhase::Hardening
+            || !self.hardening_advisor_reviewed
+            || self.hardening_advisor_approval.is_some()
+        {
+            return false;
+        }
+        let open_blocking = self.open_blocking_findings_count().max(
+            self.active_audit
+                .as_ref()
+                .map_or(0, AuditResultRecord::open_blocking_count),
+        );
+        open_blocking > 0 || !self.hardening_resolution_submitted
+    }
+
+    /// Detects a persisted lifecycle/profile incompatibility (such as a 2.3.5
+    /// Hardening phase running under the `audit` profile, an Independent Audit
+    /// running under an implementation profile, or an unapplied compatible
+    /// pending override).
+    pub fn detect_mismatched_profile_phase_recovery(
+        &self,
+        settings: &AutoSettings,
+    ) -> Option<String> {
+        let effective_phase = match (self.phase, self.pre_pause_phase) {
+            (LifecyclePhase::Paused | LifecyclePhase::Blocked, Some(prev)) => prev,
+            (p, _) => p,
+        };
+        if matches!(
+            effective_phase,
+            LifecyclePhase::Idle | LifecyclePhase::Completed | LifecyclePhase::Cancelled
+        ) || self.active_profile.is_empty()
+        {
+            return None;
+        }
+        if let Some(active_prof) = settings.profiles.get(&self.active_profile)
+            && let Err(reason) =
+                validate_profile_phase_compatibility(effective_phase, active_prof, settings)
+        {
+            let target = match effective_phase {
+                LifecyclePhase::Hardening => {
+                    settings.resolved_hardening_profile().unwrap_or("hardening")
+                }
+                LifecyclePhase::IndependentAuditStage1 | LifecyclePhase::IndependentAuditStage2 => {
+                    settings.resolved_audit_profile().unwrap_or("audit")
+                }
+                _ => settings.resolved_return_profile().unwrap_or("sustained"),
+            };
+            return Some(format!(
+                "Detected lifecycle/profile mismatch: phase {} is running under incompatible profile `{}` ({reason}). Non-destructive recovery will transition cleanly to `{target}` while preserving all completed audit results, approvals, commits, findings, budgets, and Ralph progress.",
+                effective_phase.title(),
+                self.active_profile
+            ));
+        }
+        if self.has_pending_override_to_apply()
+            && let Some(ov) = self.effective_override_state()
+            && let Some(ref req_prof) = ov.requested_profile
+        {
+            return Some(format!(
+                "Detected unapplied profile override `{req_prof}` (status: {}) while active profile is `{}` in {}. Will validate and apply cleanly at the safe boundary.",
+                ov.status.as_str(),
+                self.active_profile,
+                effective_phase.title()
+            ));
+        }
+        None
     }
 
     /// Detects an existing 2.3.2 session that was paused strictly due to Jev
@@ -2985,6 +3313,14 @@ impl PersistedAutoState {
                 self.phase = tx.to_phase;
                 self.previous_profile = Some(tx.from_profile.clone());
                 self.active_profile = tx.to_profile.clone();
+                self.active_context_profile = Some(tx.to_profile.clone());
+                self.stage_state = StageLifecycleState::TransitionCommitted;
+                if (tx.to_phase.is_audit() || tx.to_phase == LifecyclePhase::Hardening)
+                    && self.suspended_ralph_loop.is_none()
+                    && let Some(ref ralph_name) = tx.ralph_loop_name
+                {
+                    self.suspended_ralph_loop = Some(ralph_name.clone());
+                }
                 let handover_present = tx.handover.is_some();
                 if let Some(handover) = tx.handover {
                     self.last_handover = Some(handover);
@@ -4487,9 +4823,20 @@ pub fn validate_initial_response(
     // 4. Continuity fast-path: retain active profile and phase using
     //    `is_continuation`'s own calibrated confidence (NEVER reporting unrelated
     //    missing/zero `task_category`/`complexity` confidence as `accepted (0%)`!).
+    //    Skip fast-path when an unapplied pending override or incompatible
+    //    active profile needs resolution at this safe boundary.
     let in_protected_phase = state.phase.is_audit() || state.phase == LifecyclePhase::Hardening;
+    let active_profile_incompatible = !state.active_profile.is_empty()
+        && settings
+            .profiles
+            .get(&state.active_profile)
+            .is_some_and(|p| {
+                validate_profile_phase_compatibility(state.phase, p, settings).is_err()
+            });
     if (is_continuation || (in_protected_phase && trigger == DecisionTrigger::FollowUpMessage))
         && !matches!(trigger, DecisionTrigger::ExplicitUserRequest)
+        && !state.has_pending_override_to_apply()
+        && !active_profile_incompatible
     {
         let current_profile =
             (!state.active_profile.is_empty()).then(|| state.active_profile.clone());
@@ -4850,15 +5197,15 @@ pub fn validate_initial_response(
         }
     }
 
-    // Validate candidate profile availability, capabilities, auth pins, billing & budgets.
+    // Validate candidate profile availability, capabilities, phase compatibility,
+    // auth pins, billing & budgets.
     if let Some(ref candidate_name) = effective_profile.clone() {
-        let require_hardening_compat = target_phase == LifecyclePhase::Hardening;
-        match resolve_authorized_profile_with_fallback_opts(
+        match resolve_authorized_profile_for_phase(
             candidate_name,
+            target_phase,
             settings,
             catalog,
             state,
-            require_hardening_compat,
             &mut warnings,
             &mut rejections,
         ) {
@@ -5078,7 +5425,17 @@ pub fn evaluate_hardening_acceptance(
         missing.push("failing verification checks must be fixed and re-verified".to_owned());
     }
 
-    let hardening_prof = settings.profiles.get(&state.active_profile);
+    let hardening_prof = settings
+        .profiles
+        .get(&state.active_profile)
+        .filter(|p| {
+            validate_profile_phase_compatibility(LifecyclePhase::Hardening, p, settings).is_ok()
+        })
+        .or_else(|| {
+            settings
+                .resolved_hardening_profile()
+                .and_then(|name| settings.profiles.get(name))
+        });
     let verification_required = hardening_prof.is_none_or(|p| p.verification_required);
     let verification_satisfied = input.has_fresh_passing_checks
         || (allow_persisted_evidence_recovery && has_resolution_record);
@@ -5096,8 +5453,11 @@ pub fn evaluate_hardening_acceptance(
     }
 
     let hardening_advisor_required = hardening_prof.is_some_and(|p| p.advisor_enabled);
+    let legacy_poisoned_flag = state.has_unverified_legacy_hardening_advisor_flag();
+    let persisted_hardening_approved = state.hardening_advisor_approval.is_some()
+        || (state.hardening_advisor_reviewed && !legacy_poisoned_flag);
     let advisor_approved = input.hardening_advisor_reviewed
-        || state.hardening_advisor_reviewed
+        || persisted_hardening_approved
         || (allow_persisted_evidence_recovery
             && state
                 .active_audit
@@ -5110,7 +5470,7 @@ pub fn evaluate_hardening_acceptance(
         );
     }
 
-    // Validate return profile availability, billing boundaries, and budget constraints.
+    // Validate return profile availability, phase compatibility, billing boundaries, and budgets.
     let candidate_return = state
         .return_profile
         .clone()
@@ -5118,8 +5478,9 @@ pub fn evaluate_hardening_acceptance(
         .or_else(|| settings.default_profile.clone());
     let mut profile_rejections = Vec::new();
     let target_return_profile = if let Some(ref cand) = candidate_return {
-        resolve_authorized_profile_with_fallback(
+        resolve_authorized_profile_for_phase(
             cand,
+            LifecyclePhase::Implementation,
             settings,
             catalog,
             state,
@@ -6082,17 +6443,67 @@ pub fn validate_checkpoint_response(
         ));
     }
 
-    // Explicit user overrides take precedence over Jev checkpoint recommendations (Section 7 & 20).
+    // Explicit user overrides take precedence over ordinary Jev recommendations,
+    // BUT a stale or incompatible user override MUST NEVER corrupt a mandatory
+    // lifecycle transition (such as Stage 2 -> Hardening, Hardening -> Sustained,
+    // or Implementation -> Independent Audit).
+    let mandatory_phase_change = target_phase != state.phase
+        && (decision_authority == DecisionAuthority::DeterministicPolicy
+            || target_phase.is_audit()
+            || target_phase == LifecyclePhase::Hardening
+            || state.phase == LifecyclePhase::Hardening);
+    let effective_override = state.effective_override_state();
     if !active_workload_busy {
         if let Some(ref pinned_phase) = state.user_override_phase {
-            decision_authority = DecisionAuthority::UserOverride;
-            target_phase = *pinned_phase;
-            rationale_parts.push(format!("user phase override -> {}", pinned_phase.as_str()));
+            if mandatory_phase_change && *pinned_phase != target_phase {
+                warnings.push(format!(
+                    "superseded stale user phase override `{}` during mandatory transition {} -> {}",
+                    pinned_phase.as_str(),
+                    state.phase.as_str(),
+                    target_phase.as_str()
+                ));
+            } else {
+                decision_authority = DecisionAuthority::UserOverride;
+                target_phase = *pinned_phase;
+                rationale_parts.push(format!("user phase override -> {}", pinned_phase.as_str()));
+            }
         }
         if let Some(ref pinned_profile) = state.user_override_profile {
-            decision_authority = DecisionAuthority::UserOverride;
-            target_profile = Some(pinned_profile.clone());
-            rationale_parts.push(format!("user profile override -> {pinned_profile}"));
+            let scoped_to_previous_phase = effective_override
+                .as_ref()
+                .and_then(|ov| ov.scope_phase)
+                .is_some_and(|sp| sp != target_phase);
+            let compat_res = settings
+                .profiles
+                .get(pinned_profile)
+                .ok_or_else(|| format!("unknown profile {pinned_profile:?}"))
+                .and_then(|prof| {
+                    validate_profile_phase_compatibility(target_phase, prof, settings)
+                });
+            if mandatory_phase_change && (scoped_to_previous_phase || compat_res.is_err()) {
+                let why = match compat_res {
+                    Err(e) => e,
+                    Ok(()) => format!(
+                        "temporary override was scoped to {} and does not apply after entering {}",
+                        state.phase.as_str(),
+                        target_phase.as_str()
+                    ),
+                };
+                warnings.push(format!(
+                    "superseded stale user profile override {pinned_profile:?} during mandatory transition {} -> {} ({why})",
+                    state.phase.as_str(),
+                    target_phase.as_str()
+                ));
+            } else if let Err(why) = compat_res {
+                warnings.push(format!(
+                    "ignored incompatible user profile override {pinned_profile:?} for phase {} ({why})",
+                    target_phase.as_str()
+                ));
+            } else {
+                decision_authority = DecisionAuthority::UserOverride;
+                target_profile = Some(pinned_profile.clone());
+                rationale_parts.push(format!("user profile override -> {pinned_profile}"));
+            }
         }
     }
 
@@ -6118,16 +6529,16 @@ pub fn validate_checkpoint_response(
         target_phase = state.phase;
     }
 
-    // Validate destination profile + hardening-safe fallback + budgets.
+    // Validate destination profile + phase compatibility + safe fallbacks + budgets.
     let require_hardening_compat = target_phase == LifecyclePhase::Hardening;
     let mut effective_profile = target_profile.clone();
     if let Some(ref candidate) = target_profile {
-        match resolve_authorized_profile_with_fallback_opts(
+        match resolve_authorized_profile_for_phase(
             candidate,
+            target_phase,
             settings,
             catalog,
             state,
-            require_hardening_compat,
             &mut warnings,
             &mut rejections,
         ) {
@@ -6272,6 +6683,90 @@ pub fn validate_checkpoint_response(
     }
 }
 
+/// Validates whether `profile` is compatible with executing in `phase` based on
+/// its actual engineering role, capabilities, and configured policy — NEVER
+/// hardcoding a requirement that profile names must equal lifecycle phase names.
+pub fn validate_profile_phase_compatibility(
+    phase: LifecyclePhase,
+    profile: &EngineeringProfile,
+    settings: &AutoSettings,
+) -> Result<(), String> {
+    let explicitly_configured_audit = settings
+        .audit
+        .audit_profile
+        .as_deref()
+        .is_some_and(|n| n == profile.name);
+    let explicitly_configured_hardening = settings
+        .audit
+        .hardening_profile
+        .as_deref()
+        .is_some_and(|n| n == profile.name);
+
+    match phase {
+        LifecyclePhase::IndependentAuditStage1 | LifecyclePhase::IndependentAuditStage2 => {
+            let compatible = profile.role == ProfileRole::Audit
+                || (profile.role == ProfileRole::Custom
+                    && (explicitly_configured_audit
+                        || profile.categories.contains(&TaskCategory::IndependentAudit)));
+            if !compatible {
+                return Err(format!(
+                    "profile {:?} (role={}) cannot run an Independent Audit; independent audits require an audit-role or explicitly designated audit custom profile",
+                    profile.name,
+                    profile.role.as_str()
+                ));
+            }
+            Ok(())
+        }
+        LifecyclePhase::Hardening => {
+            if profile.role == ProfileRole::Audit {
+                return Err(format!(
+                    "profile {:?} (role=audit) cannot execute Hardening; audit profiles are reserved for read-only independent audits",
+                    profile.name
+                ));
+            }
+            let compatible = matches!(
+                profile.role,
+                ProfileRole::Hardening | ProfileRole::Specialist | ProfileRole::Architecture
+            ) || (profile.role == ProfileRole::Custom
+                && (explicitly_configured_hardening
+                    || profile
+                        .categories
+                        .contains(&TaskCategory::FeatureFreezeHardening)
+                    || (profile.verification_required && !profile.ralph_enabled)));
+            if !compatible {
+                return Err(format!(
+                    "profile {:?} (role={}) is incompatible with Hardening; hardening requires a hardening/specialist/architecture role or explicitly authorized hardening custom profile",
+                    profile.name,
+                    profile.role.as_str()
+                ));
+            }
+            Ok(())
+        }
+        LifecyclePhase::Implementation
+        | LifecyclePhase::Planning
+        | LifecyclePhase::ArchitectureReview
+        | LifecyclePhase::Verification
+        | LifecyclePhase::MilestoneCheckpoint
+        | LifecyclePhase::Optimization
+        | LifecyclePhase::FinalVerification => {
+            if profile.role == ProfileRole::Audit {
+                return Err(format!(
+                    "profile {:?} (role=audit) cannot execute {}; audit profiles are reserved for independent audits",
+                    profile.name,
+                    phase.title()
+                ));
+            }
+            Ok(())
+        }
+        LifecyclePhase::Idle
+        | LifecyclePhase::Classifying
+        | LifecyclePhase::Paused
+        | LifecyclePhase::Blocked
+        | LifecyclePhase::Completed
+        | LifecyclePhase::Cancelled => Ok(()),
+    }
+}
+
 /// Validates a target profile (catalog capabilities, pinned auth, budgets, billing
 /// boundaries) and walks explicitly authorized transitive `fallback_profiles`
 /// safely with cycle protection.
@@ -6295,9 +6790,9 @@ pub fn resolve_authorized_profile_with_fallback(
 }
 
 /// Extended profile resolution supporting hardening-compatibility enforcement:
-/// when `require_hardening_compat` is `true`, fallback profiles must preserve
-/// mandatory verification and advisor requirements and may never fall back to
-/// ordinary feature development (`Sustained`) or `Simple` profiles.
+/// when `require_hardening_compat` is `true`, both the primary candidate and any
+/// fallback profiles must satisfy Hardening compatibility and preserve mandatory
+/// verification and advisor requirements.
 pub fn resolve_authorized_profile_with_fallback_opts(
     candidate_name: &str,
     settings: &AutoSettings,
@@ -6307,6 +6802,55 @@ pub fn resolve_authorized_profile_with_fallback_opts(
     warnings: &mut Vec<String>,
     rejections: &mut Vec<String>,
 ) -> Option<String> {
+    resolve_authorized_profile_inner(
+        candidate_name,
+        if require_hardening_compat {
+            Some(LifecyclePhase::Hardening)
+        } else {
+            None
+        },
+        settings,
+        catalog,
+        state,
+        warnings,
+        rejections,
+    )
+}
+
+/// Validates a target profile AND its phase compatibility for BOTH primary
+/// candidates and fallbacks, ensuring Hardening never runs under `audit`,
+/// Independent Audits never run under implementation profiles, and custom
+/// compatible profiles are respected.
+pub fn resolve_authorized_profile_for_phase(
+    candidate_name: &str,
+    target_phase: LifecyclePhase,
+    settings: &AutoSettings,
+    catalog: &Catalog,
+    state: &PersistedAutoState,
+    warnings: &mut Vec<String>,
+    rejections: &mut Vec<String>,
+) -> Option<String> {
+    resolve_authorized_profile_inner(
+        candidate_name,
+        Some(target_phase),
+        settings,
+        catalog,
+        state,
+        warnings,
+        rejections,
+    )
+}
+
+fn resolve_authorized_profile_inner(
+    candidate_name: &str,
+    target_phase: Option<LifecyclePhase>,
+    settings: &AutoSettings,
+    catalog: &Catalog,
+    state: &PersistedAutoState,
+    warnings: &mut Vec<String>,
+    rejections: &mut Vec<String>,
+) -> Option<String> {
+    let require_hardening_compat = target_phase == Some(LifecyclePhase::Hardening);
     if let Some(total_err) = check_total_budget(&state.budgets, &settings.budgets.total_task) {
         rejections.push(total_err);
         return None;
@@ -6344,16 +6888,28 @@ pub fn resolve_authorized_profile_with_fallback_opts(
     }
 
     while let Some((profile, is_fallback)) = queue.pop_front() {
-        // Section 7: Mandatory hardening must never fall back to ordinary feature development
-        // or weaken verification / advisor obligations.
+        // Validate explicit profile/phase compatibility for BOTH primary AND fallback candidates.
+        if let Some(phase) = target_phase
+            && let Err(compat_err) = validate_profile_phase_compatibility(phase, profile, settings)
+        {
+            if is_fallback {
+                warnings.push(format!(
+                    "skipped fallback profile {:?}: {compat_err}",
+                    profile.name
+                ));
+            } else {
+                rejections.push(compat_err);
+            }
+            enqueue_fallbacks(profile, settings, &mut queue, &mut visited);
+            continue;
+        }
+
+        // Section 7: Mandatory hardening must never fall back to a profile that
+        // weakens verification or advisor obligations.
         if require_hardening_compat && is_fallback {
-            let role_ok = matches!(
-                profile.role,
-                ProfileRole::Hardening | ProfileRole::Specialist | ProfileRole::Architecture
-            );
             let verify_ok = !primary.verification_required || profile.verification_required;
             let advisor_ok = !primary.advisor_enabled || profile.advisor_enabled;
-            if !role_ok || !verify_ok || !advisor_ok {
+            if !verify_ok || !advisor_ok {
                 warnings.push(format!(
                     "skipped fallback profile {:?}: does not preserve mandatory hardening requirements (role={}, verificationRequired={}, advisorEnabled={})",
                     profile.name,
@@ -6541,18 +7097,27 @@ fn select_best_configured_profile(
 /// Formats a concise human-readable explanation of a [`DecisionHistoryEntry`]
 /// derived strictly from structured probabilities and policy rules.
 pub fn explain_history_entry(entry: &DecisionHistoryEntry) -> String {
-    let conf_meta = match (entry.confidence_kind.as_str(), entry.applied_threshold) {
-        ("", None) => format!("confidence {:.0}%", entry.confidence * 100.0),
-        (kind, None) => format!("{kind} confidence {:.0}%", entry.confidence * 100.0),
-        ("", Some(th)) => format!(
-            "confidence {:.0}% (threshold {:.0}%)",
-            entry.confidence * 100.0,
-            th * 100.0
-        ),
-        (kind, Some(th)) => format!(
-            "{kind} confidence {:.0}% (threshold {:.0}%)",
-            entry.confidence * 100.0,
-            th * 100.0
+    let conf_str = entry.format_confidence();
+    let conf_meta = match (
+        entry.confidence_kind.as_str(),
+        entry.effective_confidence(),
+        entry.applied_threshold,
+    ) {
+        ("", Some(_), None) => format!("confidence {conf_str}"),
+        (kind, Some(_), None) => format!("{kind} confidence {conf_str}"),
+        ("", Some(_), Some(th)) => {
+            format!("confidence {conf_str} (threshold {:.0}%)", th * 100.0)
+        }
+        (kind, Some(_), Some(th)) => {
+            format!(
+                "{kind} confidence {conf_str} (threshold {:.0}%)",
+                th * 100.0
+            )
+        }
+        ("", None, _) => format!("authority={}", entry.decision_authority.as_str()),
+        (kind, None, _) => format!(
+            "{kind} (authority={}; confidence {conf_str})",
+            entry.decision_authority.as_str()
         ),
     };
     let authority_line = if entry.jev_recommendation_status.is_empty() {
@@ -9634,5 +10199,169 @@ mod tests {
                 .is_some_and(|r| r.contains("180m elapsed")),
             "expected 180m elapsed trigger, got {due_time:?}"
         );
+    }
+
+    #[test]
+    fn v236_profile_phase_compatibility_respects_custom_profiles_and_blocks_mismatches() {
+        let mut settings = AutoSettings::default();
+        let audit_prof = EngineeringProfile {
+            name: "audit".to_owned(),
+            role: ProfileRole::Audit,
+            categories: vec![TaskCategory::IndependentAudit],
+            ..EngineeringProfile::default()
+        };
+        let hardening_prof = EngineeringProfile {
+            name: "hardening".to_owned(),
+            role: ProfileRole::Hardening,
+            categories: vec![TaskCategory::FeatureFreezeHardening],
+            verification_required: true,
+            ..EngineeringProfile::default()
+        };
+        let sustained_prof = EngineeringProfile {
+            name: "sustained".to_owned(),
+            role: ProfileRole::Sustained,
+            categories: vec![TaskCategory::RoutineImplementation],
+            ralph_enabled: true,
+            ..EngineeringProfile::default()
+        };
+        // Custom profiles with arbitrary names (not matching phase names) are respected via role/capabilities/policy.
+        let custom_audit = EngineeringProfile {
+            name: "kernel-reviewer-custom".to_owned(),
+            role: ProfileRole::Custom,
+            categories: vec![TaskCategory::IndependentAudit],
+            ..EngineeringProfile::default()
+        };
+        let custom_hardening = EngineeringProfile {
+            name: "bugfix-squad".to_owned(),
+            role: ProfileRole::Custom,
+            categories: vec![TaskCategory::FeatureFreezeHardening],
+            verification_required: true,
+            ..EngineeringProfile::default()
+        };
+        settings.audit.audit_profile = Some("kernel-reviewer-custom".to_owned());
+        settings.audit.hardening_profile = Some("bugfix-squad".to_owned());
+
+        // Audit profile MUST NOT run Hardening or Implementation!
+        assert!(
+            validate_profile_phase_compatibility(LifecyclePhase::Hardening, &audit_prof, &settings)
+                .is_err()
+        );
+        assert!(
+            validate_profile_phase_compatibility(
+                LifecyclePhase::Implementation,
+                &audit_prof,
+                &settings
+            )
+            .is_err()
+        );
+        // Sustained implementation profile MUST NOT run Independent Audit!
+        assert!(
+            validate_profile_phase_compatibility(
+                LifecyclePhase::IndependentAuditStage1,
+                &sustained_prof,
+                &settings
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile_phase_compatibility(
+                LifecyclePhase::IndependentAuditStage2,
+                &sustained_prof,
+                &settings
+            )
+            .is_err()
+        );
+        // Valid pairings and compatible custom profiles MUST succeed!
+        assert!(
+            validate_profile_phase_compatibility(
+                LifecyclePhase::IndependentAuditStage1,
+                &audit_prof,
+                &settings
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile_phase_compatibility(
+                LifecyclePhase::Hardening,
+                &hardening_prof,
+                &settings
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile_phase_compatibility(
+                LifecyclePhase::IndependentAuditStage2,
+                &custom_audit,
+                &settings
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile_phase_compatibility(
+                LifecyclePhase::Hardening,
+                &custom_hardening,
+                &settings
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn v236_deterministic_and_override_confidence_never_fabricates_zero_or_reuses_stale() {
+        let det = DecisionHistoryEntry {
+            id: 18,
+            trigger: "audit-stage-1-complete".to_owned(),
+            confidence: 0.0,
+            jev_confidence: Some(0.0),
+            confidence_kind: "deterministic-stage-progression".to_owned(),
+            decision_authority: DecisionAuthority::DeterministicPolicy,
+            policy_outcome: "awaiting-approval".to_owned(),
+            ..DecisionHistoryEntry::default()
+        };
+        assert_eq!(det.effective_confidence(), None);
+        assert_eq!(det.format_confidence(), "policy");
+        let explained = explain_history_entry(&det);
+        assert!(
+            !explained.contains("0%"),
+            "deterministic decision #18 must never report 0%: {explained}"
+        );
+        assert!(explained.contains("deterministic"));
+
+        let ov = DecisionHistoryEntry {
+            id: 20,
+            trigger: "audit-complete".to_owned(),
+            confidence: 1.0,
+            jev_confidence: Some(1.0),
+            confidence_kind: "checkpoint-situation".to_owned(),
+            decision_authority: DecisionAuthority::UserOverride,
+            policy_outcome: "user-override".to_owned(),
+            ..DecisionHistoryEntry::default()
+        };
+        assert_eq!(ov.effective_confidence(), None);
+        assert_eq!(ov.format_confidence(), "override");
+
+        let jev_missing = DecisionHistoryEntry {
+            id: 21,
+            trigger: "follow-up-message".to_owned(),
+            confidence: 0.0,
+            jev_confidence: None,
+            confidence_kind: "overall".to_owned(),
+            decision_authority: DecisionAuthority::JevValidated,
+            ..DecisionHistoryEntry::default()
+        };
+        assert_eq!(jev_missing.effective_confidence(), None);
+        assert_eq!(jev_missing.format_confidence(), "unavailable");
+
+        let jev_real = DecisionHistoryEntry {
+            id: 22,
+            trigger: "follow-up-message".to_owned(),
+            confidence: 0.88,
+            jev_confidence: Some(0.88),
+            confidence_kind: "overall".to_owned(),
+            decision_authority: DecisionAuthority::JevValidated,
+            ..DecisionHistoryEntry::default()
+        };
+        assert_eq!(jev_real.effective_confidence(), Some(0.88));
+        assert_eq!(jev_real.format_confidence(), "88%");
     }
 }

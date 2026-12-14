@@ -745,6 +745,15 @@ pub struct Settings {
     pub non_interactive: bool,
     /// Extra path globs treated as high-risk.
     pub protected_paths: Vec<String>,
+    /// Runtime-only normalized primary executor reference (`provider/model`)
+    /// used to prevent a substitute advisor from reviewing its own work.
+    #[serde(skip)]
+    pub primary_model_for_independence: String,
+    /// Runtime-only billing-change boundary propagated from the active
+    /// engineering profile (`Some(false)` refuses substituting a subscription
+    /// primary advisor with a metered API candidate).
+    #[serde(skip)]
+    pub allow_billing_change_on_substitute: Option<bool>,
 }
 
 impl Default for Settings {
@@ -776,6 +785,8 @@ impl Default for Settings {
             require_approval: false,
             non_interactive: false,
             protected_paths: Vec::new(),
+            primary_model_for_independence: String::new(),
+            allow_billing_change_on_substitute: None,
         }
     }
 }
@@ -4631,10 +4642,51 @@ impl Service {
         }
 
         let prior_first_step = first_err.prior_first_step;
+        let primary_executor_norm = settings
+            .primary_model_for_independence
+            .trim()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let primary_is_sub_or_agent = crate::agents::is_agent_provider(&primary.provider)
+            || target_status(&self.catalog, &primary)
+                .billing
+                .as_ref()
+                .is_some_and(|b| b.kind == BillingKind::Subscription);
         let mut failures: Vec<String> = Vec::new();
         for (candidate, sub_kind) in candidates {
             if cancellation.is_cancelled() {
                 return Err(cancelled_for(ConsultRole::Advisor));
+            }
+            // Enforce review independence: a substitute advisor MUST NEVER be
+            // the same model/provider as the active primary executor (self-review).
+            let candidate_norm = candidate.reference().trim().to_ascii_lowercase();
+            if !primary_executor_norm.is_empty() && candidate_norm == primary_executor_norm {
+                failures.push(format!(
+                    "substitute advisor {} rejected: matches active executor `{}` (self-review prohibited)",
+                    candidate.reference(),
+                    settings.primary_model_for_independence
+                ));
+                continue;
+            }
+            // Enforce billing boundary when the active profile disallows
+            // silent billing-arrangement changes on fallback/substitution.
+            if settings.allow_billing_change_on_substitute == Some(false) && primary_is_sub_or_agent
+            {
+                let cand_is_sub_or_agent = crate::agents::is_agent_provider(&candidate.provider)
+                    || target_status(&self.catalog, &candidate)
+                        .billing
+                        .as_ref()
+                        .is_some_and(|b| b.kind == BillingKind::Subscription);
+                if !cand_is_sub_or_agent {
+                    failures.push(format!(
+                        "substitute advisor {} rejected: would switch from subscription/agent billing to metered API without allowBillingChangeOnFallback",
+                        candidate.reference()
+                    ));
+                    continue;
+                }
             }
             // Enforce full auth-pinning and read-only safety preflight when
             // invoking the arbitrator as an authorized temporary substitute advisor.
@@ -4649,9 +4701,7 @@ impl Service {
                 continue;
             }
             let role_desc = match sub_kind {
-                SubstituteKind::AuthorizedArbitrator => {
-                    "authorized substitute advisor (arbitrator role)"
-                }
+                SubstituteKind::AuthorizedArbitrator => "authorized substitute advisor",
                 _ => "configured fallback advisor",
             };
             progress(format!(
@@ -4665,9 +4715,15 @@ impl Service {
                     ""
                 }
             ));
+            let mut candidate_settings = settings.clone();
+            if sub_kind == SubstituteKind::AuthorizedArbitrator
+                && settings.arbitrator.timeout_seconds > 0
+            {
+                candidate_settings.timeout_seconds = settings.arbitrator.timeout_seconds;
+            }
             match self.converse(
                 &candidate,
-                settings,
+                &candidate_settings,
                 brief,
                 session_id,
                 prior_first_step.as_deref(),
@@ -5383,9 +5439,11 @@ impl Service {
             .unwrap_or_else(|_| Err("provider streamer panicked".to_owned()));
 
             if cancellation.is_cancelled() {
+                stop_turn();
                 return Err(cancelled_for(role).into());
             }
             if timed_out.load(Ordering::Acquire) {
+                stop_turn();
                 return Err(Failure::new(
                     FailureKind::Timeout,
                     format!(
@@ -5462,6 +5520,7 @@ impl Service {
                     .as_ref()
                     .is_none_or(|bridge| bridge.made_call(&call.id, inner).is_ok());
                 if cancellation.is_cancelled() {
+                    stop_turn();
                     return Err(cancelled_for(role).into());
                 }
                 if timed_out.load(Ordering::Acquire) {

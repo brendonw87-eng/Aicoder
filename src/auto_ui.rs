@@ -2282,8 +2282,10 @@ impl Panel {
                     });
                 } else {
                     for entry in self.history.iter().rev() {
+                        let conf_str = entry.format_confidence();
                         let threshold_note = entry
-                            .applied_threshold
+                            .effective_confidence()
+                            .and(entry.applied_threshold)
                             .map(|t| format!(", req >= {:.0}%", t * 100.0))
                             .unwrap_or_default();
                         rows.push(Row {
@@ -2291,11 +2293,8 @@ impl Panel {
                             section: false,
                             label: format!("#{} {} ({})", entry.id, entry.trigger, entry.category),
                             value: format!(
-                                "{} -> {} ({:.0}%{})",
-                                entry.from_phase,
-                                entry.to_phase,
-                                entry.confidence * 100.0,
-                                threshold_note,
+                                "{} -> {} ({conf_str}{threshold_note})",
+                                entry.from_phase, entry.to_phase,
                             ),
                             tag: entry.policy_outcome.clone(),
                             tone: if entry.succeeded {
@@ -3304,8 +3303,24 @@ fn dispatch_profiles_subcommand(
                 } else {
                     "off".to_owned()
                 };
+                let timeout_disp = match (
+                    p.advisor_timeout_seconds,
+                    p.advisor_retries,
+                    p.advisor_retry_on_timeout,
+                ) {
+                    (Some(t), Some(r), true) => {
+                        format!("  advTimeout={t}s(retries={r},retryTimeout=on)")
+                    }
+                    (Some(t), Some(r), false) => format!("  advTimeout={t}s(retries={r})"),
+                    (Some(t), None, true) => format!("  advTimeout={t}s(retryTimeout=on)"),
+                    (Some(t), None, false) => format!("  advTimeout={t}s"),
+                    (None, Some(r), true) => format!("  advRetries={r}(retryTimeout=on)"),
+                    (None, Some(r), false) => format!("  advRetries={r}"),
+                    (None, None, true) => "  advRetryTimeout=on".to_owned(),
+                    (None, None, false) => String::new(),
+                };
                 lines.push(format!(
-                    "  {marker}{:<16} role={:<12} L{}-L{}  exec={}  advisor={}  arb={}  ralph={}  ctx={}",
+                    "  {marker}{:<16} role={:<12} L{}-L{}  exec={}  advisor={}  arb={}  ralph={}  ctx={}{timeout_disp}",
                     p.name,
                     p.role.as_str(),
                     p.min_complexity,
@@ -3935,15 +3950,47 @@ fn dispatch_override_subcommand(session: &PreparedSession, args: &str) -> Comman
     let trimmed = args.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
         let st = session.auto.state_snapshot();
+        let status_detail = match st.effective_override_state() {
+            Some(ov) => format!(
+                "Override status: {} (requested profile={}, requested phase={}, scope={}, active profile={}, active phase={}){}",
+                ov.status.as_str(),
+                ov.requested_profile.as_deref().unwrap_or("auto"),
+                ov.requested_phase.map_or("auto", LifecyclePhase::as_str),
+                ov.scope_phase.map_or("session", LifecyclePhase::as_str),
+                if st.active_profile.is_empty() {
+                    "none"
+                } else {
+                    st.active_profile.as_str()
+                },
+                st.phase.as_str(),
+                ov.reason
+                    .as_deref()
+                    .map(|r| format!("\nDetail: {r}"))
+                    .unwrap_or_default()
+            ),
+            None => format!(
+                "Override status: none (active profile={}, active phase={})",
+                if st.active_profile.is_empty() {
+                    "none"
+                } else {
+                    st.active_profile.as_str()
+                },
+                st.phase.as_str()
+            ),
+        };
         return CommandOutcome::Message(format!(
-            "Active overrides: profile={}, phase={}\nUsage: /auto override <profile> | /auto override phase:<phase> | /auto override clear",
-            st.user_override_profile.as_deref().unwrap_or("none"),
-            st.user_override_phase
-                .map_or("none", LifecyclePhase::as_str)
+            "{status_detail}\nUsage: /auto override <profile> | /auto override phase:<phase> | /auto override clear"
         ));
     }
     if trimmed.eq_ignore_ascii_case("clear") || trimmed.eq_ignore_ascii_case("off") {
-        return match session.auto.set_override(None, None) {
+        return match session.auto.apply_override_with_session(
+            None,
+            None,
+            &session.runtime,
+            &session.advisor,
+            session.ralph.as_ref(),
+            &|| session.sync_auto_runtime(),
+        ) {
             Ok(msg) => CommandOutcome::Message(msg),
             Err(err) => CommandOutcome::Error(err),
         };
@@ -3953,16 +4000,27 @@ fn dispatch_override_subcommand(session: &PreparedSession, args: &str) -> Comman
             return CommandOutcome::Error(format!("unknown lifecycle phase {phase_str:?}"));
         };
         let cur_prof = session.auto.state_snapshot().user_override_profile;
-        return match session.auto.set_override(cur_prof, Some(phase)) {
+        return match session.auto.apply_override_with_session(
+            cur_prof,
+            Some(phase),
+            &session.runtime,
+            &session.advisor,
+            session.ralph.as_ref(),
+            &|| session.sync_auto_runtime(),
+        ) {
             Ok(msg) => CommandOutcome::Message(msg),
             Err(err) => CommandOutcome::Error(err),
         };
     }
     let cur_phase = session.auto.state_snapshot().user_override_phase;
-    match session
-        .auto
-        .set_override(Some(sanitize_profile_name(trimmed)), cur_phase)
-    {
+    match session.auto.apply_override_with_session(
+        Some(sanitize_profile_name(trimmed)),
+        cur_phase,
+        &session.runtime,
+        &session.advisor,
+        session.ralph.as_ref(),
+        &|| session.sync_auto_runtime(),
+    ) {
         Ok(msg) => CommandOutcome::Message(msg),
         Err(err) => CommandOutcome::Error(err),
     }
@@ -4032,10 +4090,11 @@ pub fn format_status(session: &PreparedSession) -> String {
     };
     let mut lines = vec![
         format!(
-            "Auto Mode: {} ({}, source={})",
+            "Auto Mode: {} ({}, source={}, global default={})",
             ov.mode.title(),
             mode_state,
-            ov.mode_source
+            ov.mode_source,
+            session.auto.with_store(|s| s.settings().mode.title())
         ),
         format!("Lifecycle phase: {}", ov.phase.title()),
         format!("Stage state: {}", ov.stage_state.title()),
@@ -4185,6 +4244,22 @@ pub fn format_status(session: &PreparedSession) -> String {
     }
     if let Some(ref notice) = ov.paused_verified_hardening_notice {
         lines.push(format!("Recovery available: {notice}"));
+    }
+    if let Some(ref notice) = session.auto.mismatched_profile_phase_recovery_notice() {
+        lines.push(format!("Profile/phase mismatch recovery: {notice}"));
+    }
+    if let Some(ref ov_st) = ov.override_state {
+        lines.push(format!(
+            "Profile override: {} (requested profile={}, phase={}{})",
+            ov_st.status.as_str(),
+            ov_st.requested_profile.as_deref().unwrap_or("auto"),
+            ov_st.requested_phase.map_or("auto", LifecyclePhase::as_str),
+            ov_st
+                .reason
+                .as_deref()
+                .map(|r| format!("; {r}"))
+                .unwrap_or_default()
+        ));
     }
     if let Some(ref warn) = ov.inconsistent_audit_notice {
         lines.push(format!(
@@ -4544,11 +4619,26 @@ pub fn format_external_status(
                 session.auto.workspace_root(),
             )
             .map(|(persisted_exec, persisted_thinking)| {
+                // Session JSONL only persists executor model/thinking changes;
+                // advisor and arbitrator bindings are re-applied from the active
+                // profile when a session opens, so avoid falsely reporting them
+                // as `off` when no live snapshot exists.
+                let active_prof = ov.settings.profiles.get(&ov.active_profile);
+                let cfg_adv = active_prof
+                    .filter(|p| p.advisor_enabled)
+                    .and_then(|p| p.advisor.as_ref())
+                    .filter(|t| t.is_configured())
+                    .map(|t| (t.reference(), t.thinking.clone()));
+                let cfg_arb = active_prof
+                    .filter(|p| p.arbitrator_enabled)
+                    .and_then(|p| p.arbitrator.as_ref())
+                    .filter(|t| t.is_configured())
+                    .map(|t| (t.reference(), t.thinking.clone()));
                 session.auto.detect_profile_drift_against(
                     &persisted_exec,
                     &persisted_thinking,
-                    None,
-                    None,
+                    cfg_adv.as_ref().map(|(r, t)| (r.as_str(), t.as_str())),
+                    cfg_arb.as_ref().map(|(r, t)| (r.as_str(), t.as_str())),
                 )
             })
         };
@@ -4628,6 +4718,22 @@ pub fn format_external_status(
     }
     if let Some(ref notice) = ov.paused_verified_hardening_notice {
         lines.push(format!("Recovery available: {notice}"));
+    }
+    if let Some(ref notice) = session.auto.mismatched_profile_phase_recovery_notice() {
+        lines.push(format!("Profile/phase mismatch recovery: {notice}"));
+    }
+    if let Some(ref ov_st) = ov.override_state {
+        lines.push(format!(
+            "Profile override: {} (requested profile={}, phase={}{})",
+            ov_st.status.as_str(),
+            ov_st.requested_profile.as_deref().unwrap_or("auto"),
+            ov_st.requested_phase.map_or("auto", LifecyclePhase::as_str),
+            ov_st
+                .reason
+                .as_deref()
+                .map(|r| format!("; {r}"))
+                .unwrap_or_default()
+        ));
     }
     if let Some(ref warn) = ov.inconsistent_audit_notice {
         lines.push(format!(
@@ -4716,12 +4822,27 @@ pub fn format_dry_run_report(prompt: &str, plan: &OrchestrationPlan) -> String {
             plan.complexity,
             plan.risk.as_str()
         ),
-        format!(
-            "  Confidence ({}): overall={conf_display}{thresh} (category={:.0}%, complexity={:.0}%)",
-            plan.confidence_kind,
-            plan.category_confidence * 100.0,
-            plan.complexity_confidence * 100.0
-        ),
+        if plan.effective_jev_confidence().is_some() {
+            format!(
+                "  Confidence ({}): overall={conf_display}{thresh} (category={:.0}%, complexity={:.0}%)",
+                plan.confidence_kind,
+                plan.category_confidence * 100.0,
+                plan.complexity_confidence * 100.0
+            )
+        } else {
+            format!(
+                "  Confidence ({}): {} (authority={})",
+                plan.confidence_kind,
+                match plan.decision_authority {
+                    crate::auto_lifecycle::DecisionAuthority::DeterministicPolicy => {
+                        "policy (deterministic)"
+                    }
+                    crate::auto_lifecycle::DecisionAuthority::UserOverride => "override (user)",
+                    _ => "unavailable",
+                },
+                plan.decision_authority.as_str()
+            )
+        },
         format!(
             "  Decision authority: {} (Jev status: {})",
             plan.decision_authority.as_str(),
@@ -4952,6 +5073,7 @@ mod tests {
             summarizer: "disabled".to_owned(),
             last_decision: None,
             pending_transition: None,
+            override_state: None,
             context_rotations: 0,
             audits_completed: 0,
             audit_attempts: 0,

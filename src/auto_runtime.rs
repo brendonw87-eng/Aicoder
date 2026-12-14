@@ -35,7 +35,8 @@ use crate::{
     agents,
     auto_config::{
         AutoSettings, AutoStore, ContextStrategy, EngineeringProfile, OperatingMode,
-        PortableAutoBundle, ProfileRole, RoleTarget, ValidationIssue, validate_settings,
+        PortableAutoBundle, ProfileRole, RiskLevel, RoleTarget, TaskCategory, ValidationIssue,
+        validate_settings,
     },
     auto_lifecycle::{
         AUDIT_RESULT_TOOL_NAME, AdvisorAuditApproval, ArchivedAuditAttempt, ArchivedSessionRecord,
@@ -44,18 +45,20 @@ use crate::{
         DecisionHistoryEntry, DecisionTrigger, HARDENING_RESOLUTION_TOOL_NAME,
         HardeningResolutionSubmission, LifecyclePhase, LiveAccountingSnapshot, LiveRoleStatus,
         LiveSessionSnapshot, MAX_AUDIT_CLARIFICATION_ATTEMPTS, NextAuditSchedule,
-        OrchestrationPlan, PendingStageDispatch, PendingTransition, PersistedAutoState,
-        ProfileDriftReport, RalphLifecycleStatus, RecoveryOutcome, RoleAssignmentDiff,
-        StageLifecycleState, TransitionStage, TransitionTransaction, audit_result_tool_parameters,
-        build_deterministic_audit_hardening_plan, build_deterministic_hardening_complete_plan,
-        build_deterministic_stage1_to_stage2_plan, check_budget, check_decision_gate,
-        check_total_budget, classify_and_plan_checkpoint, classify_and_plan_initial,
-        compute_next_audit_schedule, evaluate_hardening_acceptance, explain_history_entry,
-        extract_fenced_audit_result, extract_fenced_hardening_resolution,
+        OrchestrationPlan, OverrideStatus, PendingStageDispatch, PendingTransition,
+        PersistedAutoState, ProfileDriftReport, RalphLifecycleStatus, RecoveryOutcome,
+        RoleAssignmentDiff, RuntimeConsistencyIssue, RuntimeConsistencyReport, StageLifecycleState,
+        TransitionStage, TransitionTransaction, UserProfileOverrideState,
+        audit_result_tool_parameters, build_deterministic_audit_hardening_plan,
+        build_deterministic_hardening_complete_plan, build_deterministic_stage1_to_stage2_plan,
+        check_budget, check_decision_gate, check_total_budget, classify_and_plan_checkpoint,
+        classify_and_plan_initial, compute_next_audit_schedule, evaluate_hardening_acceptance,
+        explain_history_entry, extract_fenced_audit_result, extract_fenced_hardening_resolution,
         format_active_session_label, hardening_resolution_tool_parameters,
         is_periodic_audit_due_with_context, load_workspace_state_with_fallback,
         remove_live_session_snapshot, save_live_session_snapshot, save_workspace_state,
         substantive_changed_code_files_since, validate_audit_result_submission,
+        validate_profile_phase_compatibility,
     },
     background::BackgroundJobManager,
     catalog::Catalog,
@@ -215,6 +218,7 @@ pub struct AutoOverview {
     pub next_checkpoint: String,
     pub user_override_profile: Option<String>,
     pub user_override_phase: Option<LifecyclePhase>,
+    pub override_state: Option<UserProfileOverrideState>,
     pub archived_sessions_count: usize,
     pub by_model: BTreeMap<String, crate::summarizer::ModelUsageCounter>,
     pub has_unknown_metered_costs: bool,
@@ -545,15 +549,165 @@ impl AutoRuntime {
         lock(&self.state).detect_completed_stage2_recovery()
     }
 
+    /// Returns a recovery notice if persisted state has an incompatible
+    /// `(phase, active_profile)` pairing (such as Hardening running under `audit`)
+    /// or an unapplied pending user profile override.
+    pub fn mismatched_profile_phase_recovery_notice(&self) -> Option<String> {
+        let settings = self.settings();
+        lock(&self.state).detect_mismatched_profile_phase_recovery(&settings)
+    }
+
+    /// Evaluates full runtime/lifecycle consistency across phase, profile,
+    /// live executor, advisor/arbitrator bindings, effective permissions,
+    /// context ownership, and pending overrides before dispatching work.
+    pub fn check_runtime_consistency(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+    ) -> RuntimeConsistencyReport {
+        let settings = self.settings();
+        let st = lock(&self.state).clone();
+        let mut issues = Vec::new();
+        let effective_phase = match (st.phase, st.pre_pause_phase) {
+            (LifecyclePhase::Paused | LifecyclePhase::Blocked, Some(prev)) => prev,
+            (p, _) => p,
+        };
+        if !matches!(
+            effective_phase,
+            LifecyclePhase::Idle | LifecyclePhase::Completed | LifecyclePhase::Cancelled
+        ) && !st.active_profile.is_empty()
+        {
+            match settings.profiles.get(&st.active_profile) {
+                Some(prof) => {
+                    if let Err(err) =
+                        validate_profile_phase_compatibility(effective_phase, prof, &settings)
+                    {
+                        issues.push(RuntimeConsistencyIssue {
+                            code: "incompatible-profile-phase".to_owned(),
+                            message: err,
+                            requires_reconciliation: true,
+                        });
+                    }
+                    // Check live executor, advisor & arbitrator bindings.
+                    let drift = self.detect_profile_drift(session, advisor);
+                    for diff in drift.diffs {
+                        issues.push(RuntimeConsistencyIssue {
+                            code: format!("stale-{}-binding", diff.role.to_ascii_lowercase()),
+                            message: format!(
+                                "{} binding mismatch: configured {}, effective {}",
+                                diff.role, diff.configured, diff.effective
+                            ),
+                            requires_reconciliation: true,
+                        });
+                    }
+                }
+                None => {
+                    issues.push(RuntimeConsistencyIssue {
+                        code: "missing-active-profile".to_owned(),
+                        message: format!(
+                            "active profile {:?} is not defined in Auto Mode configuration",
+                            st.active_profile
+                        ),
+                        requires_reconciliation: true,
+                    });
+                }
+            }
+            if let Some(ref ctx_prof) = st.active_context_profile
+                && !ctx_prof.is_empty()
+                && ctx_prof != &st.active_profile
+            {
+                issues.push(RuntimeConsistencyIssue {
+                    code: "stale-context-ownership".to_owned(),
+                    message: format!(
+                        "active session context belongs to previous profile `{ctx_prof}` rather than committed profile `{}`",
+                        st.active_profile
+                    ),
+                    requires_reconciliation: true,
+                });
+            }
+            if let Some(bridge) = agents::bridge() {
+                let model = session.agent().state().model;
+                if agents::is_agent_api(&model.api) {
+                    let expects_audit_ro = effective_phase.is_audit()
+                        && agents::audit_read_only_enforcement(&model.provider)
+                            .uses_read_only_permission();
+                    let actual_ro = bridge.is_audit_read_only();
+                    if expects_audit_ro && !actual_ro {
+                        issues.push(RuntimeConsistencyIssue {
+                            code: "permission-mismatch-audit".to_owned(),
+                            message: format!(
+                                "Independent Audit phase requires read-only enforcement on {}, but audit_read_only is inactive",
+                                model.provider
+                            ),
+                            requires_reconciliation: true,
+                        });
+                    } else if !effective_phase.is_audit() && actual_ro {
+                        issues.push(RuntimeConsistencyIssue {
+                            code: "permission-mismatch-non-audit".to_owned(),
+                            message: format!(
+                                "Non-audit phase {} still has obsolete read-only audit restriction active",
+                                effective_phase.title()
+                            ),
+                            requires_reconciliation: true,
+                        });
+                    }
+                }
+            }
+        }
+        if st.has_pending_override_to_apply()
+            && let Some(ov) = st.effective_override_state()
+        {
+            issues.push(RuntimeConsistencyIssue {
+                code: "pending-override".to_owned(),
+                message: format!(
+                    "pending override (profile={}, phase={}, status={}) has not yet been applied",
+                    ov.requested_profile.as_deref().unwrap_or("auto"),
+                    ov.requested_phase.map_or("auto", LifecyclePhase::as_str),
+                    ov.status.as_str()
+                ),
+                requires_reconciliation: true,
+            });
+        }
+        if st.has_unverified_legacy_hardening_advisor_flag() {
+            issues.push(RuntimeConsistencyIssue {
+                code: "unverified-hardening-advisor-flag".to_owned(),
+                message: "legacy pre-implementation hardening advisor marker set without a bound post-fix approval".to_owned(),
+                requires_reconciliation: true,
+            });
+        }
+        RuntimeConsistencyReport {
+            phase: st.phase,
+            active_profile: st.active_profile,
+            issues,
+        }
+    }
+
+    /// Clears `RoleId::Lifecycle` out of `WaitingForUserApproval` whenever no
+    /// pending transition awaits approval, preventing the bottom activity bar
+    /// from remaining stuck on a consumed/superseded/rejected approval prompt.
+    fn clear_pending_approval_activity(&self, summary: &str) {
+        if self
+            .activity
+            .snapshot()
+            .role(RoleId::Lifecycle)
+            .is_some_and(|r| r.state == ActivityState::WaitingForUserApproval)
+        {
+            self.activity
+                .clear_role(RoleId::Lifecycle, ActivityState::Idle, summary);
+        }
+    }
+
     /// Returns `true` when Full Auto is active, unpaused, and persisted state
     /// contains a deterministic continuation (an undispatched committed stage
-    /// transition or a completed Stage 1 / Stage 2 audit result) that should
+    /// transition, a completed Stage 1 / Stage 2 audit result, a mismatched
+    /// lifecycle/profile recovery, or an unapplied pending override) that should
     /// reconcile automatically upon `-continue` / `-resume` / application restart.
     pub fn should_auto_reconcile_on_startup(&self) -> bool {
         if !self.is_active() {
             return false;
         }
-        if self.settings().mode != OperatingMode::Full {
+        let settings = self.settings();
+        if settings.mode != OperatingMode::Full {
             return false;
         }
         let st = lock(&self.state);
@@ -563,8 +717,12 @@ impl AutoRuntime {
         st.pending_stage_dispatch
             .as_ref()
             .is_some_and(|d| !d.dispatched && d.target_phase == st.phase)
+            || st.stage_state == StageLifecycleState::TransitionCommitted
             || st.detect_completed_stage1_recovery().is_some()
             || st.detect_completed_stage2_recovery().is_some()
+            || st
+                .detect_mismatched_profile_phase_recovery(&settings)
+                .is_some()
     }
 
     /// Atomically marks a durable [`PendingStageDispatch`] as dispatched so a
@@ -1133,6 +1291,9 @@ impl AutoRuntime {
 
         let settings = self.settings();
         let mut st_snap = lock(&self.state).clone();
+        if st_snap.pending_transition.is_none() {
+            self.clear_pending_approval_activity(st_snap.phase.title());
+        }
         if st_snap.paused || st_snap.phase.is_terminal_or_halted() {
             self.sync_live_snapshot(session, advisor, ralph);
             return ReconcileOutcome {
@@ -1160,6 +1321,36 @@ impl AutoRuntime {
                 ..ReconcileOutcome::default()
             };
         }
+
+        // Safe-boundary reconciliation BEFORE any continuation or checkpoint:
+        // 1. Clean up any legacy pre-implementation hardening advisor marker.
+        // 2. Atomically reconcile an incompatible `(phase, active_profile)`
+        //    (e.g. 2.3.5 Hardening running under `audit`) or apply any pending
+        //    validated user override so no incompatible turn is ever dispatched!
+        let (pre_transitioned, pre_notices) = match self.reconcile_profile_phase_and_override(
+            session,
+            advisor,
+            ralph,
+            sync_runtime,
+        ) {
+            Ok((switched, rec_notices)) => {
+                st_snap = lock(&self.state).clone();
+                (switched, rec_notices)
+            }
+            Err(err) => {
+                let reason = format!(
+                    "Safe-boundary profile/phase reconciliation failed ({err}); paused without dispatching an incompatible team."
+                );
+                self.pause(Some(reason.clone()));
+                self.sync_session_label(session);
+                self.sync_live_snapshot(session, advisor, ralph);
+                return ReconcileOutcome {
+                    paused: true,
+                    notices: vec![reason],
+                    ..ReconcileOutcome::default()
+                };
+            }
+        };
 
         let turn_failed = matches!(source, ReconcileSource::PostTurn { turn_failed: true });
         if turn_failed && settings.rate_limit_recovery.never_fallback_to_metered {
@@ -1221,14 +1412,18 @@ impl AutoRuntime {
                     st_snap = lock(&self.state).clone();
                 } else {
                     self.sync_live_snapshot(session, advisor, ralph);
+                    let mut out_notices = pre_notices;
+                    out_notices.push(format!(
+                        "Delivering pending {} dispatch ({}).",
+                        pending.target_phase.title(),
+                        pending.reason
+                    ));
                     return ReconcileOutcome {
+                        rotated: pre_transitioned,
+                        transitioned: pre_transitioned,
                         follow_up_prompt: Some(pending.prompt),
                         dispatch_id: Some(pending.dispatch_id),
-                        notices: vec![format!(
-                            "Delivering pending {} dispatch ({}).",
-                            pending.target_phase.title(),
-                            pending.reason
-                        )],
+                        notices: out_notices,
                         ..ReconcileOutcome::default()
                     };
                 }
@@ -1250,7 +1445,7 @@ impl AutoRuntime {
             adv_ov.snapshot.changes as usize
         };
 
-        let mut notices = Vec::new();
+        let mut notices = pre_notices;
 
         // -------------------------------------------------------------------
         // Phase 1: Independent Audit Stage 1
@@ -1749,76 +1944,118 @@ impl AutoRuntime {
                     && !input.has_unresolved_objections
                     && !input.advisor_paused;
                 if only_missing_hardening_advisor {
-                    match advisor.review_hardening_phase(&st_snap, last_assistant_text, cancel) {
-                        crate::advisor_runtime::AuditAdvisorReviewOutcome::Approved {
-                            consultation_id,
-                            summary,
-                            advisor_identity,
-                            timestamp_ms,
-                            verdict,
-                            review_purpose,
-                        } => {
-                            let audit_id = st_snap
-                                .active_audit
-                                .as_ref()
-                                .or(st_snap.last_audit_result.as_ref())
-                                .map(|a| a.audit_id.clone())
-                                .unwrap_or_else(|| {
-                                    format!("hardening-{}", st_snap.hardening_cycles_in_task)
-                                });
-                            let approval = AdvisorAuditApproval {
-                                audit_id,
-                                stage: 0,
-                                result_revision: st_snap.hardening_cycles_in_task,
-                                content_hash: format!(
-                                    "hardening-cycle-{}",
-                                    st_snap.hardening_cycles_in_task
-                                ),
-                                advisor_identity,
+                    let audit_id_lookup = st_snap
+                        .active_audit
+                        .as_ref()
+                        .or(st_snap.last_audit_result.as_ref())
+                        .map(|a| a.audit_id.clone())
+                        .unwrap_or_else(|| {
+                            format!("hardening-{}", st_snap.hardening_cycles_in_task.max(1))
+                        });
+                    let audit_hash_lookup = st_snap
+                        .active_audit
+                        .as_ref()
+                        .map(|a| a.effective_content_hash())
+                        .unwrap_or_default();
+                    if let Some(existing) = advisor.find_matching_hardening_approval(
+                        &audit_id_lookup,
+                        st_snap.hardening_cycles_in_task.max(1),
+                        &audit_hash_lookup,
+                    ) {
+                        let cid = existing.consultation_id;
+                        self.mark_hardening_advisor_approved(existing);
+                        st_snap = lock(&self.state).clone();
+                        notices.push(format!(
+                            "Reused existing valid Hardening advisor approval (#{cid}) for audit `{audit_id_lookup}`."
+                        ));
+                        acceptance = evaluate_hardening_acceptance(
+                            &st_snap,
+                            &settings,
+                            &self.catalog,
+                            &input,
+                            false,
+                        );
+                    } else {
+                        match advisor.review_hardening_phase(&st_snap, last_assistant_text, cancel)
+                        {
+                            crate::advisor_runtime::AuditAdvisorReviewOutcome::Approved {
                                 consultation_id,
-                                review_purpose,
-                                verdict,
+                                summary,
+                                advisor_identity,
                                 timestamp_ms,
-                                outstanding_objections: Vec::new(),
-                            };
-                            self.mark_hardening_advisor_approved(approval);
-                            st_snap = lock(&self.state).clone();
-                            notices.push(format!(
-                                "Hardening advisor review (#{consultation_id}) approved: {summary}"
-                            ));
-                            acceptance = evaluate_hardening_acceptance(
-                                &st_snap,
-                                &settings,
-                                &self.catalog,
-                                &input,
-                                false,
-                            );
-                        }
-                        crate::advisor_runtime::AuditAdvisorReviewOutcome::Revise {
-                            consultation_id,
-                            prompt,
-                            summary,
-                        } => {
-                            self.sync_live_snapshot(session, advisor, ralph);
-                            notices.push(format!(
-                                "Hardening advisor review (#{consultation_id}) requested revisions before returning to sustained development: {summary}"
-                            ));
-                            return ReconcileOutcome {
-                                follow_up_prompt: Some(prompt),
-                                notices,
-                                ..ReconcileOutcome::default()
-                            };
-                        }
-                        crate::advisor_runtime::AuditAdvisorReviewOutcome::Paused { reason } => {
-                            self.pause(Some(reason.clone()));
-                            self.sync_session_label(session);
-                            self.sync_live_snapshot(session, advisor, ralph);
-                            notices.push(reason);
-                            return ReconcileOutcome {
-                                paused: true,
-                                notices,
-                                ..ReconcileOutcome::default()
-                            };
+                                verdict,
+                                review_purpose,
+                            } => {
+                                let audit_id = st_snap
+                                    .active_audit
+                                    .as_ref()
+                                    .or(st_snap.last_audit_result.as_ref())
+                                    .map(|a| a.audit_id.clone())
+                                    .unwrap_or_else(|| {
+                                        format!("hardening-{}", st_snap.hardening_cycles_in_task)
+                                    });
+                                let approval = AdvisorAuditApproval {
+                                    audit_id,
+                                    stage: 0,
+                                    result_revision: st_snap.hardening_cycles_in_task.max(1),
+                                    content_hash: st_snap
+                                        .active_audit
+                                        .as_ref()
+                                        .map(|a| a.effective_content_hash())
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "hardening-cycle-{}",
+                                                st_snap.hardening_cycles_in_task.max(1)
+                                            )
+                                        }),
+                                    advisor_identity,
+                                    consultation_id,
+                                    review_purpose,
+                                    verdict,
+                                    timestamp_ms,
+                                    outstanding_objections: Vec::new(),
+                                };
+                                self.mark_hardening_advisor_approved(approval);
+                                st_snap = lock(&self.state).clone();
+                                notices.push(format!(
+                                    "Hardening advisor review (#{consultation_id}) approved: {summary}"
+                                ));
+                                acceptance = evaluate_hardening_acceptance(
+                                    &st_snap,
+                                    &settings,
+                                    &self.catalog,
+                                    &input,
+                                    false,
+                                );
+                            }
+                            crate::advisor_runtime::AuditAdvisorReviewOutcome::Revise {
+                                consultation_id,
+                                prompt,
+                                summary,
+                            } => {
+                                self.sync_live_snapshot(session, advisor, ralph);
+                                notices.push(format!(
+                                    "Hardening advisor review (#{consultation_id}) requested revisions before returning to sustained development: {summary}"
+                                ));
+                                return ReconcileOutcome {
+                                    follow_up_prompt: Some(prompt),
+                                    notices,
+                                    ..ReconcileOutcome::default()
+                                };
+                            }
+                            crate::advisor_runtime::AuditAdvisorReviewOutcome::Paused {
+                                reason,
+                            } => {
+                                self.pause(Some(reason.clone()));
+                                self.sync_session_label(session);
+                                self.sync_live_snapshot(session, advisor, ralph);
+                                notices.push(reason);
+                                return ReconcileOutcome {
+                                    paused: true,
+                                    notices,
+                                    ..ReconcileOutcome::default()
+                                };
+                            }
                         }
                     }
                 }
@@ -1890,10 +2127,17 @@ impl AutoRuntime {
 
                 // Hardening still incomplete: plan continuation (background wait, bounded follow-up, or pause).
                 match self.plan_phase_continuation(session, advisor, ralph, made_progress) {
-                    ContinuationAction::ContinuePhase { prompt, reason } => {
+                    ContinuationAction::ContinuePhase { mut prompt, reason } => {
+                        let commits_note = self.hardening_corrective_commits_summary(&st_snap);
+                        if !commits_note.is_empty() {
+                            prompt.push_str("\n\nExisting Corrective Work:");
+                            prompt.push_str(&commits_note);
+                        }
                         notices.push(format!("Auto Mode continuing Hardening: {reason}"));
                         self.sync_live_snapshot(session, advisor, ralph);
                         return ReconcileOutcome {
+                            rotated: pre_transitioned,
+                            transitioned: pre_transitioned,
                             follow_up_prompt: Some(prompt),
                             notices,
                             ..ReconcileOutcome::default()
@@ -2190,7 +2434,10 @@ impl AutoRuntime {
         if let Some(cli_mode) = self.cli_mode_override {
             self.mode_atomic
                 .store(encode_mode(cli_mode), Ordering::Release);
-        } else if current_source != "session-override" {
+        } else if !matches!(
+            current_source.as_str(),
+            "session-override" | "resumed-mission"
+        ) {
             self.mode_atomic
                 .store(encode_mode(store_mode), Ordering::Release);
             *lock(&self.mode_source) = if project_sets_mode {
@@ -2223,9 +2470,17 @@ impl AutoRuntime {
         let mut store = lock(&self.store);
         let result = edit(&mut store);
         if result.is_ok() {
-            let new_mode = store.settings().mode;
-            self.mode_atomic
-                .store(encode_mode(new_mode), Ordering::Release);
+            let current_source = lock(&self.mode_source).clone();
+            if self.cli_mode_override.is_none()
+                && !matches!(
+                    current_source.as_str(),
+                    "session-override" | "resumed-mission" | "cli-override"
+                )
+            {
+                let new_mode = store.settings().mode;
+                self.mode_atomic
+                    .store(encode_mode(new_mode), Ordering::Release);
+            }
             *lock(&self.engine) = None;
         }
         result
@@ -2234,19 +2489,32 @@ impl AutoRuntime {
     /// Switches operating mode (`Manual`, `Assisted`, `Full`) and saves it in `scope`.
     pub fn set_mode(&self, scope: Scope, mode: OperatingMode) -> Result<(), String> {
         self.edit_store(|store| store.set(scope, "mode", json!(mode.as_str())))?;
-        *lock(&self.mode_source) = match scope {
-            Scope::Project => "project-config".to_owned(),
-            Scope::Global => "global-config".to_owned(),
+        let store_effective = lock(&self.store).settings().mode;
+        // Apply the user's requested mode immediately even if a trusted project
+        // layer shadows global `mode` (marking the truthful source).
+        self.mode_atomic.store(encode_mode(mode), Ordering::Release);
+        *lock(&self.mode_source) = if store_effective == mode {
+            match scope {
+                Scope::Project => "project-config".to_owned(),
+                Scope::Global => "global-config".to_owned(),
+            }
+        } else {
+            "session-override".to_owned()
         };
-        {
+        let phase_title = {
             let mut st = lock(&self.state);
             if mode == OperatingMode::Manual {
                 self.cancel();
                 st.pending_transition = None;
+                st.last_effective_mode = Some(OperatingMode::Manual);
             } else {
                 st.last_effective_mode = Some(mode);
             }
             let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            st.phase.title()
+        };
+        if mode == OperatingMode::Manual {
+            self.clear_pending_approval_activity(phase_title);
         }
         self.record_session_event("mode_change", json!({ "mode": mode.as_str() }));
         Ok(())
@@ -2264,7 +2532,12 @@ impl AutoRuntime {
         *lock(&self.mode_source) = source.to_owned();
         if mode == OperatingMode::Manual {
             self.cancel();
-            lock(&self.state).pending_transition = None;
+            let phase_title = {
+                let mut st = lock(&self.state);
+                st.pending_transition = None;
+                st.phase.title()
+            };
+            self.clear_pending_approval_activity(phase_title);
         } else {
             let mut st = lock(&self.state);
             if st.last_effective_mode != Some(mode) {
@@ -2934,7 +3207,7 @@ impl AutoRuntime {
                     complexity: st.current_complexity.unwrap_or(4),
                     risk: st.current_risk.map_or("high", |r| r.as_str()).to_owned(),
                     selected_profile: target_profile_name.clone(),
-                    confidence: 1.0,
+                    confidence: 0.0,
                     jev_confidence: None,
                     jev_recommendation: "user-profile-reapply".to_owned(),
                     confidence_kind: "user-override".to_owned(),
@@ -3024,7 +3297,7 @@ impl AutoRuntime {
                     .map_or("moderate", |r| r.as_str())
                     .to_owned(),
                 selected_profile: target_profile_name.clone(),
-                confidence: 1.0,
+                confidence: 0.0,
                 jev_confidence: None,
                 jev_recommendation: "user-profile-reapply".to_owned(),
                 confidence_kind: "user-override".to_owned(),
@@ -3096,6 +3369,8 @@ impl AutoRuntime {
         }
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         self.record_session_event("paused", json!({ "reason": st.pause_reason }));
+        drop(st);
+        self.clear_pending_approval_activity("Paused");
     }
 
     /// Marks the active task as explicitly Blocked (will not silently resume).
@@ -3110,6 +3385,8 @@ impl AutoRuntime {
         }
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         self.record_session_event("blocked", json!({ "reason": reason }));
+        drop(st);
+        self.clear_pending_approval_activity("Blocked");
     }
 
     /// Cancels the active Auto Mode task cleanly; cancelled tasks stay cancelled
@@ -3129,6 +3406,8 @@ impl AutoRuntime {
         st.phase = LifecyclePhase::Cancelled;
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         self.record_session_event("cancelled", json!({ "reason": st.pause_reason }));
+        drop(st);
+        self.clear_pending_approval_activity("Cancelled");
     }
 
     /// Resumes Auto Mode from a paused, blocked, or cancelled state.
@@ -3157,8 +3436,14 @@ impl AutoRuntime {
         if self.is_active() {
             st.last_effective_mode = Some(self.mode());
         }
+        let phase_title = st.phase.title();
+        let has_pending = st.pending_transition.is_some();
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         self.record_session_event("resumed", json!({ "phase": st.phase.as_str() }));
+        drop(st);
+        if !has_pending {
+            self.clear_pending_approval_activity(phase_title);
+        }
     }
 
     /// Resumes Auto Mode with live runtime handles:
@@ -3383,7 +3668,17 @@ impl AutoRuntime {
         }
 
         // Validate & apply active profile BEFORE unpausing so failures never silently fall back!
-        if let Err(err) = self.apply_active_profile(session, advisor, sync_advisor) {
+        // Skip direct `apply_active_profile` when the active profile is incompatible with the
+        // effective phase (e.g., 2.3.5 Hardening stuck on `audit`) or a pending override is
+        // queued; `reconcile_lifecycle` immediately below will atomically reconcile it!
+        advisor.clear_unavailable_cooldowns();
+        let settings_now = self.settings();
+        let needs_safe_profile_reconcile = st_snap
+            .detect_mismatched_profile_phase_recovery(&settings_now)
+            .is_some();
+        if !needs_safe_profile_reconcile
+            && let Err(err) = self.apply_active_profile(session, advisor, sync_advisor)
+        {
             let reason = format!(
                 "Cannot resume: configured profile `{}` failed validation ({err}); keeping mission paused without falling back to a previous provider or metered API.",
                 st_snap.active_profile
@@ -3768,32 +4063,442 @@ impl AutoRuntime {
         self.persist_background_jobs();
     }
 
-    /// Sets or clears explicit user profile or phase overrides (Section 7 & 21:
-    /// user overrides ALWAYS take precedence over Jev!).
+    /// Sets or clears explicit user profile or phase overrides.
+    ///
+    /// Validates the requested profile (existence, provider/auth/reasoning
+    /// readiness, and phase compatibility) immediately, clearly distinguishing
+    /// a requested/validated pending override from an applied override.
     pub fn set_override(
         &self,
         profile: Option<String>,
         phase: Option<LifecyclePhase>,
     ) -> Result<String, String> {
         let settings = self.settings();
-        if let Some(ref p) = profile
-            && !settings.profiles.contains_key(p)
-        {
-            return Err(format!("unknown engineering profile {p:?}"));
+        let current_phase = lock(&self.state).phase;
+        let current_active = lock(&self.state).active_profile.clone();
+        if profile.is_none() && phase.is_none() {
+            let mut st = lock(&self.state);
+            st.user_override_profile = None;
+            st.user_override_phase = None;
+            st.override_state = None;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            self.invalidate_cache();
+            return Ok("Cleared Auto Mode overrides; normal policy selection restored.".to_owned());
         }
-        let mut st = lock(&self.state);
-        st.user_override_profile = profile.clone();
-        st.user_override_phase = phase;
-        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        let target_phase = phase.unwrap_or(current_phase);
+        if let Some(ref p) = profile {
+            let Some(prof) = settings.profiles.get(p) else {
+                let reason = format!("unknown engineering profile {p:?}");
+                self.record_rejected_override(profile.clone(), phase, &reason);
+                return Err(reason);
+            };
+            if let Err(compat_err) =
+                validate_profile_phase_compatibility(target_phase, prof, &settings)
+            {
+                self.record_rejected_override(profile.clone(), phase, &compat_err);
+                return Err(compat_err);
+            }
+            if let Err(val_err) = self.validate_profile_for_switch(prof) {
+                self.record_rejected_override(profile.clone(), phase, &val_err);
+                return Err(val_err);
+            }
+        }
+        let already_applied = profile.as_deref().is_none_or(|p| p == current_active)
+            && phase.is_none_or(|ph| ph == current_phase);
+        let now = now_millis();
+        let scope_phase = if target_phase.is_audit() || target_phase == LifecyclePhase::Hardening {
+            Some(target_phase)
+        } else {
+            None
+        };
+        let status = if already_applied {
+            OverrideStatus::Applied
+        } else {
+            OverrideStatus::Validated
+        };
+        let ov_state = UserProfileOverrideState {
+            requested_profile: profile.clone(),
+            requested_phase: phase,
+            status,
+            scope_phase,
+            requested_at_ms: now,
+            applied_at_ms: already_applied.then_some(now),
+            reason: (!already_applied)
+                .then_some("validated; queued for next safe execution boundary".to_owned()),
+        };
+        {
+            let mut st = lock(&self.state);
+            st.user_override_profile = profile.clone();
+            st.user_override_phase = phase;
+            st.override_state = Some(ov_state);
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
         self.invalidate_cache();
-        Ok(match (profile, phase) {
-            (None, None) => "Cleared Auto Mode overrides; Jev classification restored.".to_owned(),
-            (p, ph) => format!(
-                "Pinned override: profile={}, phase={}",
-                p.as_deref().unwrap_or("auto"),
-                ph.map_or("auto", LifecyclePhase::as_str)
-            ),
+        Ok(if already_applied {
+            format!(
+                "Override applied: profile={}, phase={} (already active)",
+                profile.as_deref().unwrap_or("auto"),
+                phase.map_or("auto", LifecyclePhase::as_str)
+            )
+        } else {
+            format!(
+                "Override pending (validated): profile={}, phase={} — will apply at the next safe execution boundary (currently running: {}).",
+                profile.as_deref().unwrap_or("auto"),
+                phase.map_or("auto", LifecyclePhase::as_str),
+                if current_active.is_empty() {
+                    "none"
+                } else {
+                    current_active.as_str()
+                }
+            )
         })
+    }
+
+    fn record_rejected_override(
+        &self,
+        profile: Option<String>,
+        phase: Option<LifecyclePhase>,
+        reason: &str,
+    ) {
+        let mut st = lock(&self.state);
+        st.override_state = Some(UserProfileOverrideState {
+            requested_profile: profile,
+            requested_phase: phase,
+            status: OverrideStatus::Rejected,
+            scope_phase: None,
+            requested_at_ms: now_millis(),
+            applied_at_ms: None,
+            reason: Some(reason.to_owned()),
+        });
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    /// Validates and applies `/auto override <profile>` immediately when at a
+    /// safe execution boundary (not streaming), or stages it as `Validated`
+    /// pending the next safe boundary when a turn or tool is currently running.
+    pub fn apply_override_with_session(
+        &self,
+        profile: Option<String>,
+        phase: Option<LifecyclePhase>,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_runtime: &dyn Fn(),
+    ) -> Result<String, String> {
+        let msg = self.set_override(profile.clone(), phase)?;
+        if profile.is_none() && phase.is_none() {
+            self.sync_live_snapshot(session, advisor, ralph);
+            return Ok(msg);
+        }
+        // Do NOT interrupt a running tool or model turn unsafely!
+        if session.agent().state().is_streaming {
+            self.sync_live_snapshot(session, advisor, ralph);
+            return Ok(msg);
+        }
+        let (switched, notices) =
+            self.reconcile_profile_phase_and_override(session, advisor, ralph, sync_runtime)?;
+        self.sync_live_snapshot(session, advisor, ralph);
+        if switched {
+            let st = lock(&self.state).clone();
+            let detail = if notices.is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", notices.join("\n"))
+            };
+            Ok(format!(
+                "Override applied atomically: active profile is now `{}` in phase {}.{detail}",
+                st.active_profile,
+                st.phase.title()
+            ))
+        } else {
+            Ok(msg)
+        }
+    }
+
+    /// Safe-boundary atomic reconciliation for:
+    /// 1. Legacy poisoned `hardeningAdvisorReviewed = true` without bound approval.
+    /// 2. Incompatible `(phase, active_profile)` (e.g., 2.3.5 Hardening stuck on `audit`).
+    /// 3. Unapplied `Pending` / `Validated` user profile or phase overrides.
+    pub fn reconcile_profile_phase_and_override(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_runtime: &dyn Fn(),
+    ) -> Result<(bool, Vec<String>), String> {
+        let mut notices = Vec::new();
+        let settings = self.settings();
+
+        // 1. Clear unverified legacy pre-implementation hardening advisor marker
+        //    so mandatory post-fix independent review is never silently skipped.
+        {
+            let mut st = lock(&self.state);
+            if st.has_unverified_legacy_hardening_advisor_flag() {
+                let prev_cid = st.hardening_advisor_consultation_id;
+                st.hardening_advisor_reviewed = false;
+                st.hardening_advisor_consultation_id = None;
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                notices.push(format!(
+                    "Cleared unverified legacy pre-implementation hardening advisor marker (consultation #{}); mandatory independent post-fix review remains required before lifting feature freeze.",
+                    prev_cid.map_or_else(|| "?".to_owned(), |id| id.to_string())
+                ));
+            }
+        }
+
+        let st = lock(&self.state).clone();
+        if matches!(
+            st.phase,
+            LifecyclePhase::Idle
+                | LifecyclePhase::Completed
+                | LifecyclePhase::Cancelled
+                | LifecyclePhase::Paused
+                | LifecyclePhase::Blocked
+        ) {
+            return Ok((false, notices));
+        }
+
+        // 2. Determine whether current `(phase, active_profile)` is incompatible
+        //    OR whether a validated/pending override requests a different profile/phase.
+        let active_incompatible = !st.active_profile.is_empty()
+            && settings
+                .profiles
+                .get(&st.active_profile)
+                .map(|p| validate_profile_phase_compatibility(st.phase, p, &settings).is_err())
+                .unwrap_or(true);
+        let pending_ov = st.effective_override_state().filter(|ov| {
+            matches!(
+                ov.status,
+                OverrideStatus::Pending | OverrideStatus::Validated
+            ) && (ov
+                .requested_profile
+                .as_deref()
+                .is_some_and(|p| p != st.active_profile)
+                || ov.requested_phase.is_some_and(|ph| ph != st.phase))
+        });
+
+        if !active_incompatible && pending_ov.is_none() {
+            return Ok((false, notices));
+        }
+
+        let (target_phase, target_profile_name, is_override_driven, rationale) =
+            if active_incompatible {
+                // Non-destructive recovery from incompatible profile/phase (e.g. Hardening + audit).
+                let preferred_override = pending_ov
+                    .as_ref()
+                    .and_then(|ov| ov.requested_profile.as_deref())
+                    .filter(|name| {
+                        settings.profiles.get(*name).is_some_and(|p| {
+                            validate_profile_phase_compatibility(st.phase, p, &settings).is_ok()
+                        })
+                    });
+                let resolved = preferred_override
+                    .or_else(|| match st.phase {
+                        LifecyclePhase::Hardening => settings.resolved_hardening_profile(),
+                        LifecyclePhase::IndependentAuditStage1
+                        | LifecyclePhase::IndependentAuditStage2 => settings.resolved_audit_profile(),
+                        _ => settings
+                            .resolved_return_profile()
+                            .or(settings.default_profile.as_deref()),
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "no compatible engineering profile configured to recover {} from incompatible profile `{}`",
+                            st.phase.title(),
+                            st.active_profile
+                        )
+                    })?
+                    .to_owned();
+                let commits_note = self.hardening_corrective_commits_summary(&st);
+                let rat = format!(
+                    "Non-destructive recovery: reconciled incompatible ({}, `{}`) -> profile `{resolved}` while preserving all completed audit results, approvals, findings, commits, budgets, and Ralph progress.{commits_note}",
+                    st.phase.title(),
+                    st.active_profile
+                );
+                (st.phase, resolved, false, rat)
+            } else {
+                let ov = pending_ov.expect("checked above");
+                let target_ph = ov.requested_phase.unwrap_or(st.phase);
+                let target_pr = ov
+                    .requested_profile
+                    .clone()
+                    .unwrap_or_else(|| st.active_profile.clone());
+                let Some(prof) = settings.profiles.get(&target_pr) else {
+                    let err = format!("unknown engineering profile {target_pr:?}");
+                    self.record_rejected_override(ov.requested_profile, ov.requested_phase, &err);
+                    notices.push(format!("Rejected pending override: {err}"));
+                    return Ok((false, notices));
+                };
+                if let Err(compat_err) =
+                    validate_profile_phase_compatibility(target_ph, prof, &settings)
+                {
+                    self.record_rejected_override(
+                        ov.requested_profile,
+                        ov.requested_phase,
+                        &compat_err,
+                    );
+                    notices.push(format!(
+                        "Rejected incompatible pending override: {compat_err}"
+                    ));
+                    return Ok((false, notices));
+                }
+                if let Err(val_err) = self.validate_profile_for_switch(prof) {
+                    self.record_rejected_override(
+                        ov.requested_profile,
+                        ov.requested_phase,
+                        &val_err,
+                    );
+                    return Err(val_err);
+                }
+                let rat = format!(
+                    "Applied validated user override at safe execution boundary: {} (`{}`) -> {} (`{target_pr}`).",
+                    st.phase.title(),
+                    st.active_profile,
+                    target_ph.title()
+                );
+                (target_ph, target_pr, true, rat)
+            };
+
+        let target_prof = settings
+            .profiles
+            .get(&target_profile_name)
+            .ok_or_else(|| format!("target profile `{target_profile_name}` missing from config"))?;
+        let context_strategy = if target_profile_name != st.active_profile
+            || target_phase != st.phase
+            || target_prof.context_policy == ContextStrategy::FreshSession
+        {
+            ContextStrategy::FreshSession
+        } else {
+            ContextStrategy::Continue
+        };
+
+        let plan = OrchestrationPlan {
+            trigger: if is_override_driven {
+                DecisionTrigger::ExplicitUserRequest
+            } else {
+                DecisionTrigger::LifecycleRecovery
+            },
+            is_continuation: true,
+            is_substantive: true,
+            category: st
+                .current_category
+                .unwrap_or(TaskCategory::FeatureFreezeHardening),
+            complexity: st.current_complexity.unwrap_or(5),
+            risk: st.current_risk.unwrap_or(RiskLevel::High),
+            overall_confidence: 0.0,
+            jev_confidence: None,
+            jev_recommendation: if is_override_driven {
+                "user-override-applied".to_owned()
+            } else {
+                "profile-phase-recovery".to_owned()
+            },
+            decision_authority: if is_override_driven {
+                DecisionAuthority::UserOverride
+            } else {
+                DecisionAuthority::DeterministicPolicy
+            },
+            jev_recommendation_status: if is_override_driven {
+                "user-override".to_owned()
+            } else {
+                "deterministic-recovery".to_owned()
+            },
+            confidence_kind: if is_override_driven {
+                "user-override".to_owned()
+            } else {
+                "deterministic-recovery".to_owned()
+            },
+            applied_threshold: None,
+            recommended_profile: Some(target_profile_name.clone()),
+            effective_profile: Some(target_profile_name.clone()),
+            target_phase,
+            activate_ralph: target_prof.ralph_enabled
+                && target_phase == LifecyclePhase::Implementation,
+            enable_advisor: target_prof.advisor_enabled,
+            context_strategy,
+            trigger_audit: false,
+            escalate_specialist: false,
+            requires_user_approval: false,
+            pause_required: false,
+            accepted_by_policy: true,
+            warnings: Vec::new(),
+            rejections: Vec::new(),
+            rationale,
+            jev_model: settings.decision.model.clone(),
+            jev_cached: false,
+            jev_duration_ms: 0,
+            jev_input_tokens: 0,
+            jev_cost_usd: 0.0,
+            ..OrchestrationPlan::default()
+        };
+
+        let mut tx_notices = self.execute_plan(&plan, session, advisor, ralph, sync_runtime)?;
+        notices.append(&mut tx_notices);
+
+        // Update override status cleanly to `Applied` (scoped to phase for protected phases).
+        {
+            let mut st_mut = lock(&self.state);
+            let now = now_millis();
+            if st_mut.user_override_profile.as_deref() == Some(target_profile_name.as_str())
+                || is_override_driven
+            {
+                let scope_phase =
+                    if target_phase.is_audit() || target_phase == LifecyclePhase::Hardening {
+                        Some(target_phase)
+                    } else {
+                        None
+                    };
+                st_mut.override_state = Some(UserProfileOverrideState {
+                    requested_profile: Some(target_profile_name.clone()),
+                    requested_phase: st_mut.user_override_phase,
+                    status: OverrideStatus::Applied,
+                    scope_phase,
+                    requested_at_ms: st_mut
+                        .override_state
+                        .as_ref()
+                        .map_or(now, |o| o.requested_at_ms),
+                    applied_at_ms: Some(now),
+                    reason: Some("applied atomically at safe execution boundary".to_owned()),
+                });
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st_mut);
+            }
+        }
+        Ok((true, notices))
+    }
+
+    /// Inspects local git history (read-only) to summarize any corrective commits
+    /// already landed since `active_audit.source_revision` so Hardening recovery
+    /// verifies existing work rather than repeating completed implementation.
+    fn hardening_corrective_commits_summary(&self, st: &PersistedAutoState) -> String {
+        if st.phase != LifecyclePhase::Hardening {
+            return String::new();
+        }
+        let Some(base_rev) = st
+            .active_audit
+            .as_ref()
+            .map(|a| a.source_revision.trim())
+            .filter(|r| !r.is_empty() && *r != "unknown")
+        else {
+            return String::new();
+        };
+        let out = std::process::Command::new("git")
+            .args(["log", "--oneline", &format!("{base_rev}..HEAD")])
+            .current_dir(&self.workspace_root)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Recognized {} existing corrective commit(s) ahead of audited revision `{base_rev}` (HEAD: {}); inspect and verify existing commits rather than repeating completed fixes.",
+                        lines.len(),
+                        lines[0]
+                    )
+                }
+            }
+            _ => String::new(),
+        }
     }
 
     /// Resets workspace Auto Mode lifecycle state, cache, and counters.
@@ -3804,6 +4509,7 @@ impl AutoRuntime {
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &fresh);
         self.invalidate_cache();
         self.invalidate_ralph_cache();
+        self.clear_pending_approval_activity("Idle");
         self.record_session_event("reset", json!({}));
     }
 
@@ -4266,6 +4972,7 @@ impl AutoRuntime {
         let last_decision = st.history.back().cloned();
         let audit_attempts = st.audit_attempts_in_task.max(st.audits_in_task);
         let audit_restarts = st.audit_restarts_in_task;
+        let override_state = st.effective_override_state();
         AutoOverview {
             mode: settings.mode,
             mode_source,
@@ -4322,8 +5029,9 @@ impl AutoRuntime {
             active_background_jobs,
             completed_background_jobs,
             next_checkpoint,
-            user_override_profile: st.user_override_profile,
+            user_override_profile: st.user_override_profile.clone(),
             user_override_phase: st.user_override_phase,
+            override_state,
             archived_sessions_count,
             by_model: st.budgets.by_model,
             has_unknown_metered_costs: st.budgets.has_unknown_metered_costs,
@@ -4705,6 +5413,29 @@ impl AutoRuntime {
                 plan: None,
             };
         }
+        // Safe-boundary profile/phase/override reconciliation BEFORE consulting
+        // Jev or dispatching the user prompt so an incompatible profile or
+        // pending override is ALWAYS applied atomically first.
+        let mut pre_prompt_notices: Vec<String> = Vec::new();
+        match self.reconcile_profile_phase_and_override(session, advisor, ralph, sync_advisor) {
+            Ok((_, mut rec_notices)) => {
+                pre_prompt_notices.append(&mut rec_notices);
+            }
+            Err(err) => {
+                let reason = format!(
+                    "Profile/phase reconciliation failed prior to turn dispatch ({err}); paused without dispatching an incompatible team."
+                );
+                self.pause(Some(reason.clone()));
+                self.sync_session_label(session);
+                self.sync_live_snapshot(session, advisor, ralph);
+                return PromptHookResult::Paused { reason, plan: None };
+            }
+        }
+        for n in pre_prompt_notices {
+            self.notices.push(NOTICE_KIND, n);
+        }
+        let st_snapshot = lock(&self.state).clone();
+
         // Deterministic lifecycle invariant (Section 6 & 7): if a completed
         // Stage 1 or Stage 2 audit result is already persisted, reconcile it
         // deterministically BEFORE consulting Jev so Jev's discretionary
@@ -5031,11 +5762,24 @@ impl AutoRuntime {
     ) -> Result<(Vec<String>, Option<String>, Option<String>), String> {
         let pending = lock(&self.state)
             .pending_transition
-            .take()
+            .clone()
             .ok_or_else(|| "No pending Auto Mode transition awaits approval.".to_owned())?;
-        let mut plan = pending.plan;
+        let mut plan = pending.plan.clone();
         plan.requires_user_approval = false;
         let prev_phase = lock(&self.state).phase;
+        let settings = self.settings();
+
+        // Re-validate pending transition compatibility before mutating state!
+        if let Some(ref target_prof_name) = plan.effective_profile
+            && !target_prof_name.is_empty()
+        {
+            let prof = settings.profiles.get(target_prof_name).ok_or_else(|| {
+                format!(
+                    "pending transition target profile {target_prof_name:?} is no longer defined"
+                )
+            })?;
+            validate_profile_phase_compatibility(plan.target_phase, prof, &settings)?;
+        }
 
         // Special deterministic Stage 1 -> Stage 2 progression path preserving
         // Stage 1 evidence and building the authoritative Stage 2 prompt.
@@ -5062,6 +5806,7 @@ impl AutoRuntime {
                 Some(session),
                 advisor.consultation_count(),
             )?;
+            self.clear_pending_approval_activity("Independent Audit Stage 2");
             sync_advisor();
             self.sync_live_snapshot(session, advisor, ralph);
             return Ok((
@@ -5078,6 +5823,7 @@ impl AutoRuntime {
         match result {
             Ok(notices) => {
                 let st_after = lock(&self.state).clone();
+                self.clear_pending_approval_activity(st_after.phase.title());
                 let next_prompt = if st_after.phase == LifecyclePhase::IndependentAuditStage1
                     && prev_phase != LifecyclePhase::IndependentAuditStage1
                 {
@@ -5131,8 +5877,8 @@ impl AutoRuntime {
                 Ok((notices, follow_up, dispatch_id))
             }
             Err(err) => {
-                let st = lock(&self.state);
-                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                // Preserve pending_transition on rollback so the user sees the
+                // exact failure and can retry or reject cleanly.
                 self.sync_live_snapshot(session, advisor, ralph);
                 Err(err)
             }
@@ -5355,6 +6101,17 @@ impl AutoRuntime {
                     0,
                     0.0,
                 );
+                if plan.requires_user_approval {
+                    let summary = self.stage_assisted_plan(
+                        &plan,
+                        eval_trigger.as_str(),
+                        session,
+                        advisor,
+                        ralph,
+                    );
+                    self.notices.push(NOTICE_KIND, summary);
+                    return Ok(Some(plan));
+                }
                 let notices = self.execute_plan(&plan, session, advisor, ralph, sync_advisor)?;
                 for n in notices {
                     self.notices.push(NOTICE_KIND, n);
@@ -5676,18 +6433,9 @@ impl AutoRuntime {
         }
 
         if plan.requires_user_approval {
-            let summary = format_plan_approval_summary(&plan);
-            let mut st = lock(&self.state);
-            st.pending_transition = Some(PendingTransition {
-                created_at_ms: now_millis(),
-                plan: plan.clone(),
-                prompt_summary: eval_trigger.as_str().to_owned(),
-            });
-            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
-            drop(st);
-            self.record_history(&plan, false, "awaiting-approval");
+            let summary =
+                self.stage_assisted_plan(&plan, eval_trigger.as_str(), session, advisor, ralph);
             self.notices.push(NOTICE_KIND, summary);
-            self.sync_live_snapshot(session, advisor, ralph);
             return Ok(Some(plan));
         }
 
@@ -5798,16 +6546,17 @@ impl AutoRuntime {
             st.budgets.advisor.output_tokens =
                 st.budgets.advisor.output_tokens.saturating_add(d_adv_out);
             st.budgets.advisor.is_subscription_or_agent = adv_sub;
-            if !adv_sub && d_adv_cost.is_finite() && d_adv_cost > 0.0 {
-                st.budgets.advisor.metered_cost_usd += d_adv_cost;
-            }
             let mut attributed = 0usize;
+            let mut metered_records_cost = 0.0_f64;
             for rec in &new_adv_records {
                 if let Some((prov, model_id)) = rec.target.split_once('/') {
                     let is_sub = agents::is_agent_provider(prov)
                         || rec.billing.to_ascii_lowercase().contains("subscription")
                         || rec.billing.to_ascii_lowercase().contains("agent sign-in");
                     if !is_sub {
+                        if rec.metered_cost_usd.is_finite() && rec.metered_cost_usd > 0.0 {
+                            metered_records_cost += rec.metered_cost_usd;
+                        }
                         let tok = rec
                             .input_tokens
                             .saturating_add(rec.output_tokens)
@@ -5826,6 +6575,16 @@ impl AutoRuntime {
                     }
                     attributed += 1;
                 }
+            }
+            // Record actual metered cost incurred by either a metered primary advisor
+            // OR an authorized metered substitute/fallback advisor without ever
+            // double-counting or attributing subscription-backed calls as metered.
+            if attributed > 0 {
+                if metered_records_cost > 0.0 {
+                    st.budgets.advisor.metered_cost_usd += metered_records_cost;
+                }
+            } else if !adv_sub && d_adv_cost.is_finite() && d_adv_cost > 0.0 {
+                st.budgets.advisor.metered_cost_usd += d_adv_cost;
             }
             if attributed == 0 && !adv_sub && !ov.settings.provider.is_empty() {
                 let unknown =
@@ -6433,6 +7192,13 @@ impl AutoRuntime {
             st.last_audit_result = Some(audit.clone());
         }
         let remaining = st.open_blocking_findings_count();
+        if resolved_now > 0 {
+            // New corrective resolutions supersede any pre-resolution advisor check;
+            // require a fresh independent hardening review of the resolved state.
+            st.hardening_advisor_reviewed = false;
+            st.hardening_advisor_consultation_id = None;
+            st.hardening_advisor_approval = None;
+        }
         if resolved_now > 0 || remaining == 0 {
             st.hardening_resolution_submitted = true;
         }
@@ -6911,6 +7677,8 @@ impl AutoRuntime {
         session: Option<&SessionRuntime>,
         advisor_consultations_now: u32,
     ) -> Result<(String, String), String> {
+        let _tx_guard = lock(&self.transition_lock);
+        let settings = self.settings();
         let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
         let (_, git_commit, _) = read_git_snapshot(&self.workspace_root);
         let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
@@ -6921,6 +7689,15 @@ impl AutoRuntime {
                     "cannot advance audit stage 1 from phase {}",
                     st.phase.as_str()
                 ));
+            }
+            if !st.active_profile.is_empty()
+                && let Some(prof) = settings.profiles.get(&st.active_profile)
+            {
+                validate_profile_phase_compatibility(
+                    LifecyclePhase::IndependentAuditStage2,
+                    prof,
+                    &settings,
+                )?;
             }
             let stage1_record = st.active_audit.clone().filter(|a| a.stage == 1);
             let audit_id = stage1_record
@@ -7034,10 +7811,12 @@ impl AutoRuntime {
                 ),
                 budget_note: String::new(),
             };
+            st.pending_transition = None;
             st.push_history(stage_entry);
-            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            save_workspace_state(&self.agent_dir, &self.workspace_root, &st)?;
             (prompt, dispatch_id, st.clone())
         };
+        self.clear_pending_approval_activity("Independent Audit Stage 2");
         if let Some(sess) = session {
             self.sync_session_label_for_state(sess, &st_snap);
         }
@@ -7376,12 +8155,29 @@ impl AutoRuntime {
                 self.check_tx_failure_injection(TransitionStage::HandoverValidated)?;
             }
 
-            // Stage 4: Resolve & validate destination engineering profile, models, auth & capabilities.
-            let target_profile = settings.profiles.get(&to_profile_name).cloned();
+            // Stage 4: Resolve & validate destination engineering profile, phase
+            // compatibility, executor/advisor/arbitrator assignments, provider
+            // availability, auth pins, and reasoning capabilities BEFORE any mutation!
+            let target_profile = if to_profile_name.is_empty() {
+                None
+            } else {
+                let prof = settings.profiles.get(&to_profile_name).cloned().ok_or_else(|| {
+                    format!(
+                        "destination engineering profile {to_profile_name:?} is not defined in Auto Mode configuration; refusing to commit phase {} on the previous team",
+                        to_phase.title()
+                    )
+                })?;
+                validate_profile_phase_compatibility(to_phase, &prof, &settings)?;
+                Some(prof)
+            };
             let dest_ralph_enabled = target_profile.as_ref().is_some_and(|p| p.ralph_enabled);
             let resolved_executor: Option<(llm::Model, String)> =
                 if let Some(ref prof) = target_profile {
-                    Some(self.resolve_executor_model(&prof.executor)?)
+                    let (model, thinking, val_warnings) = self.validate_profile_for_switch(prof)?;
+                    for w in val_warnings {
+                        notices.push(w);
+                    }
+                    Some((model, thinking))
                 } else {
                     None
                 };
@@ -7395,30 +8191,52 @@ impl AutoRuntime {
 
             // Section 14: Suspend active Ralph mission cleanly before entering a
             // non-Ralph audit or hardening phase so iterations are never lost or
-            // consumed during audit/hardening turns (without cancelling user-owned
-            // Ralph loops during ordinary Implementation).
+            // consumed during audit/hardening turns (including loops owned by a
+            // previous session).
             let entering_non_ralph_gate = !dest_ralph_enabled
                 && (to_phase.is_audit() || to_phase == LifecyclePhase::Hardening);
-            if entering_non_ralph_gate
-                && let Some(ralph_rt) = ralph
-                && let Some(ref active_loop) = active_ralph
-                && active_loop.status == LoopStatus::Active
+            if entering_non_ralph_gate && let Some(ralph_rt) = ralph {
+                let candidate_loop = active_ralph
+                    .clone()
+                    .filter(|l| l.status == LoopStatus::Active)
+                    .or_else(|| {
+                        ralph_rt.store().list(false).ok().and_then(|loops| {
+                            loops.into_iter().find(|l| l.status == LoopStatus::Active)
+                        })
+                    });
+                if let Some(active_loop) = candidate_loop {
+                    ralph_rt
+                        .store()
+                        .suspend_for_phase(&active_loop.name)
+                        .map_err(|e| {
+                            format!("failed suspending Ralph loop {:?}: {e}", active_loop.name)
+                        })?;
+                    ralph_rt.sync_agent_reporting();
+                    suspended_ralph_loop = Some(active_loop.name.clone());
+                    notices.push(format!(
+                        "Suspended Ralph loop {:?} at iteration {}/{} during {} (progress preserved).",
+                        active_loop.name,
+                        active_loop.iteration,
+                        active_loop.max_iterations,
+                        to_phase.title()
+                    ));
+                } else if lock(&self.state).suspended_ralph_loop.is_none()
+                    && let Ok(loops) = ralph_rt.store().list(false)
+                    && let Some(paused_loop) =
+                        loops.into_iter().find(|l| l.status == LoopStatus::Paused)
+                {
+                    suspended_ralph_loop = Some(paused_loop.name);
+                }
+            }
+
+            // If crossing a permission boundary (Audit <-> non-Audit) or switching
+            // profiles, close any live coding-agent sessions so the destination
+            // phase never reuses an external agent session with stale permissions
+            // or prior-profile context ownership.
+            if (from_phase.is_audit() != to_phase.is_audit() || from_profile != to_profile_name)
+                && let Some(bridge) = agents::bridge()
             {
-                ralph_rt
-                    .store()
-                    .suspend_for_phase(&active_loop.name)
-                    .map_err(|e| {
-                        format!("failed suspending Ralph loop {:?}: {e}", active_loop.name)
-                    })?;
-                ralph_rt.sync_agent_reporting();
-                suspended_ralph_loop = Some(active_loop.name.clone());
-                notices.push(format!(
-                    "Suspended Ralph loop {:?} at iteration {}/{} during {} (progress preserved).",
-                    active_loop.name,
-                    active_loop.iteration,
-                    active_loop.max_iterations,
-                    to_phase.title()
-                ));
+                bridge.close_live_coding_sessions();
             }
 
             // Stage 5 & 6: Apply context strategy & switch session/models atomically.
@@ -7534,14 +8352,19 @@ impl AutoRuntime {
                     ));
                 }
             }
-            if plan.context_strategy != ContextStrategy::Continue {
-                self.activity
-                    .clear_role(RoleId::Lifecycle, ActivityState::Idle, to_phase.title());
-            }
+            // Always clear `RoleId::Lifecycle` out of `WaitingForUserApproval`
+            // or `RotatingContext` on transition completion (including `Continue`).
+            self.activity
+                .clear_role(RoleId::Lifecycle, ActivityState::Idle, to_phase.title());
 
-            // Apply Advisor & Arbitrator overrides for destination profile WITHOUT losing counters/objections!
+            // Apply Advisor & Arbitrator overrides cleanly for destination profile!
+            // When transitioning across lifecycle phases or rotating to a fresh
+            // session, clear prior-phase satisfied gates so the new phase's advisor
+            // and arbitrator (e.g. Audit Opus -> Hardening Astra) bind atomically.
             if let Some(ref prof) = target_profile {
-                let applied = advisor.apply_profile_override(prof);
+                let phase_or_session_changed = to_phase != from_phase || rotated_session;
+                let applied =
+                    advisor.apply_profile_override_for_transition(prof, phase_or_session_changed);
                 if !applied {
                     notices.push(
                         "Retained active advisor oversight because a mandatory review or objection remains unresolved."
@@ -7767,7 +8590,39 @@ impl AutoRuntime {
                 }
                 st.previous_profile = (!from_profile.is_empty()).then_some(from_profile.clone());
                 st.active_profile = to_profile_name.clone();
+                st.active_context_profile = Some(to_profile_name.clone());
                 st.phase = to_phase;
+                // Automatically supersede any phase-scoped or now-incompatible
+                // user override on a mandatory phase transition (e.g., temporary
+                // `hardening` override MUST NOT stick after exiting Hardening to
+                // Sustained development, nor `audit` after entering Hardening!).
+                if to_phase != from_phase {
+                    let should_supersede = st
+                        .effective_override_state()
+                        .and_then(|o| o.scope_phase)
+                        .is_some_and(|sp| sp != to_phase)
+                        || st
+                            .user_override_profile
+                            .as_deref()
+                            .is_some_and(|p| p != to_profile_name);
+                    if should_supersede && st.user_override_profile.is_some() {
+                        let prev_req = st.user_override_profile.take();
+                        let prev_ph = st.user_override_phase.take();
+                        st.override_state = Some(UserProfileOverrideState {
+                            requested_profile: prev_req,
+                            requested_phase: prev_ph,
+                            status: OverrideStatus::Superseded,
+                            scope_phase: None,
+                            requested_at_ms: now_millis(),
+                            applied_at_ms: None,
+                            reason: Some(format!(
+                                "superseded by committed transition {} -> {}",
+                                from_phase.as_str(),
+                                to_phase.as_str()
+                            )),
+                        });
+                    }
+                }
                 st.pending_transition = None;
                 st.pending_stage_dispatch = None;
                 st.stage_state = StageLifecycleState::TransitionCommitted;
@@ -8163,7 +9018,9 @@ impl AutoRuntime {
             (st.task_id.max(1), st.suspended_ralph_loop.clone())
         };
         let fallback_existing_name = if suspended_name.is_none() {
-            ralph_rt.store().list(false).ok().and_then(|loops| {
+            ralph_rt.store().list(false).ok().and_then(|mut loops| {
+                // Prefer most recently started/updated paused loop over lexical order.
+                loops.sort_by(|a, b| b.started_at.cmp(&a.started_at).then(a.name.cmp(&b.name)));
                 loops
                     .iter()
                     .find(|l| l.status == LoopStatus::Paused)
@@ -8268,18 +9125,33 @@ impl AutoRuntime {
     ) -> AuthoritativeState {
         let st = lock(&self.state).clone();
         let adv_snapshot = advisor.authoritative_snapshot();
-        let ralph_auth =
-            ralph
-                .and_then(|r| r.current().ok().flatten())
-                .map(|l| AuthoritativeRalph {
-                    name: l.name,
-                    status: format!("{:?}", l.status).to_lowercase(),
-                    iteration: l.iteration,
-                    max_iterations: l.max_iterations,
-                    claimed_iteration: l.claimed_iteration,
-                    task_file: l.task_file,
-                    reflect_every: l.reflect_every,
-                });
+        let ralph_auth = ralph
+            .and_then(|r| {
+                r.current().ok().flatten().or_else(|| {
+                    st.suspended_ralph_loop
+                        .as_deref()
+                        .and_then(|name| r.store().named(name).ok())
+                        .or_else(|| {
+                            r.store().list(false).ok().and_then(|mut loops| {
+                                loops.sort_by(|a, b| {
+                                    b.started_at.cmp(&a.started_at).then(a.name.cmp(&b.name))
+                                });
+                                loops.into_iter().find(|l| {
+                                    matches!(l.status, LoopStatus::Paused | LoopStatus::Active)
+                                })
+                            })
+                        })
+                })
+            })
+            .map(|l| AuthoritativeRalph {
+                name: l.name,
+                status: format!("{:?}", l.status).to_lowercase(),
+                iteration: l.iteration,
+                max_iterations: l.max_iterations,
+                claimed_iteration: l.claimed_iteration,
+                task_file: l.task_file,
+                reflect_every: l.reflect_every,
+            });
         let (git_branch, git_commit, dirty_files) = read_git_snapshot(&self.workspace_root);
         let (_, _, recorded_checks, outstanding_verification) = advisor.verification_signals();
 
@@ -8748,9 +9620,13 @@ fn is_loopback_http_url(raw: &str) -> bool {
 }
 
 fn format_plan_approval_summary(plan: &OrchestrationPlan) -> String {
+    let conf_clause = match plan.effective_jev_confidence() {
+        Some(c) => format!("confidence {:.0}%", c * 100.0),
+        None => format!("authority {}", plan.decision_authority.as_str()),
+    };
     format!(
         "Assisted Auto recommendation:\n\
-         - Classification: {} (complexity L{}, risk {}, confidence {:.0}%)\n\
+         - Classification: {} (complexity L{}, risk {}, {conf_clause})\n\
          - Profile: {}\n\
          - Phase: {}\n\
          - Ralph: {} | Context: {}\n\
@@ -8759,7 +9635,6 @@ fn format_plan_approval_summary(plan: &OrchestrationPlan) -> String {
         plan.category.title(),
         plan.complexity,
         plan.risk.as_str(),
-        plan.overall_confidence * 100.0,
         plan.effective_profile
             .as_deref()
             .unwrap_or("(retain current)"),
@@ -10133,7 +11008,48 @@ mod tests {
 
     #[test]
     fn transactional_rollback_at_every_stage_preserves_session_model_advisor_ralph_and_archive() {
-        let (root, _catalog, session, advisor_rt, auto_rt) = build_fixture("tx-every-stage");
+        let (root, catalog, session, advisor_rt, auto_rt) = build_fixture("tx-every-stage");
+        let openai_id = catalog.provider("openai").unwrap().models()[0].id.clone();
+        let anth_id = catalog.provider("anthropic").unwrap().models()[0]
+            .id
+            .clone();
+        auto_rt
+            .edit_store(|s| {
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "sustained".to_owned(),
+                        role: ProfileRole::Sustained,
+                        executor: RoleTarget::new(
+                            "openai",
+                            &openai_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        ralph_enabled: true,
+                        ralph_max_iterations: 20,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "audit".to_owned(),
+                        role: ProfileRole::Audit,
+                        categories: vec![TaskCategory::IndependentAudit],
+                        executor: RoleTarget::new(
+                            "anthropic",
+                            &anth_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        context_policy: ContextStrategy::FreshSession,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let ralph_rt = RalphRuntime::attach(
             &session,
             ralph::Store::new(root.join("work"), session.agent().session_id()),
@@ -10271,7 +11187,46 @@ mod tests {
 
     #[test]
     fn audit_stage1_withholds_prior_narrative_and_stage2_restores_it() {
-        let (root, _catalog, session, advisor_rt, auto_rt) = build_fixture("audit-isolation");
+        let (root, catalog, session, advisor_rt, auto_rt) = build_fixture("audit-isolation");
+        let openai_id = catalog.provider("openai").unwrap().models()[0].id.clone();
+        let anth_id = catalog.provider("anthropic").unwrap().models()[0]
+            .id
+            .clone();
+        auto_rt
+            .edit_store(|s| {
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "sustained".to_owned(),
+                        role: ProfileRole::Sustained,
+                        executor: RoleTarget::new(
+                            "openai",
+                            &openai_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "audit".to_owned(),
+                        role: ProfileRole::Audit,
+                        categories: vec![TaskCategory::IndependentAudit],
+                        executor: RoleTarget::new(
+                            "anthropic",
+                            &anth_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        context_policy: ContextStrategy::FreshSession,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
         // Seed a realistic prior handover narrative in AutoRuntime state.
         let prior_marker = "PRIOR_EXECUTOR_CONCLUSION_XYZ_9876";
         {
@@ -10429,7 +11384,27 @@ mod tests {
     #[test]
     fn summarizer_budget_exhaustion_enforces_pause_and_authorized_fallback_without_overbudget_calls()
      {
-        let (root, _catalog, session, advisor_rt, auto_rt) = build_fixture("sum-budget-exhaust");
+        let (root, catalog, session, advisor_rt, auto_rt) = build_fixture("sum-budget-exhaust");
+        let openai_id = catalog.provider("openai").unwrap().models()[0].id.clone();
+        auto_rt
+            .edit_store(|s| {
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "sustained".to_owned(),
+                        role: ProfileRole::Sustained,
+                        executor: RoleTarget::new(
+                            "openai",
+                            &openai_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
 
         // Configure summarizer enabled with maxCallsPerTask = 1 and Pause on exhausted budget.
         auto_rt

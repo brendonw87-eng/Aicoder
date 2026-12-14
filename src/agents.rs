@@ -198,11 +198,10 @@ pub fn audit_read_only_enforcement(provider: &str) -> AuditReadOnlyEnforcement {
         "muse-code" => AuditReadOnlyEnforcement::Enforced(
             "Muse Code official :read-only permissionProfile + approvalMode=denyUnmatched",
         ),
-        "copilot-cli" | "opencode" | "kimi-cli" | "mistral-vibe" | "devin" | "grok-cli" => {
-            AuditReadOnlyEnforcement::ModeRequested(
-                "ACP read-only/plan mode requested where offered by the agent; write approvals declined",
-            )
-        }
+        "copilot-cli" | "opencode" | "opencode-cli" | "kimi-cli" | "mistral-vibe" | "devin"
+        | "devin-cli" | "grok-cli" | "grok-build" => AuditReadOnlyEnforcement::ModeRequested(
+            "ACP read-only/plan mode requested where offered by the agent; write approvals declined",
+        ),
         "antigravity" | "kiro-cli" => AuditReadOnlyEnforcement::Unavailable(
             "Provider does not guarantee external read-only enforcement; retaining user's explicit permissions policy (audit prompt read-only rule is advisory only)",
         ),
@@ -2636,6 +2635,8 @@ struct Live {
     turn: Option<Arc<Turn>>,
     /// What `session` may do without asking.
     permissions: Permissions,
+    /// Whether `session` was opened under Independent Audit read-only enforcement.
+    audit_read_only: bool,
     /// Whether `session` continues one the agent had from before.
     resumed: bool,
     /// Whether the agent turned out not to have the remembered session any
@@ -2674,6 +2675,7 @@ impl Live {
             digest: String::new(),
             turn: None,
             permissions: Permissions::Ask,
+            audit_read_only: false,
             resumed: false,
             forgotten: false,
             warned: false,
@@ -2724,6 +2726,7 @@ impl Live {
         *lock(&self.context) = SessionContext::default();
         self.users = 0;
         self.digest.clear();
+        self.audit_read_only = false;
         self.resumed = false;
         self.rested = false;
         self.told_of_advisor = false;
@@ -3014,8 +3017,15 @@ impl Bridge {
             offered.push(crate::agents_relay::ADVISOR_TOOL);
         }
         if include_auto_tools {
-            offered.push(crate::agents_relay::AUDIT_RESULT_TOOL);
-            offered.push(crate::agents_relay::HARDENING_RESOLUTION_TOOL);
+            let audit_ro = self.audit_read_only.load(Ordering::Acquire);
+            if audit_ro {
+                // During read-only Independent Audits, authorize ONLY audit
+                // submission (never hardening resolution).
+                offered.push(crate::agents_relay::AUDIT_RESULT_TOOL);
+            } else {
+                offered.push(crate::agents_relay::AUDIT_RESULT_TOOL);
+                offered.push(crate::agents_relay::HARDENING_RESOLUTION_TOOL);
+            }
         }
         Some(McpServer {
             name: crate::agents_relay::SERVER.to_owned(),
@@ -3040,6 +3050,40 @@ impl Bridge {
 
     pub fn set_mcp_servers(&self, servers: Vec<McpServer>) {
         *lock(&self.mcp_servers) = servers;
+    }
+
+    /// Whether Independent Audit read-only enforcement is currently active.
+    pub fn is_audit_read_only(&self) -> bool {
+        self.audit_read_only.load(Ordering::Acquire)
+    }
+
+    /// Returns the effective coding-turn permission policy for `provider`,
+    /// taking both active audit read-only enforcement and planner read-only
+    /// mode into account (never misreporting `Full` during a read-only audit).
+    pub fn effective_coding_permissions(&self, provider: &str, planning: bool) -> Permissions {
+        let audit_ro = self.audit_read_only.load(Ordering::Acquire)
+            && audit_read_only_enforcement(provider).uses_read_only_permission();
+        if planning || audit_ro {
+            Permissions::ReadOnly
+        } else {
+            self.permissions()
+        }
+    }
+
+    /// Closes all currently live coding-agent sessions (e.g. during an atomic
+    /// lifecycle/profile handover so the destination phase never reuses an
+    /// external agent session with stale permissions or context ownership).
+    pub fn close_live_coding_sessions(&self) {
+        let handles: Vec<Arc<Mutex<Live>>> = lock(&self.live)
+            .iter()
+            .filter(|(k, _)| k.contains("|coding|"))
+            .map(|(_, v)| Arc::clone(v))
+            .collect();
+        for handle in handles {
+            let mut live = lock(&handle);
+            live.close();
+            live.rested = false;
+        }
     }
 
     /// The tool families to register with the agent loop: one per driver.
@@ -3904,27 +3948,46 @@ impl Bridge {
         // choice, or planning began or ended), or the servers that go with
         // it did: the agent is told, or, where it cannot change a session
         // that exists, another is opened.
+        let audit_ro = role == Role::Coding
+            && self.audit_read_only.load(Ordering::Acquire)
+            && audit_read_only_enforcement(&model.provider).uses_read_only_permission();
         let mut widened = false;
-        if live.session.is_some() && (live.permissions != permissions || live.servers != servers) {
-            let allowed_more = live.permissions != permissions;
-            let switched = live
-                .session
-                .as_mut()
-                .expect("checked above")
-                .set_permissions_with(permissions, &servers);
-            match switched {
-                Ok(true) => {
-                    live.permissions = permissions;
-                    live.servers.clone_from(&servers);
-                    widened = allowed_more && permissions == Permissions::Full;
-                }
-                Ok(false) => {
-                    live.close();
-                    live.forgotten = true;
-                }
-                Err(failure) => {
-                    live.close();
-                    return Err(failed(failure));
+        if live.session.is_some()
+            && (live.permissions != permissions
+                || live.servers != servers
+                || live.audit_read_only != audit_ro)
+        {
+            if live.audit_read_only != audit_ro {
+                // Crossing the Independent Audit read-only boundary (e.g.
+                // Audit <-> Hardening or Implementation) MUST NOT reuse the
+                // prior external agent session in place; close cleanly so a
+                // fresh session opens with the exact destination permissions
+                // and MCP server set.
+                live.close();
+                live.rested = false;
+                live.forgotten = true;
+            } else {
+                let allowed_more = live.permissions != permissions;
+                let switched = live
+                    .session
+                    .as_mut()
+                    .expect("checked above")
+                    .set_permissions_with(permissions, &servers);
+                match switched {
+                    Ok(true) => {
+                        live.permissions = permissions;
+                        live.audit_read_only = audit_ro;
+                        live.servers.clone_from(&servers);
+                        widened = allowed_more && permissions == Permissions::Full;
+                    }
+                    Ok(false) => {
+                        live.close();
+                        live.forgotten = true;
+                    }
+                    Err(failure) => {
+                        live.close();
+                        return Err(failed(failure));
+                    }
                 }
             }
         }
@@ -3932,20 +3995,25 @@ impl Bridge {
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
+        let servers_sig = servers_digest(&servers);
         // Is this still the conversation the agent session has been in?
         let same = live.session.is_some()
             && live.model == model.id
+            && live.permissions == permissions
+            && live.servers == servers
             && users.len() >= live.users
             && digest(&users[..live.users]) == live.digest;
         let model_changed = live.session.is_some() && live.model != model.id;
         // A session put to rest for sitting unused is taken up where it was
         // left, when this is still the conversation it was in and it would
-        // be allowed what it was.
+        // be allowed what it was (matching permissions, model, AND MCP servers).
         let mut resume = (live.session.is_none()
             && live.rested
             && role == Role::Coding
             && !live.agent_session.is_empty()
             && live.permissions == permissions
+            && live.model == model.id
+            && live.servers == servers
             && users.len() >= live.users
             && digest(&users[..live.users]) == live.digest)
             .then(|| (live.agent_session.clone(), live.users));
@@ -3956,8 +4024,11 @@ impl Bridge {
             .then(|| lock(&live.context).current());
         if !same {
             // A change of model continues the agent's session under the new
-            // one; a different conversation starts another.
+            // one ONLY when permissions and MCP servers remained compatible;
+            // a permission/server change or different conversation starts fresh.
             if model_changed
+                && live.permissions == permissions
+                && live.servers == servers
                 && users.len() >= live.users
                 && digest(&users[..live.users]) == live.digest
                 && !live.agent_session.is_empty()
@@ -3971,11 +4042,17 @@ impl Bridge {
             // agent's, when the conversation still begins as it did.
             if resume.is_none() && role == Role::Coding && !live.forgotten {
                 // A session is continued with what it was allowed when it
-                // was left, never with more or with less.
+                // was left, never with more or with less, and never across
+                // incompatible MCP server sets.
                 resume = self.remembered(key).and_then(|memory| {
+                    let servers_ok = memory
+                        .servers_digest
+                        .as_deref()
+                        .is_none_or(|d| d == servers_sig);
                     (users.len() >= memory.users
                         && memory.users > 0
                         && memory.permissions == permissions
+                        && servers_ok
                         && digest(&users[..memory.users]) == memory.digest)
                         .then_some((memory.id, memory.users))
                 });
@@ -3996,6 +4073,7 @@ impl Bridge {
                 Ok(session) => {
                     live.users = resume.as_ref().map_or(0, |(_, users)| *users);
                     live.resumed = resume.is_some();
+                    live.forgotten = false;
                     session
                 }
                 // The remembered session is gone: start over.
@@ -4003,6 +4081,7 @@ impl Bridge {
                     spec.resume = None;
                     live.users = 0;
                     live.resumed = false;
+                    live.forgotten = false;
                     driver.open(&spec).map_err(failed)?
                 }
                 Err(failure) => return Err(failed(failure)),
@@ -4021,6 +4100,7 @@ impl Bridge {
             let live_context = session.live_context();
             live.session = Some(session);
             live.permissions = permissions;
+            live.audit_read_only = audit_ro;
             live.servers.clone_from(&servers);
             widened = permissions == Permissions::Full;
             live.model = model.id.clone();
@@ -4233,12 +4313,14 @@ impl Bridge {
         live.users = users.len();
         live.digest = digest(users);
         if role == Role::Coding {
+            let s_digest = servers_digest(&live.servers);
             self.remember(
                 key,
                 &live.agent_session,
                 live.users,
                 &live.digest,
                 live.permissions,
+                &s_digest,
             );
         }
         let turn = Arc::new(Turn {
@@ -4576,10 +4658,22 @@ impl Bridge {
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             ),
+            servers_digest: entry
+                .get("serversDigest")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         })
     }
 
-    fn remember(&self, key: &str, id: &str, users: usize, digest: &str, permissions: Permissions) {
+    fn remember(
+        &self,
+        key: &str,
+        id: &str,
+        users: usize,
+        digest: &str,
+        permissions: Permissions,
+        servers_digest: &str,
+    ) {
         let Some(path) = lock(&self.memory).clone() else {
             return;
         };
@@ -4593,8 +4687,14 @@ impl Bridge {
             .unwrap_or_default();
         sessions.insert(
             key.to_owned(),
-            json!({"id": id, "users": users, "digest": digest, "at": now_millis(),
-                   "permissions": permissions.as_str()}),
+            json!({
+                "id": id,
+                "users": users,
+                "digest": digest,
+                "at": now_millis(),
+                "permissions": permissions.as_str(),
+                "serversDigest": servers_digest,
+            }),
         );
         // Oldest out first.
         while sessions.len() > REMEMBERED_SESSIONS {
@@ -4622,6 +4722,42 @@ struct Memory {
     users: usize,
     digest: String,
     permissions: Permissions,
+    servers_digest: Option<String>,
+}
+
+fn servers_digest(servers: &[McpServer]) -> String {
+    let mut hasher = Sha256::new();
+    for s in servers {
+        hasher.update(s.name.as_bytes());
+        hasher.update(b"\0");
+        match &s.transport {
+            crate::mcp_config::Transport::Stdio {
+                command, args, env, ..
+            } => {
+                hasher.update(b"stdio\0");
+                hasher.update(command.as_bytes());
+                for a in args {
+                    hasher.update(b"\0");
+                    hasher.update(a.as_bytes());
+                }
+                if let Some(tools) = env.get(crate::agents_relay::TOOLS_ENVIRONMENT) {
+                    hasher.update(b"\0tools=");
+                    hasher.update(tools.as_bytes());
+                }
+            }
+            crate::mcp_config::Transport::Http { url, .. } => {
+                hasher.update(b"http\0");
+                hasher.update(url.as_bytes());
+            }
+            crate::mcp_config::Transport::Sse { url, .. } => {
+                hasher.update(b"sse\0");
+                hasher.update(url.as_bytes());
+            }
+        }
+        hasher.update(b"\n");
+    }
+    let out = hasher.finalize();
+    out[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What the user saved for every session: full permissions when they chose
@@ -4898,9 +5034,16 @@ fn sanitize(text: &str, limit: usize) -> String {
 }
 
 /// The id a mirrored call is recorded under: the agent's, made safe for
-/// every provider a later model switch may replay the log to.
-fn call_id(agent_id: &str) -> String {
-    format!("ag_{}", sanitize(agent_id, 56))
+/// every provider a later model switch may replay the log to. When an external
+/// tool ID exceeds 56 characters, append a stable SHA-256 suffix so two long
+/// IDs sharing a 56-character prefix never collide in tool correlation.
+pub(crate) fn call_id(agent_id: &str) -> String {
+    if agent_id.len() <= 56 {
+        return format!("ag_{}", sanitize(agent_id, 56));
+    }
+    let hash = Sha256::digest(agent_id.as_bytes());
+    let suffix: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("ag_{}_{suffix}", sanitize(agent_id, 47))
 }
 
 /// How a call the agent made is recorded: under the name GoshCoder's own

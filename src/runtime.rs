@@ -223,6 +223,25 @@ impl PreparedSession {
                 .replace_threads(restored_btw_threads(&self.runtime));
             // Advisory history belongs to the session it was given in.
             self.advisor.session_changed();
+            // Restore the previously authorized Auto Mode for a resumed active
+            // mission when no explicit CLI override pins the mode.
+            let st_now = self.auto.state_snapshot();
+            let has_active_mission = !matches!(
+                st_now.phase,
+                crate::auto_lifecycle::LifecyclePhase::Idle
+                    | crate::auto_lifecycle::LifecyclePhase::Completed
+                    | crate::auto_lifecycle::LifecyclePhase::Cancelled
+            ) && (st_now.task_id > 0
+                || !st_now.active_profile.is_empty()
+                || st_now.active_audit.is_some());
+            if self.config.auto_mode.is_none()
+                && has_active_mission
+                && let Some(last_mode) = st_now.last_effective_mode
+                && last_mode != self.auto.mode()
+            {
+                self.auto
+                    .set_session_mode_with_source(last_mode, "resumed-mission");
+            }
             if self.auto.is_active() {
                 self.auto.sync_session_label(&self.runtime);
                 self.sync_auto_runtime();
@@ -300,7 +319,18 @@ impl PreparedSession {
     /// for driven coding agents.
     pub fn sync_auto_tools(&self) {
         let wanted = self.auto.wants_auto_tools();
-        let in_audit = self.auto.is_active() && self.auto.state_snapshot().phase.is_audit();
+        let st = self.auto.state_snapshot();
+        // Keep read-only audit protection active even if paused mid-audit so
+        // pausing can never silently unlock write permissions for an audit turn.
+        let in_audit = self.auto.is_active()
+            && (st.phase.is_audit()
+                || (matches!(
+                    st.phase,
+                    crate::auto_lifecycle::LifecyclePhase::Paused
+                        | crate::auto_lifecycle::LifecyclePhase::Blocked
+                ) && st
+                    .pre_pause_phase
+                    .is_some_and(crate::auto_lifecycle::LifecyclePhase::is_audit)));
         crate::agents_relay::set_auto_tool(wanted.then(|| self.auto.agent_auto_tool()));
         if let Some(bridge) = crate::agents::bridge() {
             bridge.set_auto_tools(wanted);
@@ -1533,9 +1563,20 @@ pub fn prepare_session_with_advisor(
                         }
                         _ => {
                             if event.tool_name != advisor::TOOL_NAME {
-                                act.touch_event(
+                                let finish_note = if event.is_error {
+                                    format!("Failed {}", event.tool_name)
+                                } else {
+                                    format!("Finished {}", event.tool_name)
+                                };
+                                // Leave `ExecutingTool` cleanly so completed tools
+                                // do not stay displayed as "Running ..." until turn end.
+                                act.set_role(
                                     RoleId::Executor,
-                                    Some(&format!("Finished {}", event.tool_name)),
+                                    ActivityState::WaitingForModel,
+                                    "",
+                                    "Processing tool result",
+                                    Some(finish_note),
+                                    None,
                                 );
                             }
                         }
@@ -1583,28 +1624,37 @@ pub fn prepare_session_with_advisor(
         || st_initial.active_audit.is_some());
     if (prepared.config.continue_session || prepared.config.session_ref.is_some())
         && prepared.config.auto_mode.is_none()
-        && !prepared.auto.is_active()
         && has_active_mission
     {
-        let restored = st_initial
-            .last_effective_mode
-            .unwrap_or(crate::auto_config::OperatingMode::Full);
-        prepared
-            .auto
-            .set_session_mode_with_source(restored, "resumed-mission");
-        prepared.runtime.notice_sender().push(
-            crate::auto_runtime::NOTICE_KIND,
-            format!(
-                "Restored {} for resumed active mission (phase: {}, profile: {}). Pass `-auto=manual` to open in Manual mode.",
-                restored.title(),
-                st_initial.phase.title(),
-                if st_initial.active_profile.is_empty() {
-                    "none"
-                } else {
-                    &st_initial.active_profile
-                }
-            ),
-        );
+        // Restore the previously authorized mission mode when resuming that
+        // mission — even if the global default differs (e.g. Assisted default
+        // when the resumed mission was authorized in Full Auto, or deliberate
+        // Manual/Assisted choice when global is Full Auto). Never silently
+        // elevate autonomy when no prior authorized mode was persisted unless
+        // recovering a legacy pre-2.3.4 active mission opened under Manual.
+        let restore_target = match st_initial.last_effective_mode {
+            Some(saved_mode) if saved_mode != prepared.auto.mode() => Some(saved_mode),
+            None if !prepared.auto.is_active() => Some(crate::auto_config::OperatingMode::Full),
+            _ => None,
+        };
+        if let Some(restored) = restore_target {
+            prepared
+                .auto
+                .set_session_mode_with_source(restored, "resumed-mission");
+            prepared.runtime.notice_sender().push(
+                crate::auto_runtime::NOTICE_KIND,
+                format!(
+                    "Restored {} for resumed active mission (phase: {}, profile: {}). Pass `-auto=manual` to open in Manual mode.",
+                    restored.title(),
+                    st_initial.phase.title(),
+                    if st_initial.active_profile.is_empty() {
+                        "none"
+                    } else {
+                        &st_initial.active_profile
+                    }
+                ),
+            );
+        }
     } else if !prepared.auto.is_active()
         && (st_initial.phase.is_audit()
             || st_initial
@@ -1638,7 +1688,12 @@ pub fn prepare_session_with_advisor(
                 let drift = prepared
                     .auto
                     .detect_profile_drift(&prepared.runtime, &prepared.advisor);
-                if drift.affects_audit_independence() && !stage1_already_completed {
+                let mismatch_recovery = prepared.auto.mismatched_profile_phase_recovery_notice();
+                if mismatch_recovery.is_some() {
+                    // Defer to safe-boundary StartupReconcile / `/auto resume`
+                    // so we do NOT re-apply an incompatible profile (e.g. `audit`
+                    // during Hardening) at startup.
+                } else if drift.affects_audit_independence() && !stage1_already_completed {
                     let msg = format!(
                         "Profile drift detected during active audit — configured: {}, persisted session: {}. Mission paused to preserve audit independence (will not silently mix auditors or fall back to metered billing). Run `/auto profile reapply --resume` (or `goshcoder auto profile reapply`) to archive incomplete evidence and restart Independent Audit Stage 1 cleanly.",
                         drift.configured_executor, drift.effective_executor
@@ -1690,6 +1745,12 @@ pub fn prepare_session_with_advisor(
                 .push(crate::auto_runtime::NOTICE_KIND, notice);
         }
         if let Some(notice) = prepared.auto.completed_stage2_recovery_notice() {
+            prepared
+                .runtime
+                .notice_sender()
+                .push(crate::auto_runtime::NOTICE_KIND, notice);
+        }
+        if let Some(notice) = prepared.auto.mismatched_profile_phase_recovery_notice() {
             prepared
                 .runtime
                 .notice_sender()

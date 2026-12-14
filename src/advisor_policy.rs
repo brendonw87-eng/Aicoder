@@ -384,6 +384,11 @@ pub struct RestoredState {
     pub session_arbitrations: u32,
     pub task_arbitrations: u32,
     pub disputes: Vec<DisputeRecord>,
+    /// Advisor identities that participated in the current revision streak,
+    /// restored across restarts so a substitute advisor cannot arbitrate its
+    /// own disputed verdict after reopening the session.
+    pub streak_advisors: BTreeSet<String>,
+    pub streak_substituted_by_arbitrator: bool,
 }
 
 /// Which request limit was reached.
@@ -5206,6 +5211,17 @@ impl Tracker {
                 .any(|check| check.verifies && !check.passed)
     }
 
+    /// Whether at least one verifying test or build command has reliably
+    /// passed at the current workspace epoch (no file changes since).
+    pub fn has_fresh_passing_check(&self) -> bool {
+        self.task.checks.values().any(|check| {
+            check.verifies
+                && check.passed
+                && check.reliable
+                && self.task.epoch.saturating_sub(check.epoch) == 0
+        })
+    }
+
     /// Classification of the most recent dispute in this task, if any.
     pub fn last_dispute_kind(&self) -> Option<DisputeKind> {
         self.task.last_dispute_kind
@@ -5241,10 +5257,35 @@ impl Tracker {
             .map(|(gate, reason)| format!("{}: {reason}", gate.title().to_lowercase()))
     }
 
+    /// Clears prior-phase pending gates (`waiting`, `paused`, `final_review_due`,
+    /// `user_requested`) when Auto Mode commits a validated lifecycle phase
+    /// transition (e.g., Audit Stage 2 -> Hardening or Hardening -> Sustained),
+    /// so stale prior-phase gates never block switching to the destination
+    /// phase's configured advisor and arbitrator.
+    pub fn clear_phase_gates_for_transition(&mut self) {
+        self.paused = None;
+        self.task.waiting.clear();
+        self.task.risks.clear();
+        self.task.user_requested = false;
+        self.task.user_nudged = false;
+        self.task.reviewed = true;
+        self.task.since_review = 0;
+        self.task.arbitration_review_owed = false;
+        self.task.final_nudged = false;
+        self.task.blocks_in_a_row = 0;
+        self.task.continues = false;
+    }
+
     /// Whether a consultation is currently required, so that failing to get
     /// one must stop the run rather than be shrugged off.
     pub fn mandatory(&self) -> bool {
         !self.task.waiting.is_empty() || self.enforced_objection().is_some()
+    }
+
+    /// Whether a consultation for `category` is mandatory right now, including
+    /// when a proactive `final_verification` call satisfies an owed final review.
+    pub fn is_mandatory_for_category(&self, category: Category) -> bool {
+        self.mandatory() || (category == Category::FinalVerification && self.final_review_due())
     }
 
     /// The open objection, when the policy holds work until it is answered.
@@ -5865,6 +5906,8 @@ impl Tracker {
                 .disputes
                 .insert(record.dispute_key.clone(), record);
         }
+        self.task.streak_advisors = state.streak_advisors;
+        self.task.streak_substituted_by_arbitrator = state.streak_substituted_by_arbitrator;
         if self.task.standoff || self.paused.is_some() || self.task.objection.is_some() {
             self.task.continues = true;
         }

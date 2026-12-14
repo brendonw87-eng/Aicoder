@@ -2337,7 +2337,7 @@ impl Control for MuseControl {
             params["turnId"] = json!(self.turn);
         }
         self.host
-            .request("turn/interrupt", params, REQUEST_TIMEOUT)
+            .request("turn/interrupt", params, Duration::from_secs(3))
             .map(|_| ())
     }
 

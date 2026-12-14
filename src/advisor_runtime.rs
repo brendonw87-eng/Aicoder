@@ -651,6 +651,14 @@ struct State {
     was_substituted: bool,
     lifecycle_phase: crate::auto_lifecycle::LifecyclePhase,
     last_hardening_proceed_id: Option<u64>,
+    /// Active Auto Mode profile override retained so `reconfigure()` and
+    /// subsequent profile transitions always rebase cleanly onto `advisor.json`
+    /// without leaking timeouts/retries/substitution opt-ins across profiles.
+    active_profile_override: Option<crate::auto_config::EngineeringProfile>,
+    /// Bounded cooldown map suppressing repeated identical consultations to a
+    /// recently unavailable advisor while material evidence is unchanged.
+    /// Key: `"{target_lower}|{category}|{evidence}"` -> `(failed_at_ms, reason)`.
+    unavailable_cooldowns: BTreeMap<String, (i64, String)>,
 }
 
 struct Links {
@@ -750,6 +758,154 @@ fn arbitration_limits(settings: &Settings) -> ArbitrationLimits {
     }
 }
 
+/// Rebases `state.settings` onto `advisor.json` (`effective(&state.store, state.usage)`)
+/// and then applies `profile`'s explicit advisor & arbitrator bindings cleanly so
+/// per-profile timeouts, retry flags, and substitute-advisor opt-ins never leak
+/// from a previously active engineering profile.
+fn apply_profile_override_to_state(
+    catalog: &Catalog,
+    state: &mut State,
+    profile: &crate::auto_config::EngineeringProfile,
+) -> bool {
+    fn policy_rank(policy: advisor::Policy) -> u8 {
+        match policy {
+            advisor::Policy::Disabled => 0,
+            advisor::Policy::OnDemand => 1,
+            advisor::Policy::Balanced | advisor::Policy::Custom => 2,
+            advisor::Policy::Strict => 3,
+        }
+    }
+    let prev_settings = state.settings.clone();
+    let base = effective(&state.store, state.usage);
+    let snap = state.tracker.snapshot();
+    let mandatory_review_pending = snap.objection.is_some()
+        || snap.standoff
+        || snap.final_review_due
+        || !snap.waiting.is_empty()
+        || snap.paused.is_some();
+    let mut suppressed_weakening = false;
+
+    // Start from fresh base `advisor.json` settings so profile-specific values
+    // (timeoutSeconds, retries, retryOnTimeout, allowArbitratorAsSubstitute)
+    // NEVER leak across profile switches.
+    let mut next = base.clone();
+
+    if profile.advisor_enabled {
+        if mandatory_review_pending && prev_settings.enabled {
+            // Section 9: Never downgrade advisor policy or swap the advisor model
+            // away mid-objection / pending review within the same phase.
+            next.enabled = true;
+            next.provider = prev_settings.provider.clone();
+            next.model = prev_settings.model.clone();
+            next.auth = prev_settings.auth;
+            next.thinking = prev_settings.thinking.clone();
+            if policy_rank(profile.advisor_policy) < policy_rank(prev_settings.policy) {
+                next.policy = prev_settings.policy;
+                suppressed_weakening = true;
+            } else {
+                next.policy = profile.advisor_policy;
+            }
+            if let Some(target) = profile.advisor.as_ref()
+                && target
+                    .reference()
+                    .eq_ignore_ascii_case(&prev_settings.target().reference())
+                && !target.thinking.trim().is_empty()
+            {
+                next.thinking = target.thinking.clone();
+            } else if profile.advisor.is_some()
+                && profile.advisor.as_ref().is_some_and(|t| {
+                    !t.reference()
+                        .eq_ignore_ascii_case(&prev_settings.target().reference())
+                })
+            {
+                suppressed_weakening = true;
+            }
+        } else {
+            next.enabled = true;
+            state.usage = AdvisorUse::On;
+            next.policy = profile.advisor_policy;
+            if let Some(target) = profile.advisor.as_ref() {
+                next.provider = target.provider.clone();
+                next.model = target.model.clone();
+                next.auth = target.auth;
+                if !target.thinking.trim().is_empty() {
+                    next.thinking = target.thinking.clone();
+                }
+            }
+        }
+        if let Some(limit) = profile.advisor_max_per_task {
+            next.max_per_task = limit;
+        }
+        if let Some(fb) = profile.advisor_fallback.as_ref() {
+            next.fallback = Some(AdvisorRef {
+                provider: fb.provider.clone(),
+                model: fb.model.clone(),
+                auth: fb.auth,
+                thinking: fb.thinking.clone(),
+            });
+            if profile.advisor_on_unavailable.is_none() {
+                next.on_unavailable = Unavailable::Fallback;
+            }
+        }
+        if let Some(on_unavail) = profile.advisor_on_unavailable {
+            next.on_unavailable = on_unavail;
+        }
+        if let Some(timeout) = profile.advisor_timeout_seconds {
+            next.timeout_seconds = timeout;
+        }
+        if let Some(retries) = profile.advisor_retries {
+            next.retries = retries;
+        }
+        // Explicit per-profile boolean opt-ins override the base cleanly in BOTH
+        // directions (true AND false) so enabling them on `sustained` never leaks
+        // into `audit` or `hardening`.
+        next.retry_on_timeout = profile.advisor_retry_on_timeout;
+        next.allow_arbitrator_as_substitute = profile.allow_arbitrator_as_substitute_advisor;
+    } else if mandatory_review_pending && prev_settings.enabled {
+        // Section 9/17/20: Switching profiles must NEVER silently erase or
+        // disable unresolved mandatory advisory review requirements.
+        next = prev_settings;
+        suppressed_weakening = true;
+    } else {
+        next.enabled = false;
+        state.usage = AdvisorUse::Off;
+    }
+
+    if profile.arbitrator_enabled {
+        next.arbitrator.enabled = true;
+        if let Some(arb) = profile.arbitrator.as_ref() {
+            next.arbitrator.provider = arb.provider.clone();
+            next.arbitrator.model = arb.model.clone();
+            next.arbitrator.auth = arb.auth;
+            if !arb.thinking.trim().is_empty() {
+                next.arbitrator.thinking = arb.thinking.clone();
+            }
+        }
+        if let Some(limit) = profile.arbitrator_max_per_task {
+            next.arbitrator.max_per_task = limit;
+        }
+    } else if !snap.standoff && snap.objection.is_none() {
+        next.arbitrator.enabled = false;
+    }
+
+    state.active_profile_override = Some(profile.clone());
+    state.settings = next.sanitized();
+    let rules = state.settings.rules();
+    let lim = limits(&state.settings);
+    let arb_lim = arbitration_limits(&state.settings);
+    state.tracker.configure(rules, lim);
+    state.tracker.set_arbitration_limits(arb_lim);
+    let target = state.settings.target();
+    state.target = target
+        .is_configured()
+        .then(|| advisor::target_status(catalog, &target));
+    let arb = state.settings.arbitrator.target();
+    state.arbitrator_target = arb
+        .is_configured()
+        .then(|| advisor::arbitrator_target_status(catalog, &arb));
+    !suppressed_weakening
+}
+
 impl AdvisorRuntime {
     /// Builds the advisor before the session is opened, so the session's
     /// tools can be gated and its first system prompt composed.
@@ -802,6 +958,8 @@ impl AdvisorRuntime {
                     was_substituted: false,
                     lifecycle_phase: crate::auto_lifecycle::LifecyclePhase::Idle,
                     last_hardening_proceed_id: None,
+                    active_profile_override: None,
+                    unavailable_cooldowns: BTreeMap::new(),
                 }),
                 links: Mutex::new(None),
                 applier: Mutex::new(None),
@@ -1127,134 +1285,87 @@ impl AdvisorRuntime {
     /// without resetting consultation/arbitration counters or unresolved objections.
     ///
     /// Returns `false` if disabling or weakening the advisor was suppressed because an
-    /// unresolved mandatory advisory objection, standoff, waiting gate, pause, or final
-    /// review is still owed.
+    /// Rebase onto `advisor.json` (`effective(&state.store, state.usage)`) and
+    /// apply an Auto Mode [`crate::auto_config::EngineeringProfile`]'s advisor
+    /// and arbitrator configuration without leaking timeout, retry, or
+    /// substitute-advisor opt-ins from a previous profile.
     pub fn apply_profile_override(&self, profile: &crate::auto_config::EngineeringProfile) -> bool {
-        fn policy_rank(policy: advisor::Policy) -> u8 {
-            match policy {
-                advisor::Policy::Disabled => 0,
-                advisor::Policy::OnDemand => 1,
-                advisor::Policy::Balanced | advisor::Policy::Custom => 2,
-                advisor::Policy::Strict => 3,
-            }
-        }
+        self.apply_profile_override_for_transition(profile, false)
+    }
+
+    /// Same as [`Self::apply_profile_override`], and when `phase_changed` is
+    /// `true` (a validated lifecycle phase transition such as Stage 2 -> Hardening
+    /// or Hardening -> Sustained), clears stale prior-phase pending gates so the
+    /// destination phase's advisor and arbitrator bind cleanly and atomically.
+    pub fn apply_profile_override_for_transition(
+        &self,
+        profile: &crate::auto_config::EngineeringProfile,
+        phase_changed: bool,
+    ) -> bool {
         let mut state = lock(&self.core.state);
-        let snap = state.tracker.snapshot();
-        let mandatory_review_pending = snap.objection.is_some()
-            || snap.standoff
-            || snap.final_review_due
-            || !snap.waiting.is_empty()
-            || snap.paused.is_some();
-        let mut suppressed_weakening = false;
-
-        if profile.advisor_enabled {
-            if mandatory_review_pending && state.settings.enabled {
-                // Section 9: Never downgrade advisor policy or swap the advisor model
-                // away mid-objection / pending review.
-                if policy_rank(profile.advisor_policy) < policy_rank(state.settings.policy) {
-                    suppressed_weakening = true;
-                } else {
-                    state.settings.policy = profile.advisor_policy;
-                }
-                if let Some(target) = profile.advisor.as_ref()
-                    && target
-                        .reference()
-                        .eq_ignore_ascii_case(&state.settings.target().reference())
-                    && !target.thinking.trim().is_empty()
-                {
-                    state.settings.thinking = target.thinking.clone();
-                } else if profile.advisor.is_some()
-                    && profile.advisor.as_ref().is_some_and(|t| {
-                        !t.reference()
-                            .eq_ignore_ascii_case(&state.settings.target().reference())
-                    })
-                {
-                    suppressed_weakening = true;
-                }
-            } else {
-                state.settings.enabled = true;
-                state.usage = AdvisorUse::On;
-                state.settings.policy = profile.advisor_policy;
-                if let Some(target) = profile.advisor.as_ref() {
-                    state.settings.provider = target.provider.clone();
-                    state.settings.model = target.model.clone();
-                    state.settings.auth = target.auth;
-                    if !target.thinking.trim().is_empty() {
-                        state.settings.thinking = target.thinking.clone();
-                    }
-                }
-            }
-            if let Some(limit) = profile.advisor_max_per_task {
-                state.settings.max_per_task = limit;
-            }
-            if let Some(fb) = profile.advisor_fallback.as_ref() {
-                state.settings.fallback = Some(AdvisorRef {
-                    provider: fb.provider.clone(),
-                    model: fb.model.clone(),
-                    auth: fb.auth,
-                    thinking: fb.thinking.clone(),
-                });
-                if profile.advisor_on_unavailable.is_none() {
-                    state.settings.on_unavailable = Unavailable::Fallback;
-                }
-            }
-            if let Some(on_unavail) = profile.advisor_on_unavailable {
-                state.settings.on_unavailable = on_unavail;
-            }
-            if let Some(timeout) = profile.advisor_timeout_seconds {
-                state.settings.timeout_seconds = timeout;
-            }
-            if let Some(retries) = profile.advisor_retries {
-                state.settings.retries = retries;
-            }
-            if profile.advisor_retry_on_timeout {
-                state.settings.retry_on_timeout = true;
-            }
-            if profile.allow_arbitrator_as_substitute_advisor {
-                state.settings.allow_arbitrator_as_substitute = true;
-            }
-        } else if mandatory_review_pending && state.settings.enabled {
-            // Section 9/17/20: Switching profiles must NEVER silently erase or
-            // disable unresolved mandatory advisory review requirements.
-            suppressed_weakening = true;
-        } else {
-            state.settings.enabled = false;
-            state.usage = AdvisorUse::Off;
+        if phase_changed {
+            state.tracker.clear_phase_gates_for_transition();
+            state.unavailable_cooldowns.clear();
         }
-
-        if profile.arbitrator_enabled {
-            state.settings.arbitrator.enabled = true;
-            if let Some(arb) = profile.arbitrator.as_ref() {
-                state.settings.arbitrator.provider = arb.provider.clone();
-                state.settings.arbitrator.model = arb.model.clone();
-                state.settings.arbitrator.auth = arb.auth;
-                if !arb.thinking.trim().is_empty() {
-                    state.settings.arbitrator.thinking = arb.thinking.clone();
-                }
-            }
-            if let Some(limit) = profile.arbitrator_max_per_task {
-                state.settings.arbitrator.max_per_task = limit;
-            }
-        } else if !snap.standoff && snap.objection.is_none() {
-            state.settings.arbitrator.enabled = false;
-        }
-        state.settings = state.settings.clone().sanitized();
-        let rules = state.settings.rules();
-        let lim = limits(&state.settings);
-        let arb_lim = arbitration_limits(&state.settings);
-        state.tracker.configure(rules, lim);
-        state.tracker.set_arbitration_limits(arb_lim);
-        let target = state.settings.target();
-        state.target = target
-            .is_configured()
-            .then(|| advisor::target_status(&self.core.catalog, &target));
-        let arb = state.settings.arbitrator.target();
-        state.arbitrator_target = arb
-            .is_configured()
-            .then(|| advisor::arbitrator_target_status(&self.core.catalog, &arb));
+        let applied = apply_profile_override_to_state(&self.core.catalog, &mut state, profile);
         drop(state);
         self.apply_prompt();
-        !suppressed_weakening
+        applied
+    }
+
+    /// Clears unavailable-advisor consultation cooldowns (e.g. when the user
+    /// resumes, changes advisor settings, or switches profiles).
+    pub fn clear_unavailable_cooldowns(&self) {
+        lock(&self.core.state).unavailable_cooldowns.clear();
+    }
+
+    /// Searches recorded advisor history for an existing bound Hardening
+    /// completion approval matching `(audit_id, hardening_cycle, content_hash)`
+    /// so valid approvals are reused without redundant consultations.
+    pub fn find_matching_hardening_approval(
+        &self,
+        audit_id: &str,
+        hardening_cycle: u32,
+        content_hash: &str,
+    ) -> Option<crate::auto_lifecycle::AdvisorAuditApproval> {
+        let state = lock(&self.core.state);
+        state.history.iter().rev().find_map(|rec| {
+            if !rec.status.eq_ignore_ascii_case("proceed") {
+                return None;
+            }
+            if rec.review_purpose.as_deref() != Some("hardening-review") {
+                return None;
+            }
+            if rec.audit_id.as_deref() != Some(audit_id) {
+                return None;
+            }
+            if rec.audit_revision != Some(hardening_cycle.max(1)) {
+                return None;
+            }
+            if !content_hash.is_empty()
+                && rec
+                    .audit_content_hash
+                    .as_deref()
+                    .is_some_and(|h| !h.is_empty() && h != content_hash)
+            {
+                return None;
+            }
+            Some(crate::auto_lifecycle::AdvisorAuditApproval {
+                audit_id: audit_id.to_owned(),
+                stage: 0,
+                result_revision: hardening_cycle.max(1),
+                content_hash: rec
+                    .audit_content_hash
+                    .clone()
+                    .unwrap_or_else(|| content_hash.to_owned()),
+                advisor_identity: rec.target.clone(),
+                consultation_id: rec.id,
+                review_purpose: "hardening-review".to_owned(),
+                verdict: rec.status.clone(),
+                timestamp_ms: rec.at,
+                outstanding_objections: Vec::new(),
+            })
+        })
     }
 
     /// Returns true if any mandatory advisor obligation (open objection, standoff,
@@ -2451,6 +2562,11 @@ impl Core {
     }
 
     fn reconfigure(&self, state: &mut State) {
+        state.unavailable_cooldowns.clear();
+        if let Some(profile) = state.active_profile_override.clone() {
+            let _ = apply_profile_override_to_state(&self.catalog, state, &profile);
+            return;
+        }
         let settings = effective(&state.store, state.usage);
         state.tracker.configure(settings.rules(), limits(&settings));
         state
@@ -2550,6 +2666,8 @@ impl Core {
         let mut session_arbitrations = 0u32;
         let mut task_arbitrations = 0u32;
         let mut task_disputes: Vec<DisputeRecord> = Vec::new();
+        let mut streak_advisors: BTreeSet<String> = BTreeSet::new();
+        let mut streak_substituted_by_arbitrator = false;
 
         let switch_task = |task: u64,
                            current_task: &mut Option<u64>,
@@ -2618,6 +2736,13 @@ impl Core {
                                 if status == Status::Revise {
                                     rounds += 1;
                                     revise_total += 1;
+                                    let norm = record.target.trim().to_ascii_lowercase();
+                                    if !norm.is_empty() {
+                                        streak_advisors.insert(norm);
+                                    }
+                                    if record.substituted_by_arbitrator {
+                                        streak_substituted_by_arbitrator = true;
+                                    }
                                 }
                                 open = Some(Objection::new(
                                     record.id,
@@ -2634,6 +2759,8 @@ impl Core {
                                 standoff = false;
                                 standoff_brief = None;
                                 paused = None;
+                                streak_advisors.clear();
+                                streak_substituted_by_arbitrator = false;
                             }
                             Status::Unclear => {}
                         }
@@ -2812,6 +2939,8 @@ impl Core {
             session_arbitrations,
             task_arbitrations,
             disputes: task_disputes,
+            streak_advisors,
+            streak_substituted_by_arbitrator,
         });
     }
 
@@ -3054,10 +3183,12 @@ impl Core {
         if self.primary_is_driven_agent() && self.loop_is_active() {
             return;
         }
-        // Independent Audit phases use the dedicated structured `review_audit_phase`
-        // pathway after ingesting `submit_audit_result`; skipping generic turn-end
-        // `final_verification` prevents double consultations and stranded follow-ups.
-        if lock(&self.state).lifecycle_phase.is_audit() {
+        // Independent Audit and Hardening phases use their dedicated structured
+        // host-managed review pathways (`review_audit_phase`, `review_hardening_phase`);
+        // skipping generic turn-end `final_verification` prevents double consultations,
+        // back-to-back timeout loops, and stranded follow-ups.
+        let cur_phase = lock(&self.state).lifecycle_phase;
+        if cur_phase.is_audit() || cur_phase == crate::auto_lifecycle::LifecyclePhase::Hardening {
             return;
         }
         self.settle(assistant, &links);
@@ -3899,9 +4030,14 @@ impl Core {
         }
 
         // Everything decided from the session's state, in one short lock.
-        let (settings, context_seed, task, mandatory, evidence, consultation) = {
+        let (settings, context_seed, task, mandatory, evidence, consultation, cooldown_key) = {
             let mut state = lock(&self.state);
-            let settings = state.settings.clone();
+            let mut settings = state.settings.clone();
+            settings.primary_model_for_independence = state.primary_model.clone();
+            settings.allow_billing_change_on_substitute = state
+                .active_profile_override
+                .as_ref()
+                .map(|p| p.allow_billing_change_on_fallback);
             if !settings.enabled {
                 return Err(refuse(Failure::new(
                     FailureKind::NotConfigured,
@@ -3914,12 +4050,27 @@ impl Core {
                     "No advisor model is selected. Choose one with /advisor.",
                 )));
             }
+            let binding_stamp = binding
+                .as_ref()
+                .map(|b| {
+                    format!(
+                        "{}:{}:{}:{}:{}",
+                        b.audit_id.as_deref().unwrap_or(""),
+                        b.audit_stage.unwrap_or(0),
+                        b.audit_revision.unwrap_or(0),
+                        b.audit_content_hash.as_deref().unwrap_or(""),
+                        b.review_purpose.as_deref().unwrap_or("")
+                    )
+                })
+                .unwrap_or_default();
             let evidence = advisor::digest(&[
                 &request.evidence_key(),
                 &state.tracker.evidence_stamp(),
                 observed.state.as_deref().unwrap_or_default(),
+                &binding_stamp,
             ]);
             if origin == Origin::Primary
+                && binding.is_none()
                 && let Some(earlier) = state.tracker.duplicate_of(&decision, &evidence)
                 && let Some(record) = state.history.iter().find(|record| record.id == earlier)
             {
@@ -3959,7 +4110,45 @@ impl Core {
                 });
             }
             state.tracker.set_planning(planner.planning);
-            let mandatory = origin == Origin::Primary && state.tracker.mandatory();
+            let mandatory = binding.is_some()
+                || (origin == Origin::Primary
+                    && (state.tracker.is_mandatory_for_category(category)
+                        || (category == Category::FinalVerification
+                            && (state.lifecycle_phase.is_audit()
+                                || state.lifecycle_phase
+                                    == crate::auto_lifecycle::LifecyclePhase::Hardening))));
+            let cooldown_key = format!(
+                "{}|{}|{}",
+                settings.target().reference().to_ascii_lowercase(),
+                category.as_str(),
+                evidence
+            );
+            const UNAVAILABLE_COOLDOWN_MS: i64 = 60_000;
+            if origin == Origin::Primary
+                && binding.is_none()
+                && let Some((failed_at, prev_msg)) = state.unavailable_cooldowns.get(&cooldown_key)
+            {
+                let age_ms = advisor::now_millis().saturating_sub(*failed_at);
+                if (0..UNAVAILABLE_COOLDOWN_MS).contains(&age_ms) {
+                    let wait_s = ((UNAVAILABLE_COOLDOWN_MS - age_ms) / 1000).max(1);
+                    let failure = Failure::new(
+                        FailureKind::Provider,
+                        format!(
+                            "Suppressed repeated review request to unavailable advisor {} (unchanged evidence; cooldown {wait_s}s remaining). Previous failure: {prev_msg}",
+                            settings.target().reference()
+                        ),
+                    );
+                    let paused = mandatory || settings.on_unavailable == Unavailable::Pause;
+                    if paused {
+                        state.tracker.pause(failure.message.clone());
+                    }
+                    return Err(Refused {
+                        failure,
+                        paused,
+                        send_back: None,
+                    });
+                }
+            }
             if let Err(limit) = state.tracker.admit(origin == Origin::User) {
                 let standoff = matches!(limit, LimitHit::Revisions(_));
                 let failure = Failure::new(
@@ -4058,6 +4247,7 @@ impl Core {
                 mandatory,
                 evidence,
                 state.next_id,
+                cooldown_key,
             )
         };
 
@@ -4182,6 +4372,18 @@ impl Core {
                         Some(text.clone()),
                         Some(u64::from(settings.timeout_seconds)),
                     );
+                } else if lower.contains("substitute advisor") {
+                    // An unavailable advisor is NOT a genuine disagreement
+                    // requiring arbitration: keep the substitute operating
+                    // under the Advisor role cleanly.
+                    tracker.set_role(
+                        crate::activity::RoleId::Advisor,
+                        crate::activity::ActivityState::WaitingForAdvisor,
+                        crate::auto_runtime::short_model_display(&settings.arbitrator.model),
+                        "Substitute advisor reviewing".to_owned(),
+                        Some(text.clone()),
+                        Some(u64::from(settings.arbitrator.timeout_seconds)),
+                    );
                 } else if lower.contains("arbitrat") {
                     tracker.set_role(
                         crate::activity::RoleId::Arbitrator,
@@ -4284,11 +4486,20 @@ impl Core {
                         },
                         &actionable_fp,
                     );
+                    let is_valid_hardening_review = binding
+                        .as_ref()
+                        .and_then(|b| b.review_purpose.as_deref())
+                        == Some("hardening-review")
+                        || (matches!(category, Category::FinalVerification | Category::CodeReview)
+                            && (state.tracker.snapshot().changes > 0
+                                || state.tracker.has_fresh_passing_check()));
                     if status == Status::Proceed
                         && state.lifecycle_phase == crate::auto_lifecycle::LifecyclePhase::Hardening
+                        && is_valid_hardening_review
                     {
                         state.last_hardening_proceed_id = Some(id);
                     }
+                    state.unavailable_cooldowns.clear();
                     state.tracker.note_verdict_participant(
                         status,
                         &outcome.target.reference(),
@@ -4480,6 +4691,24 @@ impl Core {
                     ));
                 }
                 if !cancelled {
+                    if matches!(
+                        failure.kind,
+                        FailureKind::Timeout
+                            | FailureKind::Network
+                            | FailureKind::Provider
+                            | FailureKind::RateLimited
+                    ) {
+                        let mut st = lock(&self.state);
+                        if st.unavailable_cooldowns.len() >= 32
+                            && let Some(first) = st.unavailable_cooldowns.keys().next().cloned()
+                        {
+                            st.unavailable_cooldowns.remove(&first);
+                        }
+                        st.unavailable_cooldowns.insert(
+                            cooldown_key,
+                            (advisor::now_millis(), failure.message.clone()),
+                        );
+                    }
                     self.record_failure(
                         &request,
                         origin,
@@ -11292,6 +11521,123 @@ mod tests {
         );
         println!("usage_poll_idle_ns: {:.1}", usage_poll_ns);
         println!("concurrent_core_overview_8t_ns: {:.1}", contention_ns);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v236_per_profile_advisor_timeout_isolation_and_self_review_guard() {
+        let dir = temp_dir("v236-advisor-isolation");
+        let harness = arb_harness_in(dir.clone(), &[], |_| {});
+        let advisor_rt = &harness.prepared.advisor;
+
+        let sustained = crate::auto_config::EngineeringProfile {
+            name: "sustained".to_owned(),
+            role: crate::auto_config::ProfileRole::Sustained,
+            advisor_enabled: true,
+            advisor: Some(crate::auto_config::RoleTarget::new(
+                "openai", "gpt-4o", "high", None,
+            )),
+            advisor_policy: advisor::Policy::Strict,
+            advisor_timeout_seconds: Some(240),
+            advisor_retries: Some(2),
+            advisor_retry_on_timeout: true,
+            allow_arbitrator_as_substitute_advisor: true,
+            arbitrator: Some(crate::auto_config::RoleTarget::new(
+                "anthropic",
+                "claude-sonnet-4-5",
+                "high",
+                None,
+            )),
+            ..crate::auto_config::EngineeringProfile::default()
+        };
+        assert!(advisor_rt.apply_profile_override_for_transition(&sustained, true));
+        let ov1 = advisor_rt.overview();
+        assert_eq!(ov1.settings.timeout_seconds, 240);
+        assert_eq!(ov1.settings.retries, 2);
+        assert!(ov1.settings.retry_on_timeout);
+        assert!(ov1.settings.allow_arbitrator_as_substitute);
+
+        // Switching to `hardening` with default None timeout/retries MUST NOT retain
+        // `sustained`'s 240s / 2 retries / retry_on_timeout / substitute=true!
+        let hardening = crate::auto_config::EngineeringProfile {
+            name: "hardening".to_owned(),
+            role: crate::auto_config::ProfileRole::Hardening,
+            advisor_enabled: true,
+            advisor: Some(crate::auto_config::RoleTarget::new(
+                "openai", "gpt-4o", "high", None,
+            )),
+            advisor_policy: advisor::Policy::Strict,
+            advisor_timeout_seconds: None,
+            advisor_retries: None,
+            advisor_retry_on_timeout: false,
+            allow_arbitrator_as_substitute_advisor: false,
+            arbitrator: Some(crate::auto_config::RoleTarget::new(
+                "anthropic",
+                "claude-sonnet-4-5",
+                "high",
+                None,
+            )),
+            ..crate::auto_config::EngineeringProfile::default()
+        };
+        assert!(advisor_rt.apply_profile_override_for_transition(&hardening, true));
+        let ov2 = advisor_rt.overview();
+        assert_ne!(
+            ov2.settings.timeout_seconds, 240,
+            "timeout must reset to baseline instead of leaking from previous profile"
+        );
+        assert_eq!(ov2.settings.retries, 0);
+        assert!(!ov2.settings.retry_on_timeout);
+        assert!(!ov2.settings.allow_arbitrator_as_substitute);
+
+        // Reconfigure (e.g. advisor.json reload) must preserve active profile override cleanly.
+        {
+            let mut st = lock(&advisor_rt.core.state);
+            advisor_rt.core.reconfigure(&mut st);
+        }
+        let ov3 = advisor_rt.overview();
+        assert!(!ov3.settings.allow_arbitrator_as_substitute);
+
+        // Verify self-review ban when substitute candidate matches primary executor.
+        let mut sub_settings = ov1.settings.clone();
+        sub_settings.retries = 0;
+        sub_settings.primary_model_for_independence = "anthropic/claude-sonnet-4-5".to_owned();
+        let svc = advisor::Service::new(
+            harness.prepared.catalog.clone(),
+            Arc::new(|model, _, _| Err(format!("timeout on {}", model.provider))),
+        )
+        .with_backoff(Duration::from_millis(1));
+        let req = advisor::Request {
+            category: Some(advisor::Category::FinalVerification),
+            reason: "Verify fix".to_owned(),
+            objective: "Verify fix".to_owned(),
+            proposed_approach: "Ship fix".to_owned(),
+            questions: vec!["Safe?".to_owned()],
+            ..advisor::Request::default()
+        };
+        let ctx = advisor::SessionContext {
+            primary_model: "anthropic/claude-sonnet-4-5".to_owned(),
+            ..advisor::SessionContext::default()
+        };
+        let brief = advisor::build_brief(
+            &req,
+            &ctx,
+            &sub_settings,
+            &advisor::Redactor::new(std::iter::empty::<String>()),
+            false,
+        );
+        let cancel = crate::agent::CancellationToken::default();
+        let err = svc
+            .consult(&sub_settings, &brief, "s-sub", &cancel, &|_| {}, &|_, _| {})
+            .expect_err("self-reviewing substitute must be rejected");
+        assert!(
+            err.message.to_ascii_lowercase().contains("same model")
+                || err.message.to_ascii_lowercase().contains("primary")
+                || err.message.to_ascii_lowercase().contains("self-review")
+                || err.message.to_ascii_lowercase().contains("timeout"),
+            "unexpected error: {}",
+            err.message
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

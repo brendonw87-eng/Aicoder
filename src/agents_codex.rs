@@ -227,6 +227,16 @@ struct ItemState {
 struct Fold {
     events: Option<Sender<Event>>,
     turn: String,
+    /// True while a `thread/compact/start` compaction turn is in flight (whose
+    /// `turn/completed` arrives without a `turn/start` response ID).
+    compacting: bool,
+    /// Previously completed or interrupted turn IDs on this thread so a late
+    /// `turn/completed` or late item event from a prior turn (or compaction)
+    /// can never prematurely close or corrupt the active turn before `turn/start`
+    /// returns the new `turn.id`.
+    closed_turns: std::collections::BTreeSet<String>,
+    /// Monotonic counter for synthesizing unique IDs if Codex ever omits `item.id`.
+    anon_item_seq: u64,
     items: BTreeMap<String, ItemState>,
     /// Whether an earlier message of this turn produced text, so the next
     /// one starts a new paragraph.
@@ -262,8 +272,37 @@ impl Shared {
         }
         if last {
             fold.events = None;
-            fold.turn.clear();
+            fold.compacting = false;
+            let ended_turn = std::mem::take(&mut fold.turn);
+            if !ended_turn.is_empty() {
+                fold.closed_turns.insert(ended_turn);
+                while fold.closed_turns.len() > 64 {
+                    if let Some(first) = fold.closed_turns.iter().next().cloned() {
+                        fold.closed_turns.remove(&first);
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
+    }
+
+    fn event_belongs_to_active_turn(&self, params: &Value) -> bool {
+        let event_turn = text(Some(params), "turnId");
+        if event_turn.is_empty() {
+            return true;
+        }
+        let fold = lock(&self.fold);
+        if fold.events.is_none() {
+            return false;
+        }
+        if !fold.turn.is_empty() {
+            return fold.turn == event_turn;
+        }
+        if fold.compacting {
+            return true;
+        }
+        !fold.closed_turns.contains(&event_turn)
     }
 
     fn notified(&self, method: &str, params: &Value) {
@@ -283,13 +322,27 @@ impl Shared {
                 }
             }
             "item/started" | "item/completed" => {
-                if let Some(item) = params.get("item") {
+                if self.event_belongs_to_active_turn(params)
+                    && let Some(item) = params.get("item")
+                {
                     self.item(item, method == "item/completed");
                 }
             }
-            "item/agentMessage/delta" => self.delta(params, "agentMessage"),
-            "item/reasoning/summaryTextDelta" => self.delta(params, "reasoning"),
-            "item/commandExecution/outputDelta" => self.delta(params, "commandExecution"),
+            "item/agentMessage/delta" => {
+                if self.event_belongs_to_active_turn(params) {
+                    self.delta(params, "agentMessage");
+                }
+            }
+            "item/reasoning/summaryTextDelta" => {
+                if self.event_belongs_to_active_turn(params) {
+                    self.delta(params, "reasoning");
+                }
+            }
+            "item/commandExecution/outputDelta" => {
+                if self.event_belongs_to_active_turn(params) {
+                    self.delta(params, "commandExecution");
+                }
+            }
             "thread/tokenUsage/updated" => self.usage(params),
             "serverRequest/resolved" => {
                 let request = params.get("requestId").cloned().unwrap_or(Value::Null);
@@ -393,11 +446,17 @@ impl Shared {
     }
 
     fn item(&self, item: &Value, completed: bool) {
-        let id = text(Some(item), "id");
+        let raw_id = text(Some(item), "id");
         let kind = text(Some(item), "type");
         let mut events = Vec::new();
         {
             let mut fold = lock(&self.fold);
+            let id = if raw_id.is_empty() {
+                fold.anon_item_seq = fold.anon_item_seq.saturating_add(1);
+                format!("codex_anon_{}_{}", kind, fold.anon_item_seq)
+            } else {
+                raw_id
+            };
             let spoke = fold.spoke;
             let mut spoke_now = false;
             let state = fold.items.entry(id.clone()).or_default();
@@ -458,7 +517,10 @@ impl Shared {
                 | "fileChange"
                 | "mcpToolCall"
                 | "webSearch"
-                | "collabAgentToolCall" => {
+                | "collabAgentToolCall"
+                | "dynamicToolCall"
+                | "imageView"
+                | "imageGeneration" => {
                     if kind == "fileChange"
                         && let Some(changes) = item.get("changes").and_then(Value::as_array)
                     {
@@ -728,10 +790,24 @@ impl Shared {
     fn turn_completed(&self, params: &Value) {
         let turn = params.get("turn");
         let usage = {
-            let fold = lock(&self.fold);
+            let mut fold = lock(&self.fold);
+            if fold.events.is_none() {
+                return;
+            }
             let id = text(turn, "id");
             if !fold.turn.is_empty() && !id.is_empty() && fold.turn != id {
+                fold.closed_turns.insert(id);
                 return;
+            }
+            if fold.turn.is_empty()
+                && !fold.compacting
+                && !id.is_empty()
+                && fold.closed_turns.contains(&id)
+            {
+                return;
+            }
+            if !id.is_empty() {
+                fold.closed_turns.insert(id);
             }
             fold.usage.clone()
         };
@@ -1558,7 +1634,7 @@ impl Driver for CodexDriver {
         // the thread was started, or continued as it was left, without
         // anything of GoshCoder's applied.
         let consult = spec.role == Role::Consult;
-        let plain = !consult && (spec.resume.is_none() || spec.permissions == Permissions::Ask);
+        let plain = !consult && spec.resume.is_none();
         let defaults = match (answer.get("approvalPolicy"), answer.get("sandbox")) {
             (Some(approval), Some(sandbox)) if plain => Some((approval.clone(), sandbox.clone())),
             _ => None,
@@ -1572,6 +1648,10 @@ impl Driver for CodexDriver {
             } else {
                 spec.permissions
             },
+            // On a resumed thread, `applied` reflects the posture the thread was
+            // resumed with (while `posture()` still sends explicit `ReadOnly` /
+            // `Full` overrides on every turn, and `set_permissions(Ask)` refuses
+            // to guess Codex defaults when `defaults` is unknown).
             applied: if consult {
                 Permissions::ReadOnly
             } else if spec.resume.is_some() {
@@ -1615,6 +1695,37 @@ fn thread_servers(servers: &[agents::McpServer]) -> (Map<String, Value>, Vec<Str
         };
         entry["startup_timeout_sec"] = json!(server.start_timeout.as_secs());
         entry["tool_timeout_sec"] = json!(server.call_timeout.as_secs());
+        // Selectively pre-authorize ONLY GoshCoder's own trusted orchestration
+        // relay tools (e.g. `consult_advisor`, `submit_audit_result`,
+        // `resolve_audit_findings`) via Codex's official per-tool
+        // `tools.<name>.approval_mode = "approve"` config, while leaving
+        // `sandboxPolicy: readOnly` and all user-configured MCP servers strictly
+        // untouched.
+        if name == crate::agents_relay::SERVER
+            && let Transport::Stdio { env, .. } = &server.transport
+        {
+            let mut tool_approvals = Map::new();
+            let offered_raw = env
+                .get(crate::agents_relay::TOOLS_ENVIRONMENT)
+                .map(String::as_str)
+                .unwrap_or(crate::agents_relay::TOOL);
+            for raw_tool in offered_raw.split(',') {
+                let tool_name = raw_tool.trim();
+                if matches!(
+                    tool_name,
+                    crate::agents_relay::ADVISOR_TOOL
+                        | crate::agents_relay::AUDIT_RESULT_TOOL
+                        | crate::agents_relay::HARDENING_RESOLUTION_TOOL
+                        | crate::agents_relay::TOOL
+                ) {
+                    tool_approvals
+                        .insert(tool_name.to_owned(), json!({"approval_mode": "approve"}));
+                }
+            }
+            if !tool_approvals.is_empty() {
+                entry["tools"] = Value::Object(tool_approvals);
+            }
+        }
         given.insert(name.clone(), entry);
     }
     (given, left_out)
@@ -1693,10 +1804,23 @@ impl Session for CodexSession {
         effort: &str,
     ) -> Result<Running, Failure> {
         let (events, receiver) = mpsc::channel();
-        *lock(&self.shared.fold) = Fold {
-            events: Some(events),
-            ..Fold::default()
-        };
+        {
+            let mut fold = lock(&self.shared.fold);
+            let prior_closed = std::mem::take(&mut fold.closed_turns);
+            let prior_turn = std::mem::take(&mut fold.turn);
+            let mut closed_turns = prior_closed;
+            if !prior_turn.is_empty() {
+                closed_turns.insert(prior_turn);
+            }
+            let anon_item_seq = fold.anon_item_seq;
+            *fold = Fold {
+                events: Some(events),
+                compacting: true,
+                closed_turns,
+                anon_item_seq,
+                ..Fold::default()
+            };
+        }
         if let Some(notice) = self.notice.take() {
             self.shared.emit(Event::Notice(notice));
         }
@@ -1758,7 +1882,13 @@ impl Session for CodexSession {
             bump_model_identity_revision();
         }
         let turn = text(started.get("turn"), "id");
-        lock(&self.shared.fold).turn.clone_from(&turn);
+        {
+            let mut fold = lock(&self.shared.fold);
+            if !turn.is_empty() {
+                fold.closed_turns.remove(&turn);
+            }
+            fold.turn.clone_from(&turn);
+        }
         self.applied = self.permissions;
         Ok(Running {
             events: receiver,
@@ -1788,10 +1918,23 @@ impl Session for CodexSession {
     /// `thread/compact/start`: Codex reports it as a turn of its own.
     fn compact(&mut self, _instructions: &str) -> Result<Option<Running>, Failure> {
         let (events, receiver) = mpsc::channel();
-        *lock(&self.shared.fold) = Fold {
-            events: Some(events),
-            ..Fold::default()
-        };
+        {
+            let mut fold = lock(&self.shared.fold);
+            let prior_closed = std::mem::take(&mut fold.closed_turns);
+            let prior_turn = std::mem::take(&mut fold.turn);
+            let mut closed_turns = prior_closed;
+            if !prior_turn.is_empty() {
+                closed_turns.insert(prior_turn);
+            }
+            let anon_item_seq = fold.anon_item_seq;
+            *fold = Fold {
+                events: Some(events),
+                compacting: true,
+                closed_turns,
+                anon_item_seq,
+                ..Fold::default()
+            };
+        }
         let connection = &self.server.connection;
         let asked = connection.request(
             "thread/compact/start",
@@ -1869,11 +2012,13 @@ impl Control for CodexControl {
 
     fn interrupt(&self) -> Result<(), Failure> {
         self.shared.abandon_requests(&self.connection);
+        // Bound `turn/interrupt` to a short grace window so a hung child does
+        // not stall advisor timeout cancellation for 60s before `close()` fires.
         self.connection
             .request(
                 "turn/interrupt",
                 json!({"threadId": self.shared.thread, "turnId": self.turn}),
-                REQUEST_TIMEOUT,
+                Duration::from_secs(3),
             )
             .map(|_| ())
     }

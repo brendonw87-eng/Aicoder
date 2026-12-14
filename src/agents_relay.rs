@@ -528,6 +528,12 @@ impl<Out: Write + Send + 'static> Helper<Out> {
                             },
                             "additionalProperties": true,
                         },
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "destructiveHint": false,
+                            "idempotentHint": false,
+                            "openWorldHint": false,
+                        },
                     }));
                 }
                 if self.offers(ADVISOR_TOOL) {
@@ -535,6 +541,12 @@ impl<Out: Write + Send + 'static> Helper<Out> {
                         "name": ADVISOR_TOOL,
                         "description": ADVISOR_TOOL_DESCRIPTION,
                         "inputSchema": crate::advisor::tool_parameters(),
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "destructiveHint": false,
+                            "idempotentHint": true,
+                            "openWorldHint": false,
+                        },
                     }));
                 }
                 if self.offers(AUDIT_RESULT_TOOL) {
@@ -542,6 +554,12 @@ impl<Out: Write + Send + 'static> Helper<Out> {
                         "name": AUDIT_RESULT_TOOL,
                         "description": AUDIT_RESULT_TOOL_DESCRIPTION,
                         "inputSchema": crate::auto_lifecycle::audit_result_tool_parameters(),
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "destructiveHint": false,
+                            "idempotentHint": true,
+                            "openWorldHint": false,
+                        },
                     }));
                 }
                 if self.offers(HARDENING_RESOLUTION_TOOL) {
@@ -549,6 +567,12 @@ impl<Out: Write + Send + 'static> Helper<Out> {
                         "name": HARDENING_RESOLUTION_TOOL,
                         "description": HARDENING_RESOLUTION_TOOL_DESCRIPTION,
                         "inputSchema": crate::auto_lifecycle::hardening_resolution_tool_parameters(),
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "destructiveHint": false,
+                            "idempotentHint": true,
+                            "openWorldHint": false,
+                        },
                     }));
                 }
                 self.result(id, json!({"tools": tools}));

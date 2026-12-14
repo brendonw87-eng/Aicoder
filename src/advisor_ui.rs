@@ -4643,7 +4643,19 @@ fn advice_footer(
 
 /// The transcript card of a `consult_advisor` call: the recommendation and
 /// a few lines while collapsed, the whole response when expanded.
+#[cfg(test)]
 pub fn card(call: &llm::ToolCall, result: Option<&llm::ToolResultMessage>) -> Message {
+    card_with_status(call, result, "running…")
+}
+
+/// Like [`card`], using `unmatched_label` when no [`llm::ToolResultMessage`]
+/// exists yet (for example `"cancelled"`, `"failed (interrupted)"`, or
+/// `"unknown (no completion event)"` after a turn has ended).
+pub fn card_with_status(
+    call: &llm::ToolCall,
+    result: Option<&llm::ToolResultMessage>,
+    unmatched_label: &str,
+) -> Message {
     let argument = |name: &str| {
         call.arguments
             .get(name)
@@ -4663,7 +4675,8 @@ pub fn card(call: &llm::ToolCall, result: Option<&llm::ToolResultMessage>) -> Me
             } else {
                 format!("advisor · {category} · {reason}")
             },
-            text: "running…".to_owned(),
+            text: unmatched_label.to_owned(),
+            is_error: unmatched_label.starts_with("failed"),
             ..Message::default()
         };
     };
