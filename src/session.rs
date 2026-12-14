@@ -2360,7 +2360,10 @@ mod tests {
         let cwd = root.join("workspace");
         let mut runtime = SessionRuntime::open(options(&root, &cwd)).expect("open");
         assert!(runtime.id().is_some());
-        runtime.agent().prompt("retain conversation").expect("prompt");
+        runtime
+            .agent()
+            .prompt("retain conversation")
+            .expect("prompt");
         runtime.close().expect("first close");
         assert!(runtime.id().is_none());
         runtime.close().expect("second close");
