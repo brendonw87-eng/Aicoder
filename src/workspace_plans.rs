@@ -125,9 +125,119 @@ impl PlanStore {
         Ok(plan)
     }
 }
+/// A durable record of an operator-managed handover, not an execution engine.
+/// External progress is explicitly operator-reported, never inferred from approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionState { Prepared, Started, Succeeded, Failed, Cancelled }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionRecord {
+    pub id: String, pub project: String, pub plan_id: String,
+    pub approved_revision: u64, pub sequence: u64,
+    pub state: ExecutionState, pub evidence: String,
+}
+impl PlanStore {
+    fn execution_dir(&self, project: &str, plan_id: &str, id: &str) -> io::Result<PathBuf> {
+        if !safe_id(project) || !safe_id(plan_id) || !safe_id(id) {
+            return Err(invalid("Invalid execution identity"));
+        }
+        Ok(self.root.join(project).join(plan_id).join("executions").join(id))
+    }
+    fn publish_execution(&self, record: &ExecutionRecord) -> io::Result<()> {
+        let dir = self.execution_dir(&record.project, &record.plan_id, &record.id)?;
+        let path = dir.join(format!("{:020}.json", record.sequence));
+        if record.evidence.len() > 16000 { return Err(invalid("Evidence exceeds limit")); }
+        fs::create_dir_all(&dir)?;
+        let temp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&temp)?;
+            file.write_all(&serde_json::to_vec_pretty(record).map_err(io::Error::other)?)?;
+            file.sync_all()?;
+            drop(file);
+            fs::hard_link(&temp, &path)
+        })();
+        let _ = fs::remove_file(&temp);
+        result
+    }
+    pub fn prepare_execution(&self, project: &str, plan_id: &str, expected: u64) -> io::Result<ExecutionRecord> {
+        let plan = self.load(project, plan_id)?;
+        if plan.revision != expected || plan.approval != Approval::Approved {
+            return Err(invalid("Current approved revision required"));
+        }
+        let record = ExecutionRecord {
+            id: uuid::Uuid::new_v4().to_string(), project: project.into(), plan_id: plan_id.into(),
+            approved_revision: expected, sequence: 1, state: ExecutionState::Prepared,
+            evidence: String::new(),
+        };
+        self.publish_execution(&record)?;
+        Ok(record)
+    }
+    pub fn execution(&self, project: &str, plan_id: &str, id: &str) -> io::Result<ExecutionRecord> {
+        let dir = self.execution_dir(project, plan_id, id)?;
+        let mut latest = 0;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str() {
+                if let Some(n) = name.strip_suffix(".json").and_then(|s| s.parse::<u64>().ok()) {
+                    if name == format!("{n:020}.json") { latest = latest.max(n); }
+                }
+            }
+        }
+        if latest == 0 { return Err(invalid("Execution not found")); }
+        let bytes = fs::read(dir.join(format!("{latest:020}.json")))?;
+        if bytes.len() > 131072 { return Err(invalid("Execution record exceeds limit")); }
+        let record: ExecutionRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if record.project != project || record.plan_id != plan_id || record.id != id || record.sequence != latest {
+            return Err(invalid("Execution identity mismatch"));
+        }
+        Ok(record)
+    }
+    pub fn report_execution(&self, project: &str, plan_id: &str, id: &str, expected: u64, state: ExecutionState, evidence: String) -> io::Result<ExecutionRecord> {
+        use ExecutionState::*;
+        let mut record = self.execution(project, plan_id, id)?;
+        if record.sequence != expected || !matches!((&record.state, &state), (Prepared, Started | Cancelled) | (Started, Succeeded | Failed | Cancelled)) {
+            return Err(invalid("Invalid or stale execution transition"));
+        }
+        if state == Started {
+            let plan = self.load(project, plan_id)?;
+            if plan.revision != record.approved_revision || plan.approval != Approval::Approved {
+                return Err(invalid("Handover approval is stale"));
+            }
+        }
+        if matches!(state, Succeeded | Failed) && evidence.trim().is_empty() {
+            return Err(invalid("Outcome evidence required"));
+        }
+        record.sequence = expected.checked_add(1).ok_or_else(|| invalid("Sequence overflow"))?;
+        record.state = state;
+        record.evidence = evidence;
+        self.publish_execution(&record)?;
+        Ok(record)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn execution_requires_current_approval_and_evidence() {
+        let root = std::env::temp_dir().join(format!("aicoder-run-{}", uuid::Uuid::new_v4()));
+        let store = PlanStore::open(&root).unwrap();
+        let p = store.create("project-a", "Build", "Design").unwrap();
+        assert!(store.prepare_execution("project-a", &p.id, 1).is_err());
+        store.decide("project-a", &p.id, 1, Approval::Approved).unwrap();
+        let run = store.prepare_execution("project-a", &p.id, 2).unwrap();
+        assert!(store.execution("project-b", &p.id, &run.id).is_err());
+        assert!(store.report_execution("project-a", &p.id, &run.id, 1, ExecutionState::Succeeded, "test".into()).is_err());
+        let started = store.report_execution("project-a", &p.id, &run.id, 1, ExecutionState::Started, "operator started".into()).unwrap();
+        assert!(store.report_execution("project-a", &p.id, &run.id, 2, ExecutionState::Succeeded, "".into()).is_err());
+        let done = store.report_execution("project-a", &p.id, &run.id, started.sequence, ExecutionState::Succeeded, "operator reported tests".into()).unwrap();
+        assert_eq!(PlanStore::open(&root).unwrap().execution("project-a", &p.id, &run.id).unwrap(), done);
+        let stale = store.prepare_execution("project-a", &p.id, 2).unwrap();
+        store.revise("project-a", &p.id, 2, "Changed".into(), "".into(), vec![]).unwrap();
+        assert!(store.report_execution("project-a", &p.id, &stale.id, 1, ExecutionState::Started, "".into()).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn persistence_scope_and_revision_approval() {
         let root = std::env::temp_dir().join(format!("aicoder-plan-{}", uuid::Uuid::new_v4()));
