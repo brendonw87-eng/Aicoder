@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aicoder — Workspace preview</title>
+<style>
+:root{color-scheme:dark;font:15px system-ui,sans-serif;background:#11151c;color:#e6eaf2}
+*{box-sizing:border-box}body{margin:0}button,input,textarea,select{font:inherit;color:inherit}
+button,select{background:#252e3d;border:1px solid #455168;border-radius:8px;padding:9px 12px}
+button:not(:disabled){cursor:pointer}button:disabled{opacity:.45}
+button:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid #aabaff;outline-offset:2px}
+.layout{display:grid;grid-template-columns:230px minmax(0,1fr);min-height:100dvh}
+aside{padding:24px 16px;background:#191f29;border-right:1px solid #343c4a}
+h1{font-size:22px;margin:0 0 6px}h2{font-size:16px;margin:0}
+small,.muted{color:#aab5c8}.nav{display:grid;gap:10px;margin-top:28px}
+main{display:flex;flex-direction:column;max-width:980px;width:100%;margin:auto;min-height:100dvh;padding:24px;gap:16px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.notice{padding:12px;border:1px solid #536079;border-radius:8px;color:#c5d1e5}
+#transcript{flex:1;min-height:230px;display:flex;flex-direction:column;gap:14px;overflow-wrap:anywhere}
+.message{border:1px solid #384359;background:#1d2532;padding:14px;border-radius:12px;white-space:pre-wrap}
+.message.user{align-self:flex-end;background:#303d58;max-width:90%}
+.message.assistant{align-self:flex-start;max-width:95%}
+.role{display:block;font-size:12px;font-weight:600;color:#b9c7f7;margin-bottom:8px}
+form{display:grid;gap:10px;border:1px solid #455168;padding:12px;border-radius:12px}
+textarea{resize:vertical;min-height:95px;border:0;background:transparent;padding:8px;width:100%}
+.actions{display:flex;gap:8px;justify-content:flex-end;align-items:center}
+#status{margin-right:auto;font-size:13px;color:#aab5c8}
+@media(max-width:640px){.layout{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid #343c4a;padding:14px}.nav{margin-top:12px;grid-template-columns:repeat(2,minmax(0,1fr))}main{min-height:75dvh;padding:14px}}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside><h1>Aicoder</h1><small>Local workspace preview</small><nav class="nav" aria-label="Workspace"><button id="new-chat">New preview chat</button><button disabled>Projects</button><button disabled>Memory</button><button disabled>AI team</button></nav></aside>
+<main>
+<header><h2>Conversation</h2><label>Mode <select id="mode"><option>Chat</option><option>Plan</option><option disabled>Council — pending</option><option disabled>Build — pending</option><option disabled>Audit — pending</option></select></label></header>
+<div class="notice">Offline UI preview. Messages stay in this page only. No AI provider, project files, network requests or persistent history are connected.</div>
+<section id="transcript" aria-label="Conversation" aria-live="polite"></section>
+<form id="composer"><label for="prompt" class="muted">Message</label><textarea id="prompt" required maxlength="16000" placeholder="Discuss an idea or outline a plan…"></textarea><div class="actions"><span id="status" role="status">Preview ready</span><button type="button" id="stop" disabled>Stop</button><button type="submit" id="send">Send preview</button></div></form>
+</main></div>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+let generation=0, timer=null;
+function addMessage(role,text){
+  const card=document.createElement("article");
+  card.className="message "+role;
+  const label=document.createElement("span");
+  label.className="role";label.textContent=role==="user"?"You":"Aicoder preview";
+  const body=document.createElement("div");body.textContent=text;
+  card.append(label,body);el("transcript").append(card);
+  return body;
+}
+function busy(value){
+  el("send").disabled=value;el("stop").disabled=!value;el("mode").disabled=value;
+  el("status").textContent=value?"Simulating response…":"Preview ready";
+}
+function cancel(){
+  generation++;if(timer!==null){clearTimeout(timer);timer=null;}busy(false);
+}
+el("composer").addEventListener("submit",event=>{
+  event.preventDefault();
+  if(el("send").disabled)return;
+  const prompt=el("prompt").value.trim();if(!prompt)return;
+  addMessage("user",prompt);el("prompt").value="";
+  const body=addMessage("assistant","");
+  const reply=el("mode").value==="Plan"
+    ?"Preview only: a future planning response will appear here. No plan has been generated or executed."
+    :"Preview only: streamed AI responses will appear here once the Rust runtime is connected.";
+  const id=++generation;let index=0;busy(true);
+  function tick(){
+    if(id!==generation)return;
+    index=Math.min(index+5,reply.length);body.textContent=reply.slice(0,index);
+    if(index<reply.length){timer=setTimeout(tick,25);}else{timer=null;busy(false);}
+  }
+  tick();
+});
+el("stop").addEventListener("click",()=>{cancel();el("status").textContent="Preview stopped";});
+el("new-chat").addEventListener("click",()=>{cancel();el("transcript").replaceChildren();el("prompt").value="";el("prompt").focus();});
+</script>
+</body>
+</html>
