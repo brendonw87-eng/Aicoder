@@ -506,13 +506,7 @@ pub fn serve_local_chat(
             // Linearize completion against cancellation before publishing the
             // terminal event. A late cancellation must not acknowledge an
             // already completed turn, and a new turn can queue immediately.
-            let cancelled = match active.lock() {
-                Ok(mut slot) => match slot.take() {
-                    Some((id, flag)) if id == turn => flag,
-                    other => { *slot = other; true }
-                },
-                Err(_) => true,
-            };
+            let cancelled = finish_active_turn(active, &turn);
             let event = if result.is_ok() && !cancelled {
                 serde_json::json!({"type":"done"})
             } else {
@@ -525,6 +519,54 @@ pub fn serve_local_chat(
         }
     });
     Ok(())
+}
+
+/// Atomically retire only the matching turn. Missing or poisoned state fails closed.
+fn finish_active_turn(active: &std::sync::Mutex<Option<(String, bool)>>, turn: &str) -> bool {
+    match active.lock() {
+        Ok(mut slot) => match slot.take() {
+            Some((id, flag)) if id == turn => flag,
+            other => { *slot = other; true }
+        },
+        Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod completion_race_tests {
+    use super::finish_active_turn;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn stale_completion_preserves_current_turn() {
+        let active = Mutex::new(Some(("new".to_owned(), false)));
+        assert!(finish_active_turn(&active, "old"));
+        assert_eq!(*active.lock().unwrap(), Some(("new".to_owned(), false)));
+        assert!(!finish_active_turn(&active, "new"));
+        assert!(active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn cancellation_and_completion_have_consistent_order() {
+        for _ in 0..100 {
+            let active = Arc::new(Mutex::new(Some(("turn".to_owned(), false))));
+            let barrier = Arc::new(Barrier::new(2));
+            let worker_active = active.clone();
+            let worker_barrier = barrier.clone();
+            let worker = std::thread::spawn(move || {
+                worker_barrier.wait();
+                let mut slot = worker_active.lock().unwrap();
+                if let Some((id, cancelled)) = slot.as_mut() {
+                    if id == "turn" { *cancelled = true; return true; }
+                }
+                false
+            });
+            barrier.wait();
+            let cancelled = finish_active_turn(&active, "turn");
+            assert_eq!(cancelled, worker.join().unwrap());
+            assert!(active.lock().unwrap().is_none());
+        }
+    }
 }
 
 /// Strict, small HTTP/1.1 POST subset. Reject ambiguous lengths, duplicate
