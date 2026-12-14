@@ -32,3 +32,8 @@ test('session switching keeps submission disabled',async()=>{
  const h=harness(async()=>success(),true);
  assert.equal(await h.restore(),true);assert.equal(h.elements.send.disabled,true);
 });
+
+test('missing session generation keeps submission disabled',async()=>{
+ const h=harness(async()=>({ok:true,json:async()=>({messages:[]})}));
+ assert.equal(await h.restore(),false);assert.equal(h.elements.send.disabled,true);
+});
