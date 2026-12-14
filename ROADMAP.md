@@ -9,4 +9,4 @@ The canonical milestone specification remains [docs/aicoder-workspace-roadmap.md
 7. Governed Build and Audit.
 8. Opt-in provider rotation and explicit billing/context handover.
 9. Windows packaging and end-to-end verification; remote access deferred.
-Acceptance status must be updated from implementation and tests, not inferred from ordering. Current verification gate: comprehensive CI, hermeticity, release archives and macOS allocation; see CURRENT_STATE.md. Maintain original platform and security requirements. No new features during this checkpoint.
+Acceptance status must be updated from implementation and tests, not inferred from ordering. Current verification gate: Linux/Windows comprehensive CI, hermeticity and release archives; see CURRENT_STATE.md. macOS compatibility is no longer required by owner direction (2026-12-15). Retain security requirements. Resume agreed roadmap after verification; advance independent safe work where blocked.

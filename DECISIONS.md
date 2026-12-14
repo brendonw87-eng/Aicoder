@@ -8,3 +8,5 @@
 - 2026-12-15: establish repo-based continuity, retain inherited CONTINUE.md and CHANGELOG.md unchanged, and use a separate Aicoder development log linked from HANDOVER.md to avoid conflating upstream releases and fork checkpoints (owner-approved continuity task; file layout implementation decision).
 - Current verification checkpoint: fix confirmed defects only; no feature expansion or paid model calls (available owner conversation).
 Record future decisions with date, source, rationale, alternatives and verification impact. Earlier rejected approaches not recoverable from inspected material remain unknown.
+
+- 2026-12-15 owner decision: remove macOS from Aicoder acceptance scope. Keep Windows/Linux and all security gates; preserve inherited macOS code and main/release controls. This is a scope change, not a claim that macOS tests passed. Continue autonomously with milestone reports and optional Continue (X).

@@ -7,3 +7,5 @@ Actions API status observed:
 - macOS runner allocation diagnostic 49412013044: queued, no conclusion; diagnostic head 1d6bca8d8ab52bafe3d7af5f0d9794d5e65c0c56.
 All six integration workflows target the implementation checkpoint above. See https://github.com/brendonw87-eng/Aicoder/actions and https://github.com/brendonw87-eng/Aicoder/pull/1.
 Workflow-level metadata only; job logs, test counts, artifacts and native provider/workstation acceptance not inspected in this documentation checkpoint. Do not infer comprehensive or release readiness. Re-query current branch and runs each session; do not confuse docs-only commit with tested implementation SHA.
+
+Owner scope update 2026-12-15: macOS compatibility is no longer required. Historical macOS results are not acceptance evidence. Linux/Windows verification remains mandatory; no security control changes authorized.
