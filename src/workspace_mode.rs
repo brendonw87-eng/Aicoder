@@ -770,7 +770,7 @@ let conversationGeneration=null;
 async function restoreHistory(){
  if(!valid||historyLoading)return false;
  historyLoading=true;conversationGeneration=null;el("send").disabled=true;
- try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages)||typeof data.generation!=="string")throw Error("history");conversationGeneration=data.generation;for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
+ try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages)||typeof data.generation!=="string"||!data.generation.trim())throw Error("history");conversationGeneration=data.generation;for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
  catch{el("status").textContent="History unavailable.";el("send").disabled=true;return false;}finally{historyLoading=false;}
  el("send").disabled=switching;return true;
 }
