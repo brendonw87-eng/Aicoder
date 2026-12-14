@@ -2,6 +2,7 @@
 import os
 import queue
 import re
+import socket
 import subprocess
 import tempfile
 import threading
@@ -10,6 +11,16 @@ from playwright.sync_api import sync_playwright, expect
 
 class NativeBrowser(unittest.TestCase):
     def test_native_workspace(self):
+        if os.environ.get("AICODER_REQUIRE_LOOPBACK_ONLY") == "1":
+            # Probe both address families without contacting a real service.
+            self.assertEqual({name for _, name in socket.if_nameindex()}, {"lo"})
+            for family, address in ((socket.AF_INET, ("192.0.2.1", 443)),
+                                    (socket.AF_INET6, ("2001:db8::1", 443, 0, 0))):
+                with socket.socket(family, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(1)
+                    with self.assertRaises(OSError):
+                        probe.connect(address)
+            print("Verified loopback-only network namespace; external IPv4/IPv6 probes blocked", flush=True)
         with tempfile.TemporaryDirectory(prefix="aicoder-native-") as root:
             env = {k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","LD_LIBRARY_PATH")}
             env.update(HOME=root, XDG_CONFIG_HOME=root, XDG_DATA_HOME=root, XDG_CACHE_HOME=root, GOSHCODER_AGENT_DIR=root, AICODER_NATIVE_FIXTURE_ROOT=root)
