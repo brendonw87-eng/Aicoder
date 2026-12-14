@@ -66,6 +66,39 @@ impl PlanStore {
         let _ = fs::remove_file(&temporary);
         result
     }
+    pub fn history(&self, project: &str, id: &str) -> io::Result<Vec<Plan>> {
+        let latest = self.load(project, id)?;
+        if latest.revision > 1000 { return Err(invalid("History limit exceeded")); }
+        (1..=latest.revision).map(|revision| {
+            let bytes = fs::read(self.path(project, id, revision)?)?;
+            if bytes.len() > 262144 { return Err(invalid("Plan exceeds size limit")); }
+            let plan: Plan = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if plan.id != id || plan.project != project || plan.revision != revision {
+                return Err(invalid("Stored plan identity mismatch"));
+            }
+            Ok(plan)
+        }).collect()
+    }
+    pub fn list(&self, project: &str) -> io::Result<Vec<Plan>> {
+        if !safe_id(project) { return Err(invalid("Invalid project")); }
+        let entries = match fs::read_dir(self.root.join(project)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut plans = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let name = entry.file_name();
+            if let Some(id) = name.to_str().filter(|id| safe_id(id)) {
+                plans.push(self.load(project, id)?);
+                if plans.len() > 1000 { return Err(invalid("Plan count limit exceeded")); }
+            }
+        }
+        plans.sort_by(|a,b| a.id.cmp(&b.id));
+        Ok(plans)
+    }
     pub fn create(&self, project: &str, title: &str, description: &str) -> io::Result<Plan> {
         let plan = Plan { id: uuid::Uuid::new_v4().to_string(), project: project.into(), revision: 1,
             title: title.into(), description: description.into(), milestones: Vec::new(), approval: Approval::Draft };
@@ -111,6 +144,10 @@ mod tests {
         assert_eq!(revised.approval, Approval::Draft);
         assert_eq!(PlanStore::open(&root).unwrap().load("project-a", &p.id).unwrap(), revised);
         assert!(store.revise("project-a", &p.id, 2, "Stale".into(), "".into(), vec![]).is_err());
+        assert_eq!(store.list("project-a").unwrap(), vec![revised.clone()]);
+        assert!(store.list("project-b").unwrap().is_empty());
+        assert_eq!(store.history("project-a", &p.id).unwrap().len(), 3);
+        assert!(store.history("project-b", &p.id).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }
