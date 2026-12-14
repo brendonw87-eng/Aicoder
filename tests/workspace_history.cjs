@@ -59,3 +59,10 @@ test('session conflict disables sending until conversation recovery',async()=>{
  await submit({preventDefault(){}});
  assert.equal(calls,1);
 });
+
+test('malformed history never partially renders or enables submission',async()=>{
+ const h=harness(async()=>({ok:true,json:async()=>({generation:'test-generation',messages:[{role:'user',text:'Hello'},null]})}));
+ assert.equal(await h.restore(),false);
+ assert.equal(h.elements.send.disabled,true);
+ assert.deepEqual(h.messages,[]);
+});
