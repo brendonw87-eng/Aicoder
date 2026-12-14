@@ -70,6 +70,7 @@ mod ui;
 pub mod webaccess;
 pub mod workspace_mode;
 pub mod workspace_projects;
+mod workspace_plans;
 
 use std::{
     collections::BTreeSet,
