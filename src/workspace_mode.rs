@@ -51,9 +51,56 @@ impl WorkspaceMode {
     }
 }
 
+/// Construct the deliberately restricted initial Chat session. Other modes
+/// remain unavailable until their dispatch and approval gates are implemented.
+/// This config alone does not guarantee provider containment or billing safety:
+/// the frontend must verify both before preparing or dispatching a session.
+pub fn chat_session_config(
+    workdir: std::path::PathBuf,
+    model_ref: String,
+) -> Result<crate::runtime::SessionConfig, &'static str> {
+    if model_ref.trim().is_empty() {
+        return Err("Chat requires an explicitly selected model");
+    }
+    Ok(crate::runtime::SessionConfig {
+        model_ref,
+        model_from_flag: true,
+        workdir,
+        enable_tools: false,
+        tools_from_flag: true,
+        enable_ralph: false,
+        enable_planner: false,
+        load_planner: false,
+        agent_permissions: Permissions::ReadOnly,
+        permissions_from_flag: true,
+        advisor: crate::advisor_runtime::AdvisorUse::Off,
+        auto_mode: Some(crate::auto_config::OperatingMode::Manual),
+        ..crate::runtime::SessionConfig::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_config_rejects_implicit_model_and_disables_automation() {
+        assert!(chat_session_config(".".into(), " ".into()).is_err());
+        let config = chat_session_config(".".into(), "codex-cli/default".into())
+            .expect("explicit model");
+        assert!(config.model_from_flag);
+        assert!(config.permissions_from_flag);
+        assert!(config.tools_from_flag);
+        assert_eq!(config.agent_permissions, Permissions::ReadOnly);
+        assert!(!config.enable_tools);
+        assert!(!config.enable_planner);
+        assert!(!config.load_planner);
+        assert!(!config.enable_ralph);
+        assert_eq!(
+            config.auto_mode,
+            Some(crate::auto_config::OperatingMode::Manual)
+        );
+    }
 
     #[test]
     fn default_mode_is_chat() {
