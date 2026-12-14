@@ -245,10 +245,10 @@ impl ProjectStore {
         session_id: Option<&str>,
     ) -> io::Result<(PathBuf, String)> {
         let project = self.get(id).ok_or_else(|| invalid("Unknown project"))?;
-        if let Some(session_id) = session_id {
-            if !project.conversations.contains_key(session_id) {
-                return Err(invalid("Conversation does not belong to this project"));
-            }
+        if let Some(session_id) = session_id
+            && !project.conversations.contains_key(session_id)
+        {
+            return Err(invalid("Conversation does not belong to this project"));
         }
         // Encode as data, not instructions; do not silently truncate UTF-8.
         // Refuse oversized context so the operator can curate the memories.
