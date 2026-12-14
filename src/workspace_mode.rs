@@ -633,7 +633,7 @@ const token=location.hash.slice(1);
 history.replaceState(null,"",location.pathname);
 const el=id=>document.getElementById(id);
 const valid=/^[a-f0-9]{64}$/i.test(token);
-el("send").disabled=!valid;
+el("send").disabled=true;
 el("status").textContent=valid?"Ready":"Open the private URL printed by Aicoder.";
 function message(role,text){const a=document.createElement("article");a.textContent=role+": "+text;el("messages").append(a);return a;}
 async function readEvents(stream,onDelta){
@@ -667,7 +667,7 @@ el("stop").addEventListener("click",async()=>{
  try{const r=await post("/cancel",turn+"\n");const result=await r.json();el("status").textContent=result.accepted?"Cancellation requested…":"No matching active turn.";}catch{el("status").textContent="Cancellation request failed.";}
 });
 async function restoreHistory(){
- if(!valid)return;
+ if(!valid)return false;
  el("send").disabled=true;
  try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages))throw Error("history");for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
  catch{el("status").textContent="History unavailable.";el("send").disabled=true;return false;}
