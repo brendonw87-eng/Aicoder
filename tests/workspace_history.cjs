@@ -66,3 +66,24 @@ test('malformed history never partially renders or enables submission',async()=>
  assert.equal(h.elements.send.disabled,true);
  assert.deepEqual(h.messages,[]);
 });
+
+function switchHarness(allow,post){
+ const elements={prompt:{value:'private draft',disabled:false},send:{disabled:false},switchStatus:{textContent:''},messages:{replaceChildren(){}}};
+ const start=source.indexOf('async function switchSession('),end=source.indexOf('\nel("newConversation")',start);
+ assert.ok(start>=0&&end>start);
+ const ctx={valid:true,controller:null,switching:false,historyLoading:false,activeProject:'old',activeSession:'old-session',conversationGeneration:'old-generation',el:id=>elements[id],confirm:()=>allow,post:()=>post(elements),restoreHistory:async()=>{ctx.conversationGeneration='new-generation';return true;},projects:async()=>{}};
+ const run=vm.runInNewContext(source.slice(start,end)+'\nswitchSession',ctx);
+ return {run,elements,ctx};
+}
+test('declined switch preserves unsent draft',async()=>{
+ const h=switchHarness(false,()=>assert.fail('unexpected request'));
+ await h.run('new');assert.equal(h.elements.prompt.value,'private draft');
+});
+test('confirmed switch clears and locks draft during replacement',async()=>{
+ const h=switchHarness(true,async e=>{assert.equal(e.prompt.value,'');assert.equal(e.prompt.disabled,true);e.prompt.value='injected draft';return {ok:true,json:async()=>({session:'new-session'})};});
+ await h.run('new');assert.equal(h.elements.prompt.value,'');assert.equal(h.elements.prompt.disabled,false);assert.equal(h.elements.send.disabled,false);
+});
+test('failed switch clears identity and disables sending',async()=>{
+ const h=switchHarness(true,async()=>({ok:false,json:async()=>({})}));
+ await h.run('new');assert.equal(h.ctx.activeSession,null);assert.equal(h.ctx.conversationGeneration,null);assert.equal(h.elements.send.disabled,true);assert.equal(h.elements.prompt.disabled,false);
+});
