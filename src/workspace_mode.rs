@@ -387,7 +387,11 @@ pub fn serve_local_chat(
                     }
                     Ok(Some((route, _, _))) if route == "history" => {
                         let Ok(handle) = agent.lock() else { return };
-                        let Some(agent) = handle.as_ref() else { return };
+                        let Some(agent) = handle.as_ref() else {
+                            let body = r#"{"error":"No active session"}"#;
+                            let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
+                            return;
+                        };
                         let messages: Vec<_> = agent.state().messages.iter().filter_map(|m| match m {
                             crate::llm::Message::User(_) => Some(serde_json::json!({"role":"user","text":m.text_preview()})),
                             crate::llm::Message::Assistant(_) => Some(serde_json::json!({"role":"assistant","text":m.text_preview()})),
