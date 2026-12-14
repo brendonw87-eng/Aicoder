@@ -1562,7 +1562,9 @@ mod native_browser_fixture {
                 stop_reason: crate::stream::STOP_PENDING.into(),
                 ..answer.clone()
             };
-            listener(crate::stream::AssistantMessageEvent::start(Arc::new(partial)));
+            listener(crate::stream::AssistantMessageEvent::start(Arc::new(
+                partial,
+            )));
             listener(crate::stream::AssistantMessageEvent {
                 event_type: crate::stream::EVENT_TEXT_DELTA.into(),
                 delta: "Native fixture answer".into(),
@@ -1585,13 +1587,18 @@ mod native_browser_fixture {
     #[ignore = "subprocess fixture; launched and terminated by native browser harness"]
     fn serve_native_browser_fixture() {
         let root = crate::config::agent_dir();
-        assert_eq!(std::env::var_os("AICODER_NATIVE_FIXTURE_ROOT").map(std::path::PathBuf::from), Some(root.clone()));
+        assert_eq!(
+            std::env::var_os("AICODER_NATIVE_FIXTURE_ROOT").map(std::path::PathBuf::from),
+            Some(root.clone())
+        );
         assert!(root.is_dir());
         let catalog = crate::catalog::Catalog::with_environment(
             None,
             Arc::new(|name| (name == "OPENAI_API_KEY").then(|| "fixture-only".to_owned())),
-        ).expect("fixture catalog");
-        let model = catalog.provider("openai")
+        )
+        .expect("fixture catalog");
+        let model = catalog
+            .provider("openai")
             .and_then(|p| p.models().last().map(|m| m.id.clone()))
             .expect("fixture model");
         let session = fixture_session(&catalog, root, &format!("openai/{model}"), None, None)

@@ -1,7 +1,5 @@
 """Run Chromium against the real Rust HTTP server in an isolated test process."""
-import json
 import os
-from pathlib import Path
 import queue
 import re
 import subprocess
@@ -13,8 +11,8 @@ from playwright.sync_api import sync_playwright, expect
 class NativeBrowser(unittest.TestCase):
     def test_native_workspace(self):
         with tempfile.TemporaryDirectory(prefix="aicoder-native-") as root:
-            env = {k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","LD_LIBRARY_PATH","RUSTUP_HOME","CARGO_HOME")}
-            env.update(HOME=root, GOSHCODER_AGENT_DIR=root, AICODER_NATIVE_FIXTURE_ROOT=root)
+            env = {k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","LD_LIBRARY_PATH")}
+            env.update(HOME=root, XDG_CONFIG_HOME=root, XDG_DATA_HOME=root, XDG_CACHE_HOME=root, GOSHCODER_AGENT_DIR=root, AICODER_NATIVE_FIXTURE_ROOT=root)
             binary = os.environ["AICODER_NATIVE_TEST_BINARY"]
             proc = subprocess.Popen([binary, "workspace_mode::native_browser_fixture::serve_native_browser_fixture", "--exact", "--ignored", "--nocapture"], env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             lines = queue.Queue()
@@ -80,6 +78,8 @@ class NativeBrowser(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=10)
+                proc.stdout.close()
+                self.assertIsNotNone(proc.poll())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
