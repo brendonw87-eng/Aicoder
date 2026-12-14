@@ -288,7 +288,7 @@ pub fn local_request_allowed(
 /// obtained from an OS CSPRNG; this layer never creates a weak fallback.
 /// No wildcard binding, CORS, filesystem serving, or unauthenticated prompts.
 pub fn serve_local_chat(
-    mut session: ChatSession,
+    session: ChatSession,
     token: String,
     project_id: Option<String>,
 ) -> std::io::Result<()> {
@@ -313,6 +313,11 @@ pub fn serve_local_chat(
     }
     let workdir = session.prepared.config.workdir.clone();
     let agent = std::sync::Arc::new(std::sync::Mutex::new(Some(session.prepared.runtime.agent().clone())));
+    let current_agent = agent.clone();
+    let projects_worker = projects.clone();
+    let catalog = session.prepared.catalog.clone();
+    let model_ref = session.prepared.config.model_ref.clone();
+    let mut session = Some(session);
     let active = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, bool)>));
     let active_worker = active.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String, bool)>(1);
@@ -420,12 +425,47 @@ pub fn serve_local_chat(
         for (mut socket, prompt, turn, switching) in rx {
             let active = &active_worker;
             if switching {
-                // Until runtime teardown can be verified, never open a second prepared session.
-                let reply = serde_json::json!({"error":"Live switching requires verified runtime teardown"}).to_string();
-                let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                let replacement = (|| -> Result<String, String> {
+                    let request: serde_json::Value = serde_json::from_str(&prompt).map_err(|_| "Invalid switch request")?;
+                    let id = request.get("project").and_then(|v| v.as_str()).ok_or("Project required")?;
+                    let resume = request.get("session").and_then(|v| v.as_str()).map(str::to_owned);
+                    let mut store = projects_worker.lock().map_err(|_| "Project registry unavailable")?;
+                    let (dir, memory) = store.session_context(id, resume.as_deref()).map_err(|_| "Invalid project or conversation ownership")?;
+                    // Withdraw the publicly reachable handle before closing the
+                    // old runtime. Never restore that handle on failure.
+                    *current_agent.lock().map_err(|_| "Agent handle unavailable")? = None;
+                    if let Some(mut previous) = session.take() {
+                        previous.prepared.runtime.close().map_err(|_| "Session close failed; restart workspace")?;
+                        drop(previous);
+                    }
+                    let next = ChatSession::open(&catalog, dir, &model_ref, resume.clone(), Some(memory))?;
+                    let native_id = next.prepared.runtime.id().ok_or("New session has no persistent ID")?;
+                    if resume.as_ref().is_some_and(|expected| expected != &native_id) {
+                        return Err("Restored session identity mismatch".into());
+                    }
+                    if !store.get(id).is_some_and(|p| p.conversations.contains_key(&native_id)) {
+                        store.link_conversation(id, &native_id, "Workspace chat").map_err(|_| "Conversation registration failed")?;
+                    }
+                    store.select(id).map_err(|_| "Project selection failed")?;
+                    *current_agent.lock().map_err(|_| "Agent handle unavailable")? = Some(next.prepared.runtime.agent().clone());
+                    session = Some(next);
+                    Ok(native_id)
+                })();
+                let (status, reply) = match replacement {
+                    Ok(id) => ("200 OK", serde_json::json!({"session":id})),
+                    Err(error) => ("409 Conflict", serde_json::json!({"error":error})),
+                };
+                let reply = reply.to_string();
+                let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{reply}", reply.len());
                 if let Ok(mut slot) = active.lock() { *slot = None; }
                 continue;
             }
+            let Some(session) = session.as_mut() else {
+                let body = r#"{"error":"No active session; switch or restart workspace"}"#;
+                let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                if let Ok(mut slot) = active.lock() { *slot = None; }
+                continue;
+            };
             // Close-delimited NDJSON: each delta is encoded separately and
             // flushed. A terminal event is required to distinguish success
             // from a truncated connection.
