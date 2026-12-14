@@ -69,6 +69,7 @@ pub mod turns;
 mod ui;
 pub mod webaccess;
 pub mod workspace_mode;
+pub mod workspace_projects;
 
 use std::{
     collections::BTreeSet,
