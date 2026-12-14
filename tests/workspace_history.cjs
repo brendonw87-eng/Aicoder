@@ -15,7 +15,7 @@ function harness(post,switching=false){
  });
  return {restore,elements,messages};
 }
-const success=()=>({ok:true,json:async()=>({messages:[{role:'user',text:'Hello'}]})});
+const success=()=>({ok:true,json:async()=>({generation:'test-generation',messages:[{role:'user',text:'Hello'}]})});
 test('overlapping history requests rejected',async()=>{
  let release;const pending=new Promise(resolve=>{release=resolve;});
  const h=harness(()=>pending);const first=h.restore();
