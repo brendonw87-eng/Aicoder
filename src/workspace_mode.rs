@@ -230,13 +230,16 @@ impl ChatSession {
         catalog: &crate::catalog::Catalog,
         workdir: std::path::PathBuf,
         reference: &str,
+        session_ref: Option<String>,
     ) -> Result<Self, String> {
         let inner = crate::providers::assistant_responder_from_catalog(
             std::sync::Arc::new(catalog.clone()),
             crate::providers::ProviderConfig::default(),
         ).map_err(|_| "Provider initialization failed".to_owned())?;
         let responder = restricted_chat_responder(catalog.clone(), reference, inner)?;
-        let config = chat_session_config(workdir, reference.to_owned())?;
+        let mut config = chat_session_config(workdir, reference.to_owned())?;
+        // Reopen only a session explicitly selected by the operator.
+        config.session_ref = session_ref;
         let prepared = crate::runtime::prepare_session(catalog, config, Some(responder), vec![])
             .map_err(|_| "Chat session initialization failed".to_owned())?;
         if !prepared.runtime.agent().state().tools.is_empty()
@@ -293,7 +296,7 @@ pub fn serve_local_chat(
     let port = listener.local_addr()?.port();
     println!("Open this private workspace URL in your local browser: http://127.0.0.1:{port}/#{token}");
     let agent = session.prepared.runtime.agent().clone();
-    let active = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let active = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, bool)>));
     let active_worker = active.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String)>(1);
     std::thread::scope(|scope| {
@@ -332,8 +335,10 @@ pub fn serve_local_chat(
                 let reply = match request {
                     Ok(Some((route, _, _))) if route == "page" => continue,
                     Ok(Some((route, _, turn))) if route == "cancel" => {
-                        let accepted = active.lock().is_ok_and(|slot| {
-                            if slot.as_deref() == Some(turn.as_str()) { agent.abort(); true } else { false }
+                        let accepted = active.lock().is_ok_and(|mut slot| {
+                            if let Some((id, cancelled)) = slot.as_mut() {
+                                if id == &turn { *cancelled = true; agent.abort(); true } else { false }
+                            } else { false }
                         });
                         serde_json::json!({"accepted":accepted})
                     }
@@ -349,7 +354,7 @@ pub fn serve_local_chat(
                         let Ok(mut slot) = active.lock() else { continue };
                         if slot.is_some() { serde_json::json!({"error":"Chat busy"}) }
                         else {
-                            *slot = Some(turn.clone());
+                            *slot = Some((turn.clone(), false));
                             if tx.send((socket, prompt, turn)).is_err() { *slot = None; }
                             continue;
                         }
@@ -361,7 +366,7 @@ pub fn serve_local_chat(
                 let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
-        for (mut socket, prompt, _turn) in rx {
+        for (mut socket, prompt, turn) in rx {
             let active = &active_worker;
             // Close-delimited NDJSON: each delta is encoded separately and
             // flushed. A terminal event is required to distinguish success
@@ -373,6 +378,15 @@ pub fn serve_local_chat(
             let writer = std::sync::Arc::new(std::sync::Mutex::new(socket));
             let sink = writer.clone();
             let agent = session.prepared.runtime.agent().clone();
+            let cancellation = active_worker.clone();
+            let cancel_agent = session.prepared.runtime.agent().clone();
+            let turn_id = turn.clone();
+            // AgentStart is emitted only after the agent has installed its cancellation token.
+            let _startup_cancel = cancel_agent.clone().subscribe(move |event| {
+                if matches!(event.kind, crate::agent::EventKind::AgentStart)
+                    && cancellation.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|(id, cancelled)| id == &turn_id && *cancelled))
+                { cancel_agent.abort(); }
+            });
             let result = session.send(&prompt, move |delta| {
                 let event = serde_json::json!({"type":"delta","text":delta});
                 let sent = sink.lock().is_ok_and(|mut stream| {
@@ -382,7 +396,9 @@ pub fn serve_local_chat(
                     agent.abort();
                 }
             });
-            let event = if result.is_ok() {
+            drop(_startup_cancel);
+            let cancelled = active.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|(id, flag)| id == &turn && *flag));
+            let event = if result.is_ok() && !cancelled {
                 serde_json::json!({"type":"done"})
             } else {
                 serde_json::json!({"type":"error","message":"Chat request failed or was cancelled"})
@@ -520,11 +536,11 @@ fn page_request_allowed(header: &str, port: u16) -> bool {
 /// subscription model. Two independently generated v4 UUIDs provide 244
 /// random bits; no timestamp-derived or deterministic fallback is used.
 pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if args.len() != 2 || args[0] != "--subscription-model" {
-        return Err("Usage: goshcoder workspace --subscription-model provider/model".into());
+    if !matches!(args.len(), 2 | 4) || args[0] != "--subscription-model" || (args.len() == 4 && args[2] != "--resume-session") {
+        return Err("Usage: goshcoder workspace --subscription-model provider/model [--resume-session session-id]".into());
     }
     let catalog = crate::catalog::Catalog::with_default_credentials()?;
-    let session = ChatSession::open(&catalog, std::env::current_dir()?, &args[1])?;
+    let session = ChatSession::open(&catalog, std::env::current_dir()?, &args[1], args.get(3).cloned())?;
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     serve_local_chat(session, token)?;
     Ok(())
