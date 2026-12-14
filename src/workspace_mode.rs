@@ -1,6 +1,7 @@
 //! Frontend-independent workspace mode policy. This is a policy contract, not
 //! a sandbox: callers must enforce the returned restrictions at dispatch.
 use crate::agents::{self, Permissions};
+use crate::workspace_projects::ConversationMode;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WorkspaceMode {
@@ -324,9 +325,6 @@ impl ChatSession {
         project_memory: Option<String>,
         mode: WorkspaceMode,
     ) -> Result<Self, String> {
-        if mode == WorkspaceMode::Plan && session_ref.is_some() {
-            return Err("Plan requires a new conversation".into());
-        }
         let inner = crate::providers::assistant_responder_from_catalog(
             std::sync::Arc::new(catalog.clone()),
             crate::providers::ProviderConfig::default(),
@@ -599,7 +597,7 @@ fn serve_local_chat_with_factory(
         for (mut socket, prompt, turn, switching) in rx {
             let active = &active_worker;
             if switching {
-                let replacement = (|| -> Result<String, String> {
+                let replacement = (|| -> Result<(String, WorkspaceMode), String> {
                     ensure_teardown_healthy(teardown_failed)?;
                     let request: serde_json::Value =
                         serde_json::from_str(&prompt).map_err(|_| "Invalid switch request")?;
@@ -618,15 +616,26 @@ fn serve_local_chat_with_factory(
                         Some(serde_json::Value::String(id)) if !id.is_empty() => Some(id.clone()),
                         _ => return Err("Invalid session identity".into()),
                     };
-                    if mode == WorkspaceMode::Plan && resume.is_some() {
-                        return Err("Plan requires a new conversation".into());
-                    }
                     let mut store = projects_worker
                         .lock()
                         .map_err(|_| "Project registry unavailable")?;
                     let (dir, memory) = store
                         .session_context(id, resume.as_deref())
                         .map_err(|_| "Invalid project or conversation ownership")?;
+                    let mode = if let Some(session_id) = resume.as_deref() {
+                        let stored = store.conversation_mode(id, session_id)
+                            .map_err(|_| "Conversation mode unavailable")?;
+                        let stored = match stored {
+                            ConversationMode::Chat => WorkspaceMode::Chat,
+                            ConversationMode::Plan => WorkspaceMode::Plan,
+                        };
+                        if request.get("mode").is_some() && mode != stored {
+                            return Err("Conversation mode is immutable".into());
+                        }
+                        stored
+                    } else {
+                        mode
+                    };
                     // Withdraw the publicly reachable handle before closing the
                     // old runtime. Never restore that handle on failure.
                     *worker_epoch
@@ -668,7 +677,7 @@ fn serve_local_chat_with_factory(
                             .is_some_and(|p| p.conversations.contains_key(&native_id))
                         {
                             store
-                                .link_conversation(
+                                .link_conversation_mode(
                                     id,
                                     &native_id,
                                     if mode == WorkspaceMode::Plan {
@@ -676,6 +685,7 @@ fn serve_local_chat_with_factory(
                                     } else {
                                         "Workspace chat"
                                     },
+                                    if mode == WorkspaceMode::Plan { ConversationMode::Plan } else { ConversationMode::Chat },
                                 )
                                 .map_err(|_| "Conversation registration failed")?;
                         }
@@ -689,7 +699,7 @@ fn serve_local_chat_with_factory(
                     match registration {
                         Ok(native_id) => {
                             session = Some(next);
-                            Ok(native_id)
+                            Ok((native_id, mode))
                         }
                         Err(error) => reject_replacement(&mut teardown_failed, error, || {
                             next.prepared.runtime.close().is_ok()
@@ -697,7 +707,7 @@ fn serve_local_chat_with_factory(
                     }
                 })();
                 let (status, reply) = match replacement {
-                    Ok(id) => ("200 OK", serde_json::json!({"session":id})),
+                    Ok((id, mode)) => ("200 OK", serde_json::json!({"session":id,"mode":if mode == WorkspaceMode::Plan {"plan"} else {"chat"}})),
                     Err(error) => ("409 Conflict", serde_json::json!({"error":error})),
                 };
                 finish_active_turn(active, &turn);
@@ -1339,7 +1349,7 @@ el("exportHandover").onclick=async()=>{
 };
 let activeProject=null,activeSession=null,switching=false;
 void restoreHistory();
-async function switchSession(project,session=null,mode="chat"){
+async function switchSession(project,session=null,mode=session?undefined:"chat"){
  if(!valid||!project||controller||switching||historyLoading)return;
  if(el("prompt").value.trim()&&!confirm("Discard the unsent draft before switching conversations?"))return;
  el("prompt").value="";
@@ -1351,7 +1361,7 @@ async function switchSession(project,session=null,mode="chat"){
   el("messages").replaceChildren();
   if(!await restoreHistory())throw Error("History unavailable");
   await projects("list");
-  el("switchStatus").textContent="Active conversation: "+activeSession+" ("+mode+")";
+  el("switchStatus").textContent="Active conversation: "+activeSession+" ("+(data.mode||mode||"chat")+")";
  }catch{
   activeProject=null;activeSession=null;conversationGeneration=null;
   el("messages").replaceChildren();
@@ -1487,16 +1497,20 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
     if resume.is_some() && project.is_none() {
         return Err("Resuming a conversation requires its owning project".into());
     }
-    let (workdir, memory) = if let Some(id) = project.as_deref() {
+    let (workdir, memory, mode) = if let Some(id) = project.as_deref() {
         let root = crate::config::agent_dir().join("workspace-projects");
         let registry = crate::workspace_projects::ProjectStore::open(&root)?;
         let (dir, memory) = registry.session_context(id, resume.as_deref())?;
-        (dir, Some(memory))
+        let mode = match resume.as_deref() {
+            Some(session_id) if registry.conversation_mode(id, session_id)? == ConversationMode::Plan => WorkspaceMode::Plan,
+            _ => WorkspaceMode::Chat,
+        };
+        (dir, Some(memory), mode)
     } else {
-        (std::env::current_dir()?, None)
+        (std::env::current_dir()?, None, WorkspaceMode::Chat)
     };
     let catalog = crate::catalog::Catalog::with_default_credentials()?;
-    let session = ChatSession::open(&catalog, workdir, &args[1], resume, memory)?;
+    let session = ChatSession::open_mode(&catalog, workdir, &args[1], resume, memory, mode)?;
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -1643,6 +1657,24 @@ mod tests {
         assert!(plan_tool_set_allowed(
             tools.iter().map(|tool| tool.name.as_str())
         ));
+    }
+
+    #[test]
+    fn plan_read_tools_reject_outside_paths() {
+        let root = std::env::temp_dir().join(format!("aicoder-containment-{}", uuid::Uuid::new_v4()));
+        let inside = root.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(root.join("outside.txt"), "outside").unwrap();
+        std::fs::write(inside.join("inside.txt"), "inside").unwrap();
+        let tools = restricted_plan_tools(&inside).unwrap();
+        for tool in tools {
+            let args = std::collections::BTreeMap::from([
+                ("path".into(), serde_json::json!("../outside.txt")),
+                ("pattern".into(), serde_json::json!("outside")),
+            ]);
+            assert!((tool.execute)(crate::agent::CancellationToken::new(), "test".into(), args, std::sync::Arc::new(|_| {})).is_err(), "{}", tool.name);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

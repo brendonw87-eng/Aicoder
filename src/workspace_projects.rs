@@ -12,6 +12,14 @@ use std::{
 const MAX_MEMORY_BYTES: usize = 64 * 1024;
 const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationMode {
+    #[default]
+    Chat,
+    Plan,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     pub id: String,
@@ -19,6 +27,8 @@ pub struct Project {
     pub workdir: PathBuf,
     pub memories: BTreeMap<String, String>,
     pub conversations: BTreeMap<String, String>,
+    #[serde(default)]
+    conversation_modes: BTreeMap<String, ConversationMode>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -188,6 +198,7 @@ impl ProjectStore {
                 workdir,
                 memories: BTreeMap::new(),
                 conversations: BTreeMap::new(),
+                conversation_modes: BTreeMap::new(),
             },
         );
         self.commit(next)?;
@@ -284,16 +295,41 @@ impl ProjectStore {
 
     /// Conversation IDs are opaque metadata, not filesystem paths. The
     /// runtime must separately verify ownership before resuming a session.
+    pub fn conversation_mode(&self, id: &str, session_id: &str) -> io::Result<ConversationMode> {
+        let project = self.get(id).ok_or_else(|| invalid("Unknown project"))?;
+        if !project.conversations.contains_key(session_id) {
+            return Err(invalid("Conversation does not belong to this project"));
+        }
+        Ok(project.conversation_modes.get(session_id).copied().unwrap_or_default())
+    }
+
     pub fn link_conversation(&mut self, id: &str, session_id: &str, title: &str) -> io::Result<()> {
+        self.link_conversation_mode(id, session_id, title, ConversationMode::Chat)
+    }
+
+    pub fn link_conversation_mode(
+        &mut self,
+        id: &str,
+        session_id: &str,
+        title: &str,
+        mode: ConversationMode,
+    ) -> io::Result<()> {
         validate_label(session_id)?;
         validate_label(title)?;
         if self
             .list()
-            .any(|p| p.id != id && p.conversations.contains_key(session_id))
+            .any(|p| p.id != id && (p.conversations.contains_key(session_id) || p.conversation_modes.contains_key(session_id)))
         {
             return Err(invalid("Conversation belongs to another project"));
         }
         self.edit(id, |project| {
+            if (project.conversations.contains_key(session_id)
+                || project.conversation_modes.contains_key(session_id))
+                && project.conversation_modes.get(session_id).copied().unwrap_or_default() != mode
+            {
+                return Err(invalid("Conversation mode is immutable"));
+            }
+            project.conversation_modes.insert(session_id.into(), mode);
             project
                 .conversations
                 .insert(session_id.into(), title.into());
@@ -302,6 +338,7 @@ impl ProjectStore {
     }
     pub fn unlink_conversation(&mut self, id: &str, session_id: &str) -> io::Result<()> {
         self.edit(id, |project| {
+            project.conversation_modes.entry(session_id.into()).or_default();
             project
                 .conversations
                 .remove(session_id)
@@ -314,6 +351,38 @@ impl ProjectStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conversation_mode_survives_restart_and_rejects_relabeling() {
+        let root = std::env::temp_dir().join(format!("aicoder-mode-{}", uuid::Uuid::new_v4()));
+        let mut store = ProjectStore::open(&root).unwrap();
+        let a = store.create("A", &root).unwrap();
+        let b = store.create("B", &root).unwrap();
+        store.link_conversation_mode(&a, "plan", "Plan", ConversationMode::Plan).unwrap();
+        assert!(store.link_conversation(&a, "plan", "Chat").is_err());
+        assert!(store.conversation_mode(&b, "plan").is_err());
+        drop(store);
+        let mut store = ProjectStore::open(&root).unwrap();
+        assert_eq!(store.conversation_mode(&a, "plan").unwrap(), ConversationMode::Plan);
+        store.unlink_conversation(&a, "plan").unwrap();
+        assert!(store.link_conversation(&a, "plan", "Chat").is_err());
+        assert!(store.link_conversation(&b, "plan", "Chat").is_err());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_conversation_defaults_to_chat() {
+        let root = std::env::temp_dir().join(format!("aicoder-legacy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let data = serde_json::json!({"selected":"a","projects":{"a":{"id":"a","name":"A","workdir":root,"memories":{},"conversations":{"old":"Legacy"}}}});
+        fs::write(root.join("registry-1.json"), serde_json::to_vec(&data).unwrap()).unwrap();
+        let mut store = ProjectStore::open(&root).unwrap();
+        assert_eq!(store.conversation_mode("a", "old").unwrap(), ConversationMode::Chat);
+        assert!(store.link_conversation_mode("a", "old", "Plan", ConversationMode::Plan).is_err());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn project_memory_isolation_and_restart() {
         let root = std::env::temp_dir().join(format!("aicoder-test-{}", uuid::Uuid::new_v4()));

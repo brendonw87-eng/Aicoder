@@ -92,6 +92,12 @@ class NativeBrowser(unittest.TestCase):
                         page.locator("#send").click()
                         expect(page.locator("#messages article").last).to_have_text("Aicoder: Native fixture answer")
                         expect(page.locator("#send")).to_be_enabled()
+                        page.get_by_role("button", name=re.compile("Workspace plan —")).click()
+                        expect(page.locator("#switchStatus")).to_contain_text("(plan)")
+                        expect(page.locator("#messages")).to_contain_text("Inspect the project")
+                        page.locator("#prompt").fill("Resume inspection")
+                        page.locator("#send").click()
+                        expect(page.locator("#messages article").last).to_have_text("Aicoder: Native plan answer")
                         self.assertEqual(errors,[])
                     finally:
                         browser.close()
