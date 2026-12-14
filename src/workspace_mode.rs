@@ -976,7 +976,7 @@ async function switchSession(project,session=null){
  if(!valid||!project||controller||switching||historyLoading)return;
  if(el("prompt").value.trim()&&!confirm("Discard the unsent draft before switching conversations?"))return;
  el("prompt").value="";
- switching=true;el("send").disabled=true;el("switchStatus").textContent="Switching conversation…";
+ switching=true;el("prompt").disabled=true;el("send").disabled=true;el("switchStatus").textContent="Switching conversation…";
  try{
   const r=await post("/switch",JSON.stringify({project,session}));const data=await r.json();
   if(!r.ok||typeof data.session!=="string")throw Error("Session switch failed");
@@ -989,7 +989,7 @@ async function switchSession(project,session=null){
   activeProject=null;activeSession=null;conversationGeneration=null;
   el("messages").replaceChildren();
   el("switchStatus").textContent="Switch failed. Open a conversation again before sending.";
- }finally{switching=false;el("send").disabled=!activeSession;}
+ }finally{el("prompt").value="";el("prompt").disabled=false;switching=false;el("send").disabled=!activeSession||!conversationGeneration;}
 }
 el("newConversation").addEventListener("click",()=>switchSession(memoryProject));
 el("refreshContext").addEventListener("click",()=>{if(activeProject&&activeSession&&memoryProject===activeProject)switchSession(activeProject,activeSession);});
