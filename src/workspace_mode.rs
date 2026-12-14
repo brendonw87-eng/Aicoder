@@ -306,7 +306,14 @@ impl ChatSession {
         session_ref: Option<String>,
         project_memory: Option<String>,
     ) -> Result<Self, String> {
-        Self::open_mode(catalog, workdir, reference, session_ref, project_memory, WorkspaceMode::Chat)
+        Self::open_mode(
+            catalog,
+            workdir,
+            reference,
+            session_ref,
+            project_memory,
+            WorkspaceMode::Chat,
+        )
     }
 
     fn open_mode(
@@ -636,8 +643,14 @@ fn serve_local_chat_with_factory(
                         )?;
                         drop(previous);
                     }
-                    let mut next =
-                        open_session(&catalog, dir, &model_ref, resume.clone(), Some(memory), mode)?;
+                    let mut next = open_session(
+                        &catalog,
+                        dir,
+                        &model_ref,
+                        resume.clone(),
+                        Some(memory),
+                        mode,
+                    )?;
                     let registration = (|| -> Result<String, String> {
                         let native_id = next
                             .prepared
@@ -655,7 +668,15 @@ fn serve_local_chat_with_factory(
                             .is_some_and(|p| p.conversations.contains_key(&native_id))
                         {
                             store
-                                .link_conversation(id, &native_id, if mode == WorkspaceMode::Plan { "Workspace plan" } else { "Workspace chat" })
+                                .link_conversation(
+                                    id,
+                                    &native_id,
+                                    if mode == WorkspaceMode::Plan {
+                                        "Workspace plan"
+                                    } else {
+                                        "Workspace chat"
+                                    },
+                                )
                                 .map_err(|_| "Conversation registration failed")?;
                         }
                         store.select(id).map_err(|_| "Project selection failed")?;
@@ -1685,7 +1706,10 @@ mod native_browser_fixture {
     ) -> Result<ChatSession, String> {
         let (mut config, tools) = match mode {
             WorkspaceMode::Chat => (chat_session_config(workdir, reference.to_owned())?, vec![]),
-            WorkspaceMode::Plan => (plan_session_config(workdir.clone(), reference.to_owned())?, restricted_plan_tools(&workdir)?),
+            WorkspaceMode::Plan => (
+                plan_session_config(workdir.clone(), reference.to_owned())?,
+                restricted_plan_tools(&workdir)?,
+            ),
             _ => return Err("Unsupported fixture mode".into()),
         };
         config.session_ref = resume;
@@ -1695,11 +1719,19 @@ mod native_browser_fixture {
         let responder: crate::agent::AssistantResponder = Arc::new(move |_, context, options| {
             match mode {
                 WorkspaceMode::Chat => assert!(context.tools.is_empty()),
-                WorkspaceMode::Plan => assert!(plan_tool_set_allowed(context.tools.iter().map(|tool| tool.name.as_str()))),
+                WorkspaceMode::Plan => assert!(plan_tool_set_allowed(
+                    context.tools.iter().map(|tool| tool.name.as_str())
+                )),
                 _ => unreachable!(),
             }
             let answer = crate::llm::AssistantMessage {
-                content: vec![crate::llm::ContentBlock::text(if mode == WorkspaceMode::Plan { "Native plan answer" } else { "Native fixture answer" })],
+                content: vec![crate::llm::ContentBlock::text(
+                    if mode == WorkspaceMode::Plan {
+                        "Native plan answer"
+                    } else {
+                        "Native fixture answer"
+                    },
+                )],
                 api: "test".into(),
                 provider: "test".into(),
                 model: "test-model".into(),
@@ -1717,7 +1749,12 @@ mod native_browser_fixture {
             )));
             listener(crate::stream::AssistantMessageEvent {
                 event_type: crate::stream::EVENT_TEXT_DELTA.into(),
-                delta: if mode == WorkspaceMode::Plan { "Native plan answer" } else { "Native fixture answer" }.into(),
+                delta: if mode == WorkspaceMode::Plan {
+                    "Native plan answer"
+                } else {
+                    "Native fixture answer"
+                }
+                .into(),
                 partial: Some(Arc::new(answer.clone())),
                 ..Default::default()
             });
@@ -1730,7 +1767,10 @@ mod native_browser_fixture {
         let prepared = crate::runtime::prepare_session(catalog, config, Some(responder), tools)
             .map_err(|error| error.to_string())?;
         prepared.runtime.agent().set_external_tools(vec![]);
-        assert!(restricted_tools_match(mode, &prepared.runtime.agent().state().tools));
+        assert!(restricted_tools_match(
+            mode,
+            &prepared.runtime.agent().state().tools
+        ));
         Ok(ChatSession { prepared, mode })
     }
 
@@ -1752,8 +1792,15 @@ mod native_browser_fixture {
             .provider("openai")
             .and_then(|p| p.models().last().map(|m| m.id.clone()))
             .expect("fixture model");
-        let session = fixture_session(&catalog, root, &format!("openai/{model}"), None, None, WorkspaceMode::Chat)
-            .expect("fixture session");
+        let session = fixture_session(
+            &catalog,
+            root,
+            &format!("openai/{model}"),
+            None,
+            None,
+            WorkspaceMode::Chat,
+        )
+        .expect("fixture session");
         serve_local_chat_with_factory(session, "ab".repeat(32), None, fixture_session)
             .expect("fixture server");
     }
