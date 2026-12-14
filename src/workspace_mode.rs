@@ -1539,7 +1539,9 @@ mod tests {
     fn restricted_plan_allowlist_rejects_extra_missing_and_duplicate_tools() {
         assert!(plan_tool_set_allowed(["read", "ls", "grep", "find"]));
         assert!(!plan_tool_set_allowed(["read", "ls", "grep"]));
-        assert!(!plan_tool_set_allowed(["read", "ls", "grep", "find", "write"]));
+        assert!(!plan_tool_set_allowed([
+            "read", "ls", "grep", "find", "write"
+        ]));
         assert!(!plan_tool_set_allowed(["read", "ls", "grep", "grep"]));
         for forbidden in ["edit", "bash", "mcp", "web_search"] {
             assert!(!plan_tool_set_allowed(["read", "ls", "grep", forbidden]));
@@ -1555,10 +1557,15 @@ mod tests {
         assert!(!config.enable_ralph);
         assert!(config.permissions_from_flag && config.tools_from_flag);
         assert_eq!(config.agent_permissions, Permissions::ReadOnly);
-        assert_eq!(config.auto_mode, Some(crate::auto_config::OperatingMode::Manual));
+        assert_eq!(
+            config.auto_mode,
+            Some(crate::auto_config::OperatingMode::Manual)
+        );
         assert!(plan_session_config(".".into(), "".into()).is_err());
         let tools = restricted_plan_tools(std::path::Path::new(".")).unwrap();
-        assert!(plan_tool_set_allowed(tools.iter().map(|tool| tool.name.as_str())));
+        assert!(plan_tool_set_allowed(
+            tools.iter().map(|tool| tool.name.as_str())
+        ));
     }
 
     #[test]
