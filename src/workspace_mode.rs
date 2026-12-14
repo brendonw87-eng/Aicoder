@@ -275,9 +275,118 @@ pub fn local_request_allowed(
         && expected_token == supplied_token
 }
 
+
+/// Experimental single-client HTTP listener. The caller supplies a secret
+/// obtained from an OS CSPRNG; this layer never creates a weak fallback.
+/// No wildcard binding, CORS, filesystem serving, or unauthenticated prompts.
+pub fn serve_local_chat(
+    mut session: ChatSession,
+    token: String,
+) -> std::io::Result<()> {
+    use std::io::{BufReader, Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::time::Duration;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Expected 256-bit hexadecimal token"));
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    println!("Aicoder local endpoint: http://127.0.0.1:{port}");
+    for incoming in listener.incoming() {
+        let Ok(mut socket) = incoming else { continue };
+        if socket.set_read_timeout(Some(Duration::from_secs(5))).is_err()
+            || socket.set_write_timeout(Some(Duration::from_secs(5))).is_err() {
+            continue;
+        }
+        let request = (|| -> std::io::Result<Option<String>> {
+            let mut reader = BufReader::new(&mut socket);
+            let mut header = Vec::new();
+            // Bound the entire header, not just each line.
+            loop {
+                let mut byte = [0u8; 1];
+                reader.read_exact(&mut byte)?;
+                header.push(byte[0]);
+                if header.ends_with(b"\r\n\r\n") { break; }
+                if header.len() >= 8192 { return Ok(None); }
+            }
+            let Ok(header) = std::str::from_utf8(&header) else { return Ok(None) };
+            let Some(length) = chat_request_length(header, port, &token) else { return Ok(None) };
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body)?;
+            Ok(String::from_utf8(body).ok())
+        })();
+        let (status, payload) = match request {
+            Ok(Some(prompt)) => {
+                let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+                let sink = text.clone();
+                let result = session.send(&prompt, move |delta| {
+                    if let Ok(mut output) = sink.lock() {
+                        if output.len().saturating_add(delta.len()) <= 1024 * 1024 {
+                            output.push_str(delta);
+                        }
+                    }
+                });
+                match result {
+                    Ok(()) => ("200 OK", serde_json::json!({"text": text.lock().map(|v| v.clone()).unwrap_or_default()})),
+                    Err(_) => ("502 Bad Gateway", serde_json::json!({"error":"Chat request failed"})),
+                }
+            }
+            _ => ("400 Bad Request", serde_json::json!({"error":"Invalid or unauthorized request"})),
+        };
+        let body = payload.to_string();
+        let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}", body.len());
+    }
+    Ok(())
+}
+
+/// Strict, small HTTP/1.1 POST subset. Reject ambiguous lengths, duplicate
+/// headers, transfer encodings, and unexpected routes before reading a body.
+pub fn chat_request_length(header: &str, port: u16, token: &str) -> Option<usize> {
+    let mut lines = header.strip_suffix("\r\n\r\n")?.split("\r\n");
+    if lines.next()? != "POST /chat HTTP/1.1" { return None; }
+    let mut fields = std::collections::BTreeMap::new();
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.bytes().any(|b| b < 32 && b != b'\t' || b == 127) {
+            return None;
+        }
+        if fields.insert(name.to_ascii_lowercase(), value.trim()).is_some() { return None; }
+    }
+    if fields.contains_key("transfer-encoding") || fields.contains_key("expect") {
+        return None;
+    }
+    if !local_request_allowed(port, fields.get("host")?, fields.get("origin")?,
+        token, fields.get("x-aicoder-token")?) {
+        return None;
+    }
+    if *fields.get("content-type")? != "text/plain;charset=UTF-8" { return None; }
+    let raw = *fields.get("content-length")?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let size: usize = raw.parse().ok()?;
+    (size > 0 && size <= 65536).then_some(size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_chat_parser_rejects_ambiguous_and_cross_origin_requests() {
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let header = format!("POST /chat HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nOrigin: http://127.0.0.1:8765\r\nX-Aicoder-Token: {token}\r\nContent-Type: text/plain;charset=UTF-8\r\nContent-Length: 5\r\n\r\n");
+        assert_eq!(chat_request_length(&header, 8765, token), Some(5));
+        for invalid in [
+            header.replace("Content-Length: 5", "Content-Length: 5\r\nContent-Length: 6"),
+            header.replace("Content-Length: 5", "Content-Length: 65537"),
+            header.replace("Content-Length: 5", "Content-Length: 5\r\nTransfer-Encoding: chunked"),
+            header.replace("Origin: http://127.0.0.1:8765", "Origin: https://example.com"),
+            header.replace(token, "wrong"),
+            header.replace("POST /chat", "GET /chat"),
+        ] {
+            assert_eq!(chat_request_length(&invalid, 8765, token), None);
+        }
+    }
 
     #[test]
     fn local_boundary_rejects_cross_origin_and_missing_credentials() {
