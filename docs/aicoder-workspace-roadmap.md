@@ -1,0 +1,29 @@
+# Aicoder workspace roadmap
+
+Baseline: upstream GoshCoder 2.3.6, commit 2215d50205610e9b1eca3bbaaaa977b5b876864a. Preserve upstream notices and CLI behaviour. Develop on feature/aicoder-workspace; do not merge until acceptance evidence is reviewed.
+
+## Scope and milestones
+
+1. Frontend contract: explicit operating mode, permission policy, safe provider eligibility, serialized turn ownership, and event mapping. No GUI claims until a real frontend invokes the engine.
+2. Local graphical chat: streaming text, cancel, error state, history, provider picker; retain terminal login and reuse native session format. Prefer a loopback-only browser UI before adding desktop packaging; evaluate native webview later.
+3. Plan: separate read-only discussion and explicit approval transition; preserve planner contract; prevent auto/Ralph/MCP writes from inheriting chat permissions.
+4. Project-scoped durable memory: provenance, user edits, retrieval, deletion, isolation, migration and restart tests.
+5. Attachments: bounded input, explicit file selection, local storage; document content treated as untrusted data.
+6. Council: independent consultations with explicit model identities, bounded costs, and no implicit execution.
+7. Build and Audit: existing governed engine, approval prompts, cancellation, existing independent audit safeguards.
+8. Provider rotation: opt-in, provider policy compliance, explicit costs, no silent paid fallback, context handover and usage evidence.
+9. Windows packaging and end-to-end tests; remote access deferred until separately secured.
+
+## Architecture constraints
+
+Use runtime::PreparedSession, turns::run_message, agent::Event, and native session persistence rather than spawning an unrelated LLM stack. The driven-agent bridge is process-global: do not initialize multiple active PreparedSession instances in one process without isolating or redesigning that bridge. Start with one active session. Audit read-only classification in agents.rs distinguishes enforced, requested, and unavailable. Strict conversational modes must fail closed; do not equate advisory provider prompts with containment. The planner gate on native tools is not proof that external tools are confined. SessionConfig.read_only concerns session recording; it is not a filesystem sandbox.
+
+No API keys, user conversations, or private project files in this public repository. No automatic paid usage or provider fallback. Model/provider eligibility and billing authorization are distinct. Do not silently inherit saved full permissions or Auto Mode. Use explicit permissions and disable autonomous integrations in conversational modes. Local HTTP, if used, must bind loopback only, validate Host and Origin, use an unpredictable session token, limit request size and escape untrusted rendered content. No remote listener by default.
+
+## Acceptance evidence
+
+Run cargo fmt --all -- --check, cargo clippy --workspace --all-targets --all-features --locked -- -D warnings, and cargo test --locked --all-targets on existing CI. Verify unchanged CLI and session format. Use hermetic mock providers for streaming/cancellation/permission tests; separate real Windows and vendor integration validation. Record exact commit and CI result. No claim of passing until evidence exists.
+
+## Current state
+
+Phase 0 static review complete. Baseline CI on this fork had no recorded runs. Phase 1 is in progress; this document is not evidence of implemented UI or successful builds.
