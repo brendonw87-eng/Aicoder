@@ -502,14 +502,14 @@ pub fn serve_local_chat(
             let Some(session) = session.as_mut() else {
                 let body = r#"{"error":"No active session; switch or restart workspace"}"#;
                 let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                if let Ok(mut slot) = active.lock() { *slot = None; }
+                finish_active_turn(active, &turn);
                 continue;
             };
             // Close-delimited NDJSON: each delta is encoded separately and
             // flushed. A terminal event is required to distinguish success
             // from a truncated connection.
             if write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n").is_err() {
-                if let Ok(mut slot) = active.lock() { *slot = None; }
+                finish_active_turn(active, &turn);
                 continue;
             }
             let writer = std::sync::Arc::new(std::sync::Mutex::new(socket));
