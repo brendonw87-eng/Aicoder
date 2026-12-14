@@ -1,0 +1,21 @@
+name: macOS runner allocation diagnostic
+on:
+  push:
+    branches: [verify/macos-runner]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  allocation:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: Confirm runner allocation and platform
+        run: |
+          sw_vers
+          uname -m
+          echo "macOS runner allocated"
