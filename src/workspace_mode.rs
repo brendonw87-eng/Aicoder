@@ -248,12 +248,30 @@ pub fn run_chat_turn(
     prompt: &str,
     on_text: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<(), String> {
+    run_restricted_turn(WorkspaceMode::Chat, agent, prompt, on_text)
+}
+
+fn restricted_tools_match(mode: WorkspaceMode, tools: &[crate::agent::Tool]) -> bool {
+    match mode {
+        WorkspaceMode::Chat => tools.is_empty(),
+        WorkspaceMode::Plan => plan_tool_set_allowed(tools.iter().map(|tool| tool.name.as_str())),
+        _ => false,
+    }
+}
+
+fn run_restricted_turn(
+    mode: WorkspaceMode,
+    agent: &crate::agent::Agent,
+    prompt: &str,
+    on_text: impl Fn(&str) + Send + Sync + 'static,
+) -> Result<(), String> {
     if prompt.trim().is_empty() || prompt.len() > 64 * 1024 {
         return Err("Message must contain between 1 and 65536 bytes".into());
     }
-    if !agent.state().tools.is_empty() {
-        return Err("Chat cannot run with tools enabled".into());
+    if !restricted_tools_match(mode, &agent.state().tools) {
+        return Err("Workspace tool policy violated".into());
     }
+    agent.set_external_tools(vec![]);
     let _subscription = agent.subscribe(move |event| {
         if let Some(text) = event.assistant_event.as_ref().and_then(visible_text_delta) {
             on_text(text);
@@ -275,6 +293,7 @@ pub fn run_chat_turn(
 /// expose the underlying mutable agent to browser requests.
 pub struct ChatSession {
     prepared: crate::runtime::PreparedSession,
+    mode: WorkspaceMode,
 }
 
 impl ChatSession {
@@ -287,13 +306,38 @@ impl ChatSession {
         session_ref: Option<String>,
         project_memory: Option<String>,
     ) -> Result<Self, String> {
+        Self::open_mode(catalog, workdir, reference, session_ref, project_memory, WorkspaceMode::Chat)
+    }
+
+    fn open_mode(
+        catalog: &crate::catalog::Catalog,
+        workdir: std::path::PathBuf,
+        reference: &str,
+        session_ref: Option<String>,
+        project_memory: Option<String>,
+        mode: WorkspaceMode,
+    ) -> Result<Self, String> {
+        if mode == WorkspaceMode::Plan && session_ref.is_some() {
+            return Err("Plan requires a new conversation".into());
+        }
         let inner = crate::providers::assistant_responder_from_catalog(
             std::sync::Arc::new(catalog.clone()),
             crate::providers::ProviderConfig::default(),
         )
         .map_err(|_| "Provider initialization failed".to_owned())?;
-        let responder = restricted_chat_responder(catalog.clone(), reference, inner)?;
-        let mut config = chat_session_config(workdir, reference.to_owned())?;
+        let (mut config, responder, tools) = match mode {
+            WorkspaceMode::Chat => (
+                chat_session_config(workdir, reference.to_owned())?,
+                restricted_chat_responder(catalog.clone(), reference, inner)?,
+                vec![],
+            ),
+            WorkspaceMode::Plan => (
+                plan_session_config(workdir.clone(), reference.to_owned())?,
+                restricted_plan_responder(catalog.clone(), reference, inner)?,
+                restricted_plan_tools(&workdir)?,
+            ),
+            _ => return Err("Unsupported workspace mode".into()),
+        };
         // Reopen only a session explicitly selected by the operator.
         config.session_ref = session_ref;
         if let Some(memory) = project_memory {
@@ -305,15 +349,16 @@ impl ChatSession {
                 config.system_prompt, memory
             );
         }
-        let prepared = crate::runtime::prepare_session(catalog, config, Some(responder), vec![])
-            .map_err(|_| "Chat session initialization failed".to_owned())?;
-        if !prepared.runtime.agent().state().tools.is_empty()
+        let prepared = crate::runtime::prepare_session(catalog, config, Some(responder), tools)
+            .map_err(|_| "Workspace session initialization failed".to_owned())?;
+        prepared.runtime.agent().set_external_tools(vec![]);
+        if !restricted_tools_match(mode, &prepared.runtime.agent().state().tools)
             || prepared.ralph.is_some()
             || prepared.planner.is_some()
         {
             return Err("Unexpected tools or extensions in Chat session".into());
         }
-        Ok(Self { prepared })
+        Ok(Self { prepared, mode })
     }
 
     /// Exclusive borrow prevents overlapping submissions through this API.
@@ -322,7 +367,7 @@ impl ChatSession {
         prompt: &str,
         on_text: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<(), String> {
-        run_chat_turn(self.prepared.runtime.agent(), prompt, on_text)
+        run_restricted_turn(self.mode, self.prepared.runtime.agent(), prompt, on_text)
     }
 }
 
@@ -352,7 +397,7 @@ pub fn serve_local_chat(
     token: String,
     project_id: Option<String>,
 ) -> std::io::Result<()> {
-    serve_local_chat_with_factory(session, token, project_id, ChatSession::open)
+    serve_local_chat_with_factory(session, token, project_id, ChatSession::open_mode)
 }
 
 fn serve_local_chat_with_factory(
@@ -365,6 +410,7 @@ fn serve_local_chat_with_factory(
         &str,
         Option<String>,
         Option<String>,
+        WorkspaceMode,
     ) -> Result<ChatSession, String>,
 ) -> std::io::Result<()> {
     use std::io::{BufReader, Read, Write};
@@ -554,11 +600,20 @@ fn serve_local_chat_with_factory(
                         .get("project")
                         .and_then(|v| v.as_str())
                         .ok_or("Project required")?;
+                    let mode = match request.get("mode").and_then(|v| v.as_str()) {
+                        Some("plan") => WorkspaceMode::Plan,
+                        Some("chat") => WorkspaceMode::Chat,
+                        None if request.get("mode").is_none() => WorkspaceMode::Chat,
+                        _ => return Err("Unsupported workspace mode".into()),
+                    };
                     let resume = match request.get("session") {
                         None | Some(serde_json::Value::Null) => None,
                         Some(serde_json::Value::String(id)) if !id.is_empty() => Some(id.clone()),
                         _ => return Err("Invalid session identity".into()),
                     };
+                    if mode == WorkspaceMode::Plan && resume.is_some() {
+                        return Err("Plan requires a new conversation".into());
+                    }
                     let mut store = projects_worker
                         .lock()
                         .map_err(|_| "Project registry unavailable")?;
@@ -582,7 +637,7 @@ fn serve_local_chat_with_factory(
                         drop(previous);
                     }
                     let mut next =
-                        open_session(&catalog, dir, &model_ref, resume.clone(), Some(memory))?;
+                        open_session(&catalog, dir, &model_ref, resume.clone(), Some(memory), mode)?;
                     let registration = (|| -> Result<String, String> {
                         let native_id = next
                             .prepared
@@ -600,7 +655,7 @@ fn serve_local_chat_with_factory(
                             .is_some_and(|p| p.conversations.contains_key(&native_id))
                         {
                             store
-                                .link_conversation(id, &native_id, "Workspace chat")
+                                .link_conversation(id, &native_id, if mode == WorkspaceMode::Plan { "Workspace plan" } else { "Workspace chat" })
                                 .map_err(|_| "Conversation registration failed")?;
                         }
                         store.select(id).map_err(|_| "Project selection failed")?;
@@ -1067,7 +1122,7 @@ const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 <title>Aicoder local Chat</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 </style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
-<aside aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p><h3>Development plans</h3><div id="planList"></div><label for="planTitle">Plan title</label><input id="planTitle" maxlength="256"><label for="planDescription">Scope and approach</label><textarea id="planDescription"></textarea><div id="planMilestones"></div><button type="button" id="addMilestone">Add milestone</button><button type="button" id="newPlan">New draft</button><button type="button" id="savePlan">Save revision</button><button type="button" id="approvePlan">Approve saved revision</button><button type="button" id="rejectPlan">Reject saved revision</button><button type="button" id="planHistory">History</button><button type="button" id="discussPlan">Discuss saved plan</button><button type="button" id="draftWithAI">Draft with AI</button><label for="proposalJson">Paste AI proposal JSON for review</label><textarea id="proposalJson" maxlength="64000"></textarea><button type="button" id="reviewProposal">Review proposal</button><button type="button" id="applyProposal" disabled>Apply to editor (not saved)</button><pre id="proposalDiff"></pre><button type="button" id="exportHandover">Prepare approved handover</button><textarea id="handoverText" readonly hidden aria-label="Approved handover"></textarea><h4>External execution records</h4><small>Operator-reported only. These controls do not start an agent.</small><div id="executionList"></div><button type="button" id="prepareExecution">Prepare execution record</button><button type="button" id="reloadExecutions">Reload records</button><p id="executionStatus" role="status"></p><label for="executionEvidence">Evidence / progress note</label><textarea id="executionEvidence" maxlength="16000"></textarea><div id="executionActions"></div><pre id="executionHistory"></pre><div id="planRevisions"></div><p id="planStatus" role="status"></p><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
+<aside aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New Chat conversation</button><button type="button" id="newPlanConversation">New read-only Plan conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p><h3>Development plans</h3><div id="planList"></div><label for="planTitle">Plan title</label><input id="planTitle" maxlength="256"><label for="planDescription">Scope and approach</label><textarea id="planDescription"></textarea><div id="planMilestones"></div><button type="button" id="addMilestone">Add milestone</button><button type="button" id="newPlan">New draft</button><button type="button" id="savePlan">Save revision</button><button type="button" id="approvePlan">Approve saved revision</button><button type="button" id="rejectPlan">Reject saved revision</button><button type="button" id="planHistory">History</button><button type="button" id="discussPlan">Discuss saved plan</button><button type="button" id="draftWithAI">Draft with AI</button><label for="proposalJson">Paste AI proposal JSON for review</label><textarea id="proposalJson" maxlength="64000"></textarea><button type="button" id="reviewProposal">Review proposal</button><button type="button" id="applyProposal" disabled>Apply to editor (not saved)</button><pre id="proposalDiff"></pre><button type="button" id="exportHandover">Prepare approved handover</button><textarea id="handoverText" readonly hidden aria-label="Approved handover"></textarea><h4>External execution records</h4><small>Operator-reported only. These controls do not start an agent.</small><div id="executionList"></div><button type="button" id="prepareExecution">Prepare execution record</button><button type="button" id="reloadExecutions">Reload records</button><p id="executionStatus" role="status"></p><label for="executionEvidence">Evidence / progress note</label><textarea id="executionEvidence" maxlength="16000"></textarea><div id="executionActions"></div><pre id="executionHistory"></pre><div id="planRevisions"></div><p id="planStatus" role="status"></p><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
 <form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop generation</button></form>
 <script>
 "use strict";
@@ -1263,19 +1318,19 @@ el("exportHandover").onclick=async()=>{
 };
 let activeProject=null,activeSession=null,switching=false;
 void restoreHistory();
-async function switchSession(project,session=null){
+async function switchSession(project,session=null,mode="chat"){
  if(!valid||!project||controller||switching||historyLoading)return;
  if(el("prompt").value.trim()&&!confirm("Discard the unsent draft before switching conversations?"))return;
  el("prompt").value="";
  switching=true;el("prompt").disabled=true;el("send").disabled=true;el("switchStatus").textContent="Switching conversation…";
  try{
-  const r=await post("/switch",JSON.stringify({project,session}));const data=await r.json();
+  const r=await post("/switch",JSON.stringify({project,session,mode}));const data=await r.json();
   if(!r.ok||typeof data.session!=="string")throw Error("Session switch failed");
   activeProject=project;activeSession=data.session;
   el("messages").replaceChildren();
   if(!await restoreHistory())throw Error("History unavailable");
   await projects("list");
-  el("switchStatus").textContent="Active conversation: "+activeSession;
+  el("switchStatus").textContent="Active conversation: "+activeSession+" ("+mode+")";
  }catch{
   activeProject=null;activeSession=null;conversationGeneration=null;
   el("messages").replaceChildren();
@@ -1283,6 +1338,7 @@ async function switchSession(project,session=null){
  }finally{el("prompt").value="";el("prompt").disabled=false;switching=false;el("send").disabled=!activeSession||!conversationGeneration;}
 }
 el("newConversation").addEventListener("click",()=>switchSession(memoryProject));
+el("newPlanConversation").addEventListener("click",()=>switchSession(memoryProject,null,"plan"));
 el("refreshContext").addEventListener("click",()=>{if(activeProject&&activeSession&&memoryProject===activeProject)switchSession(activeProject,activeSession);});
 async function loadMemories(id){
  const epoch=++memoryEpoch;memoryProject=id||null;void loadPlans(memoryProject);
@@ -1625,16 +1681,25 @@ mod native_browser_fixture {
         reference: &str,
         resume: Option<String>,
         _memory: Option<String>,
+        mode: WorkspaceMode,
     ) -> Result<ChatSession, String> {
-        let mut config = chat_session_config(workdir, reference.to_owned())?;
+        let (mut config, tools) = match mode {
+            WorkspaceMode::Chat => (chat_session_config(workdir, reference.to_owned())?, vec![]),
+            WorkspaceMode::Plan => (plan_session_config(workdir.clone(), reference.to_owned())?, restricted_plan_tools(&workdir)?),
+            _ => return Err("Unsupported fixture mode".into()),
+        };
         config.session_ref = resume;
         let root = crate::config::agent_dir();
         config.agent_dir = Some(root.clone());
         config.sessions_dir = Some(root.join("sessions"));
-        let responder: crate::agent::AssistantResponder = Arc::new(|_, context, options| {
-            assert!(context.tools.is_empty());
+        let responder: crate::agent::AssistantResponder = Arc::new(move |_, context, options| {
+            match mode {
+                WorkspaceMode::Chat => assert!(context.tools.is_empty()),
+                WorkspaceMode::Plan => assert!(plan_tool_set_allowed(context.tools.iter().map(|tool| tool.name.as_str()))),
+                _ => unreachable!(),
+            }
             let answer = crate::llm::AssistantMessage {
-                content: vec![crate::llm::ContentBlock::text("Native fixture answer")],
+                content: vec![crate::llm::ContentBlock::text(if mode == WorkspaceMode::Plan { "Native plan answer" } else { "Native fixture answer" })],
                 api: "test".into(),
                 provider: "test".into(),
                 model: "test-model".into(),
@@ -1652,7 +1717,7 @@ mod native_browser_fixture {
             )));
             listener(crate::stream::AssistantMessageEvent {
                 event_type: crate::stream::EVENT_TEXT_DELTA.into(),
-                delta: "Native fixture answer".into(),
+                delta: if mode == WorkspaceMode::Plan { "Native plan answer" } else { "Native fixture answer" }.into(),
                 partial: Some(Arc::new(answer.clone())),
                 ..Default::default()
             });
@@ -1662,10 +1727,11 @@ mod native_browser_fixture {
             ));
             Ok(answer)
         });
-        let prepared = crate::runtime::prepare_session(catalog, config, Some(responder), vec![])
+        let prepared = crate::runtime::prepare_session(catalog, config, Some(responder), tools)
             .map_err(|error| error.to_string())?;
-        assert!(prepared.runtime.agent().state().tools.is_empty());
-        Ok(ChatSession { prepared })
+        prepared.runtime.agent().set_external_tools(vec![]);
+        assert!(restricted_tools_match(mode, &prepared.runtime.agent().state().tools));
+        Ok(ChatSession { prepared, mode })
     }
 
     #[test]
@@ -1686,7 +1752,7 @@ mod native_browser_fixture {
             .provider("openai")
             .and_then(|p| p.models().last().map(|m| m.id.clone()))
             .expect("fixture model");
-        let session = fixture_session(&catalog, root, &format!("openai/{model}"), None, None)
+        let session = fixture_session(&catalog, root, &format!("openai/{model}"), None, None, WorkspaceMode::Chat)
             .expect("fixture session");
         serve_local_chat_with_factory(session, "ab".repeat(32), None, fixture_session)
             .expect("fixture server");
