@@ -312,10 +312,10 @@ pub fn serve_local_chat(
         }
     }
     let workdir = session.prepared.config.workdir.clone();
-    let agent = session.prepared.runtime.agent().clone();
+    let agent = std::sync::Arc::new(std::sync::Mutex::new(Some(session.prepared.runtime.agent().clone())));
     let active = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, bool)>));
     let active_worker = active.clone();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String)>(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String, bool)>(1);
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut workers = Vec::<std::thread::JoinHandle<()>>::new();
@@ -350,8 +350,8 @@ pub fn serve_local_chat(
                         write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nConnection: close\r\n\r\n{}", page.len(), page)?;
                         return Ok(Some(("page".into(), String::new(), String::new())));
                     }
-                    let route = if header.starts_with("POST /projects HTTP/1.1\r\n") { "projects" } else if header.starts_with("POST /cancel HTTP/1.1\r\n") { "cancel" } else if header.starts_with("POST /history HTTP/1.1\r\n") { "history" } else { "chat" };
-                    let normalized = header.replacen("POST /projects HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /cancel HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /history HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1);
+                    let route = if header.starts_with("POST /switch HTTP/1.1\r\n") { "switch" } else if header.starts_with("POST /projects HTTP/1.1\r\n") { "projects" } else if header.starts_with("POST /cancel HTTP/1.1\r\n") { "cancel" } else if header.starts_with("POST /history HTTP/1.1\r\n") { "history" } else { "chat" };
+                    let normalized = header.replacen("POST /switch HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /projects HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /cancel HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /history HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1);
                     let Some(length) = chat_request_length(&normalized, port, &token) else { return Ok(None) };
                     let mut body = vec![0; length];
                     for chunk in body.chunks_mut(1024) {
@@ -359,7 +359,7 @@ pub fn serve_local_chat(
                         reader.read_exact(chunk)?;
                     }
                     let Ok(body) = String::from_utf8(body) else { return Ok(None) };
-                    if route == "history" || route == "projects" { return Ok(Some((route.into(), body, String::new()))); }
+                    if route == "history" || route == "projects" || route == "switch" { return Ok(Some((route.into(), body, String::new()))); }
                     let Some((turn, prompt)) = body.split_once('\n') else { return Ok(None) };
                     if turn.len() != 32 || !turn.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(None); }
                     Ok(Some((route.into(), prompt.into(), turn.into())))
@@ -369,7 +369,7 @@ pub fn serve_local_chat(
                     Ok(Some((route, _, turn))) if route == "cancel" => {
                         let accepted = active.lock().is_ok_and(|mut slot| {
                             if let Some((id, cancelled)) = slot.as_mut() {
-                                if id == &turn { *cancelled = true; agent.abort(); true } else { false }
+                                if id == &turn { *cancelled = true; if let Ok(handle) = agent.lock() { if let Some(agent) = handle.as_ref() { agent.abort(); } } true } else { false }
                             } else { false }
                         });
                         serde_json::json!({"accepted":accepted})
@@ -381,6 +381,8 @@ pub fn serve_local_chat(
                         }
                     }
                     Ok(Some((route, _, _))) if route == "history" => {
+                        let Ok(handle) = agent.lock() else { return };
+                        let Some(agent) = handle.as_ref() else { return };
                         let messages: Vec<_> = agent.state().messages.iter().filter_map(|m| match m {
                             crate::llm::Message::User(_) => Some(serde_json::json!({"role":"user","text":m.text_preview()})),
                             crate::llm::Message::Assistant(_) => Some(serde_json::json!({"role":"assistant","text":m.text_preview()})),
@@ -388,12 +390,21 @@ pub fn serve_local_chat(
                         }).collect();
                         serde_json::json!({"messages":messages})
                     }
+                    Ok(Some((route, body, _))) if route == "switch" => {
+                        let Ok(mut slot) = active.lock() else { return };
+                        if slot.is_some() { serde_json::json!({"error":"Chat busy"}) }
+                        else {
+                            *slot = Some(("switch".into(), false));
+                            if tx.try_send((socket, body, "switch".into(), true)).is_err() { *slot = None; }
+                            return;
+                        }
+                    }
                     Ok(Some((route, prompt, turn))) if route == "chat" && !prompt.trim().is_empty() => {
                         let Ok(mut slot) = active.lock() else { return };
                         if slot.is_some() { serde_json::json!({"error":"Chat busy"}) }
                         else {
                             *slot = Some((turn.clone(), false));
-                            if tx.try_send((socket, prompt, turn)).is_err() { *slot = None; }
+                            if tx.try_send((socket, prompt, turn, false)).is_err() { *slot = None; }
                             return;
                         }
                     }
@@ -406,8 +417,15 @@ pub fn serve_local_chat(
             }
             for worker in workers { let _ = worker.join(); }
         });
-        for (mut socket, prompt, turn) in rx {
+        for (mut socket, prompt, turn, switching) in rx {
             let active = &active_worker;
+            if switching {
+                // Until runtime teardown can be verified, never open a second prepared session.
+                let reply = serde_json::json!({"error":"Live switching requires verified runtime teardown"}).to_string();
+                let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                if let Ok(mut slot) = active.lock() { *slot = None; }
+                continue;
+            }
             // Close-delimited NDJSON: each delta is encoded separately and
             // flushed. A terminal event is required to distinguish success
             // from a truncated connection.
