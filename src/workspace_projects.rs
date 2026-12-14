@@ -103,6 +103,26 @@ impl ProjectStore {
         Ok(())
     }
 
+    /// Remove obsolete registry snapshots. The latest committed generation is
+    /// never removed. Caller must hold the registry's exclusive process lock.
+    /// This removes files, not secure physical erasure of storage media.
+    pub fn purge_obsolete_snapshots(&self) -> io::Result<usize> {
+        let mut removed = 0;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(generation) = name.strip_prefix("registry-")
+                .and_then(|v| v.strip_suffix(".json"))
+                .and_then(|v| v.parse::<u64>().ok()) else { continue };
+            if generation < self.generation && entry.file_type()?.is_file() {
+                fs::remove_file(entry.path())?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn list(&self) -> impl Iterator<Item = &Project> { self.registry.projects.values() }
     pub fn get(&self, id: &str) -> Option<&Project> { self.registry.projects.get(id) }
     pub fn selected(&self) -> Option<&Project> {
@@ -203,6 +223,12 @@ mod tests {
         assert_eq!(store.memory(&b, "goal"), Some("beta"));
         store.put_memory(&a, "goal", "edited").unwrap();
         store.delete_memory(&a, "goal").unwrap();
+        assert_eq!(store.memory(&a, "goal"), None);
+        assert_eq!(store.memory(&b, "goal"), Some("beta"));
+        assert!(store.purge_obsolete_snapshots().unwrap() > 0);
+        assert_eq!(store.purge_obsolete_snapshots().unwrap(), 0);
+        drop(store);
+        let mut store = ProjectStore::open(&root).unwrap();
         assert_eq!(store.memory(&a, "goal"), None);
         assert_eq!(store.memory(&b, "goal"), Some("beta"));
         store.rename(&b, "Renamed").unwrap();
