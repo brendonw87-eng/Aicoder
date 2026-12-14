@@ -295,6 +295,9 @@ pub fn serve_local_chat(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     println!("Open this private workspace URL in your local browser: http://127.0.0.1:{port}/#{token}");
+    let project_root = crate::config::agent_dir().join("workspace-projects");
+    let projects = std::sync::Arc::new(std::sync::Mutex::new(crate::workspace_projects::ProjectStore::open(&project_root)?));
+    let workdir = session.prepared.config.workdir.clone();
     let agent = session.prepared.runtime.agent().clone();
     let active = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, bool)>));
     let active_worker = active.clone();
@@ -310,6 +313,8 @@ pub fn serve_local_chat(
                 let active = active.clone();
                 let tx = tx.clone();
                 let token = token.clone();
+                let projects = projects.clone();
+                let workdir = workdir.clone();
                 workers.push(std::thread::spawn(move || {
                 if socket.set_read_timeout(Some(Duration::from_secs(5))).is_err()
                     || socket.set_write_timeout(Some(Duration::from_secs(5))).is_err() { return; }
@@ -331,8 +336,8 @@ pub fn serve_local_chat(
                         write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nConnection: close\r\n\r\n{}", page.len(), page)?;
                         return Ok(Some(("page".into(), String::new(), String::new())));
                     }
-                    let route = if header.starts_with("POST /cancel HTTP/1.1\r\n") { "cancel" } else if header.starts_with("POST /history HTTP/1.1\r\n") { "history" } else { "chat" };
-                    let normalized = header.replacen("POST /cancel HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /history HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1);
+                    let route = if header.starts_with("POST /projects HTTP/1.1\r\n") { "projects" } else if header.starts_with("POST /cancel HTTP/1.1\r\n") { "cancel" } else if header.starts_with("POST /history HTTP/1.1\r\n") { "history" } else { "chat" };
+                    let normalized = header.replacen("POST /projects HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /cancel HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /history HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1);
                     let Some(length) = chat_request_length(&normalized, port, &token) else { return Ok(None) };
                     let mut body = vec![0; length];
                     for chunk in body.chunks_mut(1024) {
@@ -340,7 +345,7 @@ pub fn serve_local_chat(
                         reader.read_exact(chunk)?;
                     }
                     let Ok(body) = String::from_utf8(body) else { return Ok(None) };
-                    if route == "history" { return Ok(Some((route.into(), body, String::new()))); }
+                    if route == "history" || route == "projects" { return Ok(Some((route.into(), body, String::new()))); }
                     let Some((turn, prompt)) = body.split_once('\n') else { return Ok(None) };
                     if turn.len() != 32 || !turn.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(None); }
                     Ok(Some((route.into(), prompt.into(), turn.into())))
@@ -354,6 +359,12 @@ pub fn serve_local_chat(
                             } else { false }
                         });
                         serde_json::json!({"accepted":accepted})
+                    }
+                    Ok(Some((route, body, _))) if route == "projects" => {
+                        match projects.lock() {
+                            Ok(mut store) => project_request(&mut store, &workdir, &body),
+                            Err(_) => serde_json::json!({"error":"Project registry unavailable"}),
+                        }
                     }
                     Ok(Some((route, _, _))) if route == "history" => {
                         let messages: Vec<_> = agent.state().messages.iter().filter_map(|m| match m {
@@ -457,12 +468,36 @@ pub fn chat_request_length(header: &str, port: u16, token: &str) -> Option<usize
 }
 
 
+
+/// Metadata-only project administration. Selecting a project here never
+/// switches the live agent or injects another project's memory.
+fn project_request(store: &mut crate::workspace_projects::ProjectStore, workdir: &std::path::Path, body: &str) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let Ok(request) = serde_json::from_str::<Value>(body) else { return json!({"error":"Invalid project request"}); };
+    let field = |name: &str| request.get(name).and_then(Value::as_str).unwrap_or("");
+    let id = field("id");
+    let result = match field("action") {
+        "list" => Ok(()),
+        "create" => store.create(field("name"), workdir).map(|_| ()),
+        "rename" => store.rename(id, field("name")),
+        "select" => store.select(id),
+        "delete" => store.delete(id),
+        "put_memory" => store.put_memory(id, field("key"), field("value")),
+        "delete_memory" => store.delete_memory(id, field("key")),
+        _ => return json!({"error":"Unknown project action"}),
+    };
+    if result.is_err() { return json!({"error":"Project operation rejected"}); }
+    let projects: Vec<_> = store.list().map(|p| json!({"id":p.id,"name":p.name,"memory_count":p.memories.len()})).collect();
+    let selected = store.selected().map(|p| p.id.clone());
+    json!({"projects":projects,"selected":selected})
+}
+
 const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Aicoder local Chat</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 </style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
-<p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
+<aside aria-label="Project registry"><h2>Projects</h2><small>Metadata only: selection does not change this active chat.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
 <form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop generation</button></form>
 <script>
 "use strict";
@@ -510,6 +545,22 @@ async function restoreHistory(){
  catch{el("status").textContent="History unavailable.";}finally{el("send").disabled=false;}
 }
 restoreHistory();
+async function projects(action="list",fields={}){
+ if(!valid)return;
+ try{
+  const r=await post("/projects",JSON.stringify({action,...fields}));const data=await r.json();
+  if(!r.ok||!Array.isArray(data.projects))throw Error("Project operation failed");
+  const list=el("projects");list.replaceChildren();
+  for(const p of data.projects){
+   const line=document.createElement("div"),button=document.createElement("button");
+   button.type="button";button.textContent=(p.id===data.selected?"✓ ":"")+p.name+" ("+p.memory_count+" memories)";
+   button.addEventListener("click",()=>projects("select",{id:p.id}));line.append(button);list.append(line);
+  }
+  el("projectStatus").textContent="Registry updated";
+ }catch{el("projectStatus").textContent="Project operation failed";}
+}
+el("createProject").addEventListener("click",()=>{const name=el("projectName").value.trim();if(name)projects("create",{name});});
+projects();
 el("form").addEventListener("submit",async e=>{
  e.preventDefault();if(!valid||el("send").disabled)return;
  const prompt=el("prompt").value.trim();if(!prompt)return;
