@@ -1054,12 +1054,13 @@ el("form").addEventListener("submit",async e=>{
  const output=message("Aicoder","");
  try{
   const r=await post("/chat",turn+"\n"+conversationGeneration+"\n"+prompt,controller.signal);
+  if(r.status===409){conversationGeneration=null;throw Error("Conversation changed; reopen it before sending");}
   if(!r.ok||!r.body)throw Error("Request failed");
   await readEvents(r.body,delta=>{output.textContent+=delta;});
   el("status").textContent="Ready";
  }catch{
   el("status").textContent=controller.signal.aborted?"Display stopped; server cancellation is best effort.":"Request failed or response was incomplete.";
- }finally{controller=null;turn=null;el("send").disabled=switching;el("stop").disabled=true;}
+ }finally{controller=null;turn=null;el("send").disabled=switching||!conversationGeneration;el("stop").disabled=true;}
 });
 </script></body></html>"#;
 
