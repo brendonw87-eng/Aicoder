@@ -8,3 +8,8 @@ Upstream release history remains in root CHANGELOG.md and CONTINUE.md.
 
 ## 2026-12-15 — owner scope update
 macOS compatibility no longer required; Windows/Linux gates retained. Feature-branch CI matrix scoped accordingly, without changing main or production release workflows. Autonomous milestone reporting continues; no routine approvals.
+
+## Verified Windows/Linux CI checkpoint — 2c3ad98
+Implementation and CI configuration SHA: 2c3ad981355b211a1db6053445caac85dcf2fe6d. All six runs passed: 49415348873, 49415348971, 49415348899, 49415335829, 49415335900, 49415335948. Linux jobs 152101575689 and 152101595082 each passed 1,340 standard and 1,340 hermetic tests; Windows jobs 152101575973 and 152101595759 each passed 1,217 standard and 1,217 hermetic tests. Total 10,228 passing executions, zero failures, four ignored per suite (two timing diagnostics, render generator, native subprocess fixture separately exercised). Native jobs 152101326867 and 152101278365 confirmed loopback-only namespace and blocked IPv4/IPv6 probes. Chromium, lint, audit (341 dependencies), installer syntax passed. Packaging jobs 152101575853 and 152101595302 passed, artifacts 16819429134 (27,793,103 bytes) and 16821576149 (27,793,266 bytes) unexpired at inspection. Linux installer roundtrip verified checksum and refused tampered archive; native Windows installation and real vendor acceptance outstanding. No macOS requirement. Evidence applies to the named SHA, not subsequent source changes.
+
+Implemented initial restricted Plan primitives: explicit four-tool factory, exact provider-request allowlist and config keeping general tools off. New regression assertions require CI; no browser wiring yet.
