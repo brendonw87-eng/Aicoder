@@ -35,6 +35,8 @@ pub struct Project {
 struct Registry {
     selected: Option<String>,
     projects: BTreeMap<String, Project>,
+    #[serde(default)]
+    retired_conversations: BTreeMap<String, ConversationMode>,
 }
 
 pub struct ProjectStore {
@@ -225,9 +227,21 @@ impl ProjectStore {
     /// Removes registry metadata, never the user's working directory.
     pub fn delete(&mut self, id: &str) -> io::Result<()> {
         let mut next = self.registry.clone();
-        if next.projects.remove(id).is_none() {
-            return Err(invalid("Unknown project"));
+        let project = next
+            .projects
+            .remove(id)
+            .ok_or_else(|| invalid("Unknown project"))?;
+        for session_id in project.conversations.keys() {
+            next.retired_conversations.insert(
+                session_id.clone(),
+                project
+                    .conversation_modes
+                    .get(session_id)
+                    .copied()
+                    .unwrap_or_default(),
+            );
         }
+        next.retired_conversations.extend(project.conversation_modes);
         if next.selected.as_deref() == Some(id) {
             next.selected = None;
         }
@@ -320,6 +334,9 @@ impl ProjectStore {
     ) -> io::Result<()> {
         validate_label(session_id)?;
         validate_label(title)?;
+        if self.registry.retired_conversations.contains_key(session_id) {
+            return Err(invalid("Conversation identity has been retired"));
+        }
         if self.list().any(|p| {
             p.id != id
                 && (p.conversations.contains_key(session_id)
@@ -384,6 +401,34 @@ mod tests {
         store.unlink_conversation(&a, "plan").unwrap();
         assert!(store.link_conversation(&a, "plan", "Chat").is_err());
         assert!(store.link_conversation(&b, "plan", "Chat").is_err());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deleted_project_conversations_cannot_be_reassigned() {
+        let root = std::env::temp_dir().join(format!("aicoder-retired-{}", uuid::Uuid::new_v4()));
+        let mut store = ProjectStore::open(&root).unwrap();
+        let a = store.create("A", &root).unwrap();
+        let b = store.create("B", &root).unwrap();
+        store
+            .link_conversation_mode(&a, "plan", "Plan", ConversationMode::Plan)
+            .unwrap();
+        store.link_conversation(&a, "chat", "Chat").unwrap();
+        store.unlink_conversation(&a, "plan").unwrap();
+        store.delete(&a).unwrap();
+        store.purge_obsolete_snapshots().unwrap();
+        drop(store);
+        let mut store = ProjectStore::open(&root).unwrap();
+        for session_id in ["plan", "chat"] {
+            assert!(store.link_conversation(&b, session_id, "Chat").is_err());
+            assert!(
+                store
+                    .link_conversation_mode(&b, session_id, "Plan", ConversationMode::Plan)
+                    .is_err()
+            );
+            assert!(store.session_context(&b, Some(session_id)).is_err());
+        }
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }
