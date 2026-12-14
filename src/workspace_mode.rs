@@ -291,7 +291,7 @@ pub fn serve_local_chat(
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
-    println!("Aicoder local endpoint: http://127.0.0.1:{port}");
+    println!("Open this private workspace URL in your local browser: http://127.0.0.1:{port}/#{token}");
     for incoming in listener.incoming() {
         let Ok(mut socket) = incoming else { continue };
         if socket.set_read_timeout(Some(Duration::from_secs(5))).is_err()
@@ -310,11 +310,17 @@ pub fn serve_local_chat(
                 if header.len() >= 8192 { return Ok(None); }
             }
             let Ok(header) = std::str::from_utf8(&header) else { return Ok(None) };
+            if page_request_allowed(header, port) {
+                let page = LIVE_CHAT_PAGE;
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nConnection: close\r\n\r\n{}", page.len(), page)?;
+                return Ok(Some(String::new()));
+            }
             let Some(length) = chat_request_length(header, port, &token) else { return Ok(None) };
             let mut body = vec![0; length];
             reader.read_exact(&mut body)?;
             Ok(String::from_utf8(body).ok())
         })();
+        if matches!(&request, Ok(Some(prompt)) if prompt.is_empty()) { continue; }
         let (status, payload) = match request {
             Ok(Some(prompt)) => {
                 let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -365,6 +371,69 @@ pub fn chat_request_length(header: &str, port: u16, token: &str) -> Option<usize
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) { return None; }
     let size: usize = raw.parse().ok()?;
     (size > 0 && size <= 65536).then_some(size)
+}
+
+
+const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aicoder local Chat</title><style>
+:root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
+</style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
+<p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
+<form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button></form>
+<script>
+"use strict";
+const token=location.hash.slice(1);
+history.replaceState(null,"",location.pathname);
+const el=id=>document.getElementById(id);
+const valid=/^[a-f0-9]{64}$/i.test(token);
+el("send").disabled=!valid;
+el("status").textContent=valid?"Ready":"Open the private URL printed by Aicoder.";
+function message(role,text){const a=document.createElement("article");a.textContent=role+": "+text;el("messages").append(a);}
+el("form").addEventListener("submit",async e=>{
+ e.preventDefault();if(!valid||el("send").disabled)return;
+ const prompt=el("prompt").value.trim();if(!prompt)return;
+ el("send").disabled=true;el("status").textContent="Waiting for AI response…";
+ message("You",prompt);el("prompt").value="";
+ try{
+  const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body:prompt,credentials:"omit",redirect:"error",cache:"no-store"});
+  const data=await r.json();if(!r.ok||typeof data.text!=="string")throw Error("Request failed");
+  message("Aicoder",data.text);el("status").textContent="Ready";
+ }catch{el("status").textContent="Request failed. Check the local server and selected model.";}
+ finally{el("send").disabled=false;}
+});
+</script></body></html>"#;
+
+fn page_request_allowed(header: &str, port: u16) -> bool {
+    let Some(header) = header.strip_suffix("\r\n\r\n") else { return false };
+    let mut lines = header.split("\r\n");
+    if lines.next() != Some("GET / HTTP/1.1") { return false; }
+    let expected = format!("127.0.0.1:{port}");
+    let mut host = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else { return false };
+        if name.eq_ignore_ascii_case("host") {
+            if host.replace(value.trim()).is_some() { return false; }
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("content-length") {
+            return false;
+        }
+    }
+    host == Some(expected.as_str())
+}
+
+/// Start the experimental graphical workspace using an explicitly selected
+/// subscription model. Two independently generated v4 UUIDs provide 244
+/// random bits; no timestamp-derived or deterministic fallback is used.
+pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() != 2 || args[0] != "--subscription-model" {
+        return Err("Usage: goshcoder workspace --subscription-model provider/model".into());
+    }
+    let catalog = crate::catalog::Catalog::with_default_credentials()?;
+    let session = ChatSession::open(&catalog, std::env::current_dir()?, &args[1])?;
+    let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    serve_local_chat(session, token)?;
+    Ok(())
 }
 
 #[cfg(test)]
