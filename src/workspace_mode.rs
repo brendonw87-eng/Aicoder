@@ -487,7 +487,7 @@ pub fn serve_local_chat(
                     Ok(id) => ("200 OK", serde_json::json!({"session":id})),
                     Err(error) => ("409 Conflict", serde_json::json!({"error":error})),
                 };
-                if let Ok(mut slot) = active.lock() { *slot = None; }
+                finish_active_turn(active, &turn);
                 let reply = reply.to_string();
                 let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{reply}", reply.len());
                 continue;
