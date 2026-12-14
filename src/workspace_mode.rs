@@ -492,6 +492,13 @@ pub fn serve_local_chat(
                 let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{reply}", reply.len());
                 continue;
             }
+            // A cancellation received while queued must not start a provider request.
+            if active.lock().map_or(true, |slot| slot.as_ref().is_none_or(|(id, cancelled)| id != &turn || *cancelled)) {
+                finish_active_turn(active, &turn);
+                let body = r#"{"error":"Turn cancelled before dispatch"}"#;
+                let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                continue;
+            }
             let Some(session) = session.as_mut() else {
                 let body = r#"{"error":"No active session; switch or restart workspace"}"#;
                 let _ = write!(socket, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
