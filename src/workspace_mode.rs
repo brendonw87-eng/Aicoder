@@ -670,8 +670,8 @@ async function restoreHistory(){
  if(!valid)return;
  el("send").disabled=true;
  try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages))throw Error("history");for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
- catch{el("status").textContent="History unavailable.";return false;}finally{el("send").disabled=switching;}
- return true;
+ catch{el("status").textContent="History unavailable.";el("send").disabled=true;return false;}
+ el("send").disabled=switching;return true;
 }
 let memoryProject=null,memoryEpoch=0;
 let selectedPlan=null,planEpoch=0,planBusy=false;
