@@ -42,3 +42,20 @@ test('empty session generation keeps submission disabled',async()=>{
  const h=harness(async()=>({ok:true,json:async()=>({generation:' ',messages:[]})}));
  assert.equal(await h.restore(),false);assert.equal(h.elements.send.disabled,true);
 });
+
+test('session conflict disables sending until conversation recovery',async()=>{
+ const marker='el("form").addEventListener("submit",';
+ const begin=source.indexOf(marker),end=source.indexOf('\n</script>',begin);
+ assert.ok(begin>=0&&end>begin);
+ const elements={form:{addEventListener:(_,fn)=>{submit=fn;}},send:{disabled:false},stop:{disabled:true},prompt:{value:'hello'},status:{textContent:''}};
+ let submit,calls=0;
+ const ctx={valid:true,switching:false,conversationGeneration:'old',controller:null,turn:null,AbortController,crypto:require('node:crypto').webcrypto,el:id=>elements[id],message:()=>({textContent:''}),post:async()=>{calls++;return {status:409,ok:false};},readEvents:async()=>assert.fail('conflict must not stream')};
+ vm.runInNewContext(source.slice(begin,end),ctx);
+ await submit({preventDefault(){}});
+ assert.equal(ctx.conversationGeneration,null);
+ assert.equal(elements.send.disabled,true);
+ assert.match(elements.status.textContent,/reopen/i);
+ elements.prompt.value='retry';
+ await submit({preventDefault(){}});
+ assert.equal(calls,1);
+});
