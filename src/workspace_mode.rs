@@ -292,40 +292,82 @@ pub fn serve_local_chat(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     println!("Open this private workspace URL in your local browser: http://127.0.0.1:{port}/#{token}");
-    for incoming in listener.incoming() {
-        let Ok(mut socket) = incoming else { continue };
-        if socket.set_read_timeout(Some(Duration::from_secs(5))).is_err()
-            || socket.set_write_timeout(Some(Duration::from_secs(5))).is_err() {
-            continue;
-        }
-        let request = (|| -> std::io::Result<Option<String>> {
-            let mut reader = BufReader::new(&mut socket);
-            let mut header = Vec::new();
-            // Bound the entire header, not just each line.
-            loop {
-                let mut byte = [0u8; 1];
-                reader.read_exact(&mut byte)?;
-                header.push(byte[0]);
-                if header.ends_with(b"\r\n\r\n") { break; }
-                if header.len() >= 8192 { return Ok(None); }
+    let agent = session.prepared.runtime.agent().clone();
+    let active = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let active_worker = active.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String)>(1);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut socket) = incoming else { continue };
+                if socket.set_read_timeout(Some(Duration::from_secs(5))).is_err()
+                    || socket.set_write_timeout(Some(Duration::from_secs(5))).is_err() { continue; }
+                let request = (|| -> std::io::Result<Option<(String, String, String)>> {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut header = Vec::new();
+                    loop {
+                        let mut byte = [0u8; 1];
+                        reader.read_exact(&mut byte)?;
+                        header.push(byte[0]);
+                        if header.ends_with(b"\r\n\r\n") { break; }
+                        if header.len() >= 8192 { return Ok(None); }
+                    }
+                    let Ok(header) = std::str::from_utf8(&header) else { return Ok(None) };
+                    if page_request_allowed(header, port) {
+                        let page = LIVE_CHAT_PAGE;
+                        write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nConnection: close\r\n\r\n{}", page.len(), page)?;
+                        return Ok(Some(("page".into(), String::new(), String::new())));
+                    }
+                    let route = if header.starts_with("POST /cancel HTTP/1.1\r\n") { "cancel" } else if header.starts_with("POST /history HTTP/1.1\r\n") { "history" } else { "chat" };
+                    let normalized = header.replacen("POST /cancel HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /history HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1);
+                    let Some(length) = chat_request_length(&normalized, port, &token) else { return Ok(None) };
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body)?;
+                    let Ok(body) = String::from_utf8(body) else { return Ok(None) };
+                    if route == "history" { return Ok(Some((route.into(), body, String::new()))); }
+                    let Some((turn, prompt)) = body.split_once('\n') else { return Ok(None) };
+                    if turn.len() != 32 || !turn.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(None); }
+                    Ok(Some((route.into(), prompt.into(), turn.into())))
+                })();
+                let reply = match request {
+                    Ok(Some((route, _, _))) if route == "page" => continue,
+                    Ok(Some((route, _, turn))) if route == "cancel" => {
+                        let accepted = active.lock().is_ok_and(|slot| {
+                            if slot.as_deref() == Some(turn.as_str()) { agent.abort(); true } else { false }
+                        });
+                        serde_json::json!({"accepted":accepted})
+                    }
+                    Ok(Some((route, _, _))) if route == "history" => {
+                        let messages: Vec<_> = agent.state().messages.iter().filter_map(|m| match m {
+                            crate::llm::Message::User(_) => Some(serde_json::json!({"role":"user","text":m.text_preview()})),
+                            crate::llm::Message::Assistant(_) => Some(serde_json::json!({"role":"assistant","text":m.text_preview()})),
+                            _ => None,
+                        }).collect();
+                        serde_json::json!({"messages":messages})
+                    }
+                    Ok(Some((route, prompt, turn))) if route == "chat" && !prompt.trim().is_empty() => {
+                        let Ok(mut slot) = active.lock() else { continue };
+                        if slot.is_some() { serde_json::json!({"error":"Chat busy"}) }
+                        else {
+                            *slot = Some(turn.clone());
+                            if tx.send((socket, prompt, turn)).is_err() { *slot = None; }
+                            continue;
+                        }
+                    }
+                    _ => serde_json::json!({"error":"Invalid or unauthorized request"}),
+                };
+                let body = reply.to_string();
+                let status = if reply.get("error").is_some() { "400 Bad Request" } else { "200 OK" };
+                let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
             }
-            let Ok(header) = std::str::from_utf8(&header) else { return Ok(None) };
-            if page_request_allowed(header, port) {
-                let page = LIVE_CHAT_PAGE;
-                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nConnection: close\r\n\r\n{}", page.len(), page)?;
-                return Ok(Some(String::new()));
-            }
-            let Some(length) = chat_request_length(header, port, &token) else { return Ok(None) };
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body)?;
-            Ok(String::from_utf8(body).ok())
-        })();
-        if matches!(&request, Ok(Some(prompt)) if prompt.is_empty()) { continue; }
-        if let Ok(Some(prompt)) = request {
+        });
+        for (mut socket, prompt, _turn) in rx {
+            let active = &active_worker;
             // Close-delimited NDJSON: each delta is encoded separately and
             // flushed. A terminal event is required to distinguish success
             // from a truncated connection.
             if write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n").is_err() {
+                if let Ok(mut slot) = active.lock() { *slot = None; }
                 continue;
             }
             let writer = std::sync::Arc::new(std::sync::Mutex::new(socket));
@@ -348,11 +390,10 @@ pub fn serve_local_chat(
             if let Ok(mut stream) = writer.lock() {
                 let _ = writeln!(stream, "{event}").and_then(|_| stream.flush());
             }
-        } else {
-            let body = r#"{"error":"Invalid or unauthorized request"}"#;
-            let _ = write!(socket, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
+
+            if let Ok(mut slot) = active.lock() { *slot = None; }
         }
-    }
+    });
     Ok(())
 }
 
@@ -391,7 +432,7 @@ const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 </style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
 <p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
-<form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop display</button></form>
+<form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop generation</button></form>
 <script>
 "use strict";
 const token=location.hash.slice(1);
@@ -425,23 +466,35 @@ async function readEvents(stream,onDelta){
   if(buffer||!done)throw Error("Incomplete response");
  }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
 }
-let controller=null;
-el("stop").addEventListener("click",()=>{if(controller)controller.abort();});
+let controller=null, turn=null;
+function post(route,body,signal){return fetch(route,{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body,credentials:"omit",redirect:"error",cache:"no-store",signal});}
+el("stop").addEventListener("click",async()=>{
+ if(!controller||!turn)return;
+ try{const r=await post("/cancel",turn+"\n");const result=await r.json();el("status").textContent=result.accepted?"Cancellation requested…":"No matching active turn.";}catch{el("status").textContent="Cancellation request failed.";}
+});
+async function restoreHistory(){
+ if(!valid)return;
+ el("send").disabled=true;
+ try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages))throw Error("history");for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
+ catch{el("status").textContent="History unavailable.";}finally{el("send").disabled=false;}
+}
+restoreHistory();
 el("form").addEventListener("submit",async e=>{
  e.preventDefault();if(!valid||el("send").disabled)return;
  const prompt=el("prompt").value.trim();if(!prompt)return;
  controller=new AbortController();
+ turn=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
  el("send").disabled=true;el("stop").disabled=false;el("status").textContent="Waiting for AI response…";
  message("You",prompt);el("prompt").value="";
  const output=message("Aicoder","");
  try{
-  const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body:prompt,credentials:"omit",redirect:"error",cache:"no-store",signal:controller.signal});
+  const r=await post("/chat",turn+"\n"+prompt,controller.signal);
   if(!r.ok||!r.body)throw Error("Request failed");
   await readEvents(r.body,delta=>{output.textContent+=delta;});
   el("status").textContent="Ready";
  }catch{
   el("status").textContent=controller.signal.aborted?"Display stopped; server cancellation is best effort.":"Request failed or response was incomplete.";
- }finally{controller=null;el("send").disabled=false;el("stop").disabled=true;}
+ }finally{controller=null;turn=null;el("send").disabled=false;el("stop").disabled=true;}
 });
 </script></body></html>"#;
 
