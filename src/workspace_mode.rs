@@ -670,11 +670,12 @@ el("stop").addEventListener("click",async()=>{
  if(!controller||!turn)return;
  try{const r=await post("/cancel",turn+"\n");const result=await r.json();el("status").textContent=result.accepted?"Cancellation requested…":"No matching active turn.";}catch{el("status").textContent="Cancellation request failed.";}
 });
+let historyLoading=false;
 async function restoreHistory(){
- if(!valid)return false;
- el("send").disabled=true;
+ if(!valid||historyLoading)return false;
+ historyLoading=true;el("send").disabled=true;
  try{const r=await post("/history","history");const data=await r.json();if(!r.ok||!Array.isArray(data.messages))throw Error("history");for(const m of data.messages){if(typeof m.text==="string"&&["user","assistant"].includes(m.role))message(m.role==="user"?"You":"Aicoder",m.text);}}
- catch{el("status").textContent="History unavailable.";el("send").disabled=true;return false;}
+ catch{el("status").textContent="History unavailable.";el("send").disabled=true;return false;}finally{historyLoading=false;}
  el("send").disabled=switching;return true;
 }
 let memoryProject=null,memoryEpoch=0;
@@ -824,7 +825,7 @@ el("exportHandover").onclick=async()=>{
 let activeProject=null,activeSession=null,switching=false;
 void restoreHistory();
 async function switchSession(project,session=null){
- if(!valid||!project||controller||switching)return;
+ if(!valid||!project||controller||switching||historyLoading)return;
  switching=true;el("send").disabled=true;el("switchStatus").textContent="Switching conversation…";
  try{
   const r=await post("/switch",JSON.stringify({project,session}));const data=await r.json();
