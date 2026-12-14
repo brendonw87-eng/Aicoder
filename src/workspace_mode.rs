@@ -813,11 +813,11 @@ mod completion_race_tests {
             let worker = std::thread::spawn(move || {
                 worker_barrier.wait();
                 let mut slot = worker_active.lock().unwrap();
-                if let Some((id, cancelled)) = slot.as_mut() {
-                    if id == "turn" {
-                        *cancelled = true;
-                        return true;
-                    }
+                if let Some((id, cancelled)) = slot.as_mut()
+                    && id == "turn"
+                {
+                    *cancelled = true;
+                    return true;
                 }
                 false
             });
@@ -1309,10 +1309,8 @@ fn page_request_allowed(header: &str, port: u16) -> bool {
         let Some((name, value)) = line.split_once(':') else {
             return false;
         };
-        if name.eq_ignore_ascii_case("host") {
-            if host.replace(value.trim()).is_some() {
-                return false;
-            }
+        if name.eq_ignore_ascii_case("host") && host.replace(value.trim()).is_some() {
+            return false;
         }
         if name.eq_ignore_ascii_case("transfer-encoding")
             || name.eq_ignore_ascii_case("content-length")
