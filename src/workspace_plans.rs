@@ -159,6 +159,40 @@ impl PlanStore {
         let _ = fs::remove_file(&temp);
         result
     }
+    pub fn list_executions(&self, project: &str, plan_id: &str) -> io::Result<Vec<ExecutionRecord>> {
+        self.load(project, plan_id)?;
+        let root = self.execution_dir(project, plan_id, "placeholder")?;
+        let entries = match fs::read_dir(root.parent().unwrap()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            if let Some(id) = entry.file_name().to_str().filter(|id| safe_id(id)) {
+                records.push(self.execution(project, plan_id, id)?);
+                if records.len() > 1000 { return Err(invalid("Execution count limit exceeded")); }
+            }
+        }
+        records.sort_by(|a,b| a.id.cmp(&b.id));
+        Ok(records)
+    }
+    pub fn execution_history(&self, project: &str, plan_id: &str, id: &str) -> io::Result<Vec<ExecutionRecord>> {
+        let latest = self.execution(project, plan_id, id)?;
+        if latest.sequence > 1000 { return Err(invalid("Execution history limit exceeded")); }
+        let dir = self.execution_dir(project, plan_id, id)?;
+        (1..=latest.sequence).map(|sequence| {
+            let bytes = fs::read(dir.join(format!("{sequence:020}.json")))?;
+            if bytes.len() > 131072 { return Err(invalid("Execution record exceeds limit")); }
+            let record: ExecutionRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if record.project != project || record.plan_id != plan_id || record.id != id || record.sequence != sequence || record.approved_revision != latest.approved_revision {
+                return Err(invalid("Execution history identity mismatch"));
+            }
+            Ok(record)
+        }).collect()
+    }
     pub fn prepare_execution(&self, project: &str, plan_id: &str, expected: u64) -> io::Result<ExecutionRecord> {
         let plan = self.load(project, plan_id)?;
         if plan.revision != expected || plan.approval != Approval::Approved {
@@ -233,6 +267,9 @@ mod tests {
         assert!(store.report_execution("project-a", &p.id, &run.id, 2, ExecutionState::Succeeded, "".into()).is_err());
         let done = store.report_execution("project-a", &p.id, &run.id, started.sequence, ExecutionState::Succeeded, "operator reported tests".into()).unwrap();
         assert_eq!(PlanStore::open(&root).unwrap().execution("project-a", &p.id, &run.id).unwrap(), done);
+        assert_eq!(store.list_executions("project-a", &p.id).unwrap(), vec![done.clone()]);
+        assert_eq!(store.execution_history("project-a", &p.id, &run.id).unwrap().len(), 3);
+        assert!(store.execution_history("project-b", &p.id, &run.id).is_err());
         let stale = store.prepare_execution("project-a", &p.id, 2).unwrap();
         store.revise("project-a", &p.id, 2, "Changed".into(), "".into(), vec![]).unwrap();
         assert!(store.report_execution("project-a", &p.id, &stale.id, 1, ExecutionState::Started, "".into()).is_err());
