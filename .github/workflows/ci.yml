@@ -30,8 +30,8 @@ jobs:
           persist-credentials: false
       - name: Node version
         run: node --version
-      - name: Browser streaming regression tests
-        run: node --test tests/workspace_stream.cjs
+      - name: Browser streaming and history regression tests
+        run: node --test tests/workspace_stream.cjs tests/workspace_history.cjs
 
   test:
     name: build and test (${{ matrix.os }})
