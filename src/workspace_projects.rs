@@ -167,6 +167,24 @@ impl ProjectStore {
         self.commit(next)
     }
 
+    /// Resolve a project and validate that a requested conversation belongs
+    /// to that project before any runtime session is opened.
+    pub fn session_context(&self, id: &str, session_id: Option<&str>) -> io::Result<(PathBuf, String)> {
+        let project = self.get(id).ok_or_else(|| invalid("Unknown project"))?;
+        if let Some(session_id) = session_id {
+            if !project.conversations.contains_key(session_id) {
+                return Err(invalid("Conversation does not belong to this project"));
+            }
+        }
+        // Encode as data, not instructions; do not silently truncate UTF-8.
+        // Refuse oversized context so the operator can curate the memories.
+        let memory = serde_json::to_string(&project.memories).map_err(io::Error::other)?;
+        if memory.len() > 16 * 1024 {
+            return Err(invalid("Project memory context exceeds 16 KiB"));
+        }
+        Ok((project.workdir.clone(), memory))
+    }
+
     pub fn memory(&self, id: &str, key: &str) -> Option<&str> {
         self.get(id)?.memories.get(key).map(String::as_str)
     }
@@ -214,6 +232,15 @@ mod tests {
         store.put_memory(&b, "goal", "beta").unwrap();
         store.link_conversation(&a, "session-one", "First chat").unwrap();
         assert!(store.link_conversation(&b, "session-one", "Wrong").is_err());
+        assert!(store.session_context(&b, Some("session-one")).is_err());
+        assert!(store.session_context("missing", None).is_err());
+        let (_, context) = store.session_context(&a, Some("session-one")).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&context).unwrap()["goal"], "alpha");
+        let (_, other) = store.session_context(&b, None).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&other).unwrap()["goal"], "beta");
+        store.put_memory(&b, "oversized", &"x".repeat(16 * 1024)).unwrap();
+        assert!(store.session_context(&b, None).is_err());
+        store.delete_memory(&b, "oversized").unwrap();
         assert_eq!(store.memory(&a, "goal"), Some("alpha"));
         assert_eq!(store.memory(&b, "goal"), Some("beta"));
         assert!(ProjectStore::open(&root).is_err());
