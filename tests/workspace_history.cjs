@@ -96,8 +96,8 @@ test('active Build blocks conversation switching',async()=>{
 
 function councilHarness(handler,allow=true){
  const rows=[],requests=[];
- const elements={startCouncil:{},cancelCouncil:{},discoverCouncil:{},eligibleCouncil:{replaceChildren(){},append(){}},useCouncilModels:{},councilModels:{value:'one/model\ntwo/model'},councilPrompt:{value:'Plan next step'},councilStatus:{},councilMessages:{replaceChildren(){rows.length=0;},append(a){rows.push(a.textContent);}},send:{}};
- const ctx={valid:true,buildRun:null,controller:null,switching:false,historyLoading:false,planBusy:false,executionBusy:false,conversationGeneration:'generation',TextEncoder,crypto:require('node:crypto').webcrypto,el:id=>elements[id],document:{createElement:()=>({textContent:''})},confirm:()=>allow,buildControls(){},post:async(route,body)=>{const req=JSON.parse(body);requests.push(req);return {ok:true,json:async()=>handler(req)};}};
+ const elements={loadCouncilHistory:{},restoreCouncil:{},councilHistory:{value:'saved',replaceChildren(){},append(){}},startCouncil:{},cancelCouncil:{},discoverCouncil:{},eligibleCouncil:{replaceChildren(){},append(){}},useCouncilModels:{},councilModels:{value:'one/model\ntwo/model'},councilPrompt:{value:'Plan next step'},councilStatus:{},councilMessages:{replaceChildren(){rows.length=0;},append(a){rows.push(a.textContent);}},send:{}};
+ const ctx={valid:true,memoryProject:'project-a',buildRun:null,controller:null,switching:false,historyLoading:false,planBusy:false,executionBusy:false,conversationGeneration:'generation',TextEncoder,crypto:require('node:crypto').webcrypto,el:id=>elements[id],document:{createElement:()=>({textContent:''})},confirm:()=>allow,buildControls(){},planRequest:async(action,id,fields={})=>handler({action,id,...fields}),post:async(route,body)=>{const req=JSON.parse(body);requests.push(req);return {ok:true,json:async()=>handler(req)};}};
  const start=source.indexOf('function councilControls()'),end=source.indexOf('function planInput(value)',start);
  assert.ok(start>=0&&end>start);
  vm.runInNewContext(source.slice(start,end),ctx);
@@ -135,4 +135,20 @@ test('Council discovery uses metadata request and does not dispatch inference',a
  const h=councilHarness(req=>{assert.equal(req.action,'council_models');return {models:['one/model','two/model']};});
  await h.elements.discoverCouncil.onclick();assert.equal(h.requests.length,1);assert.match(h.elements.councilStatus.textContent,/Select two to four configured models/);
  h.elements.eligibleCouncil.selectedOptions=[{value:'one/model'},{value:'two/model'}];h.elements.useCouncilModels.onclick();assert.equal(h.elements.councilModels.value,'one/model\ntwo/model');
+});
+
+test('Council restores only matching project and consultation',async()=>{
+ const h=councilHarness(req=>({id:req.id,record:{execution_id:req.execution_id,prompt:'Prior question',result:{findings:[{model:'one/model',status:'completed',text:'Prior answer'}]}}}));
+ await h.elements.restoreCouncil.onclick();
+ assert.deepEqual(h.rows,['You: Prior question','one/model: Prior answer']);
+ assert.match(h.elements.councilStatus.textContent,/restored/);
+ const other=councilHarness(req=>({id:'another-project',record:{execution_id:req.execution_id,prompt:'Private',result:{findings:[]}}}));
+ await other.elements.restoreCouncil.onclick();assert.deepEqual(other.rows,[]);
+});
+test('Council ignores history response after project changes',async()=>{
+ let finish;const h=councilHarness(()=>new Promise(resolve=>{finish=resolve;}));
+ const pending=h.elements.restoreCouncil.onclick();
+ h.ctx.memoryProject='project-b';
+ finish({id:'project-a',record:{execution_id:'saved',prompt:'Private',result:{findings:[]}}});
+ await pending;assert.deepEqual(h.rows,[]);
 });

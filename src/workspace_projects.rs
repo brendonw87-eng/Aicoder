@@ -29,6 +29,8 @@ pub struct Project {
     pub memories: BTreeMap<String, String>,
     pub conversations: BTreeMap<String, String>,
     #[serde(default)]
+    council_history: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
     conversation_modes: BTreeMap<String, ConversationMode>,
 }
 
@@ -201,6 +203,7 @@ impl ProjectStore {
                 workdir,
                 memories: BTreeMap::new(),
                 conversations: BTreeMap::new(),
+                council_history: BTreeMap::new(),
                 conversation_modes: BTreeMap::new(),
             },
         );
@@ -284,6 +287,41 @@ impl ProjectStore {
             return Err(invalid("Project memory context exceeds 16 KiB"));
         }
         Ok((project.workdir.clone(), memory))
+    }
+
+    /// Council results are separate from curated memory and native session IDs.
+    pub fn council_history(&self, id: &str) -> io::Result<&BTreeMap<String, serde_json::Value>> {
+        Ok(&self
+            .get(id)
+            .ok_or_else(|| invalid("Unknown project"))?
+            .council_history)
+    }
+
+    pub fn save_council_record(
+        &mut self,
+        id: &str,
+        execution: &str,
+        record: serde_json::Value,
+    ) -> io::Result<()> {
+        if execution.len() != 32
+            || !execution.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || record
+                .get("execution_id")
+                .and_then(serde_json::Value::as_str)
+                != Some(execution)
+            || serde_json::to_vec(&record).map_err(io::Error::other)?.len() > 128 * 1024
+        {
+            return Err(invalid("Invalid Council record"));
+        }
+        self.edit(id, |project| {
+            if project.council_history.len() >= 32
+                || project.council_history.contains_key(execution)
+            {
+                return Err(invalid("Council history full or identity already exists"));
+            }
+            project.council_history.insert(execution.into(), record);
+            Ok(())
+        })
     }
 
     pub fn memory(&self, id: &str, key: &str) -> Option<&str> {
@@ -383,6 +421,36 @@ impl ProjectStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn council_history_is_project_owned_immutable_and_durable() {
+        let root = std::env::temp_dir().join(format!("aicoder-council-{}", uuid::Uuid::new_v4()));
+        let mut store = ProjectStore::open(&root).unwrap();
+        let a = store.create("A", &root).unwrap();
+        let b = store.create("B", &root).unwrap();
+        let execution = "a".repeat(32);
+        let record = serde_json::json!({"execution_id":execution,"prompt":"Plan","findings":[]});
+        store
+            .save_council_record(&a, &execution, record.clone())
+            .unwrap();
+        assert!(
+            store
+                .save_council_record(&a, &execution, record.clone())
+                .is_err()
+        );
+        assert!(store.council_history(&b).unwrap().is_empty());
+        drop(store);
+        let mut store = ProjectStore::open(&root).unwrap();
+        assert_eq!(
+            store.council_history(&a).unwrap().get(&execution),
+            Some(&record)
+        );
+        assert!(store.council_history(&b).unwrap().is_empty());
+        store.delete(&a).unwrap();
+        assert!(store.council_history(&a).is_err());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn conversation_mode_survives_restart_and_rejects_relabeling() {
         let root = std::env::temp_dir().join(format!("aicoder-mode-{}", uuid::Uuid::new_v4()));
