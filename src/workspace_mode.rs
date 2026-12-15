@@ -244,7 +244,6 @@ fn pin_workspace_responder_with_budget(
                 WorkspaceMode::Build => {
                     !build_tool_set_allowed(context.tools.iter().map(|tool| tool.name.as_str()))
                 }
-                _ => true,
             }
         {
             return Err("Workspace request violates the selected model or tool policy".into());
@@ -274,9 +273,10 @@ fn pin_workspace_responder_with_budget(
         let response = inner(model, context, options)?;
         if mode == WorkspaceMode::Council
             && (cancellation.is_cancelled()
-                || response.content.iter().any(|block| {
-                    matches!(block, crate::llm::ContentBlock::ToolCall(_))
-                }))
+                || response
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, crate::llm::ContentBlock::ToolCall(_))))
         {
             return Err("Council cancelled or requested a forbidden tool".into());
         }
@@ -1591,9 +1591,7 @@ fn native_council_request(
 fn run_council(
     request: &serde_json::Value,
     cancellation: &crate::agent::CancellationToken,
-    preflight: impl Fn(
-        &str,
-    ) -> Result<(crate::llm::Model, crate::agent::AssistantResponder), String>,
+    preflight: impl Fn(&str) -> Result<(crate::llm::Model, crate::agent::AssistantResponder), String>,
 ) -> Result<serde_json::Value, String> {
     use crate::agent::RequestOptions;
     use crate::llm::{ContentBlock, Context, Message, UserMessage};
@@ -1679,9 +1677,10 @@ fn run_council(
         match response {
             Ok(message)
                 if !crate::stream::is_failure_stop_reason(&message.stop_reason)
-                    && !message.content.iter().any(|block| {
-                        matches!(block, ContentBlock::ToolCall(_))
-                    }) =>
+                    && !message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolCall(_))) =>
             {
                 let mut output = String::new();
                 let mut truncated = false;
@@ -1708,12 +1707,17 @@ fn run_council(
     }
     let status = if cancellation.is_cancelled() {
         "cancelled"
-    } else if findings.iter().all(|finding| finding["status"] == "completed") {
+    } else if findings
+        .iter()
+        .all(|finding| finding["status"] == "completed")
+    {
         "completed"
     } else {
         "partial"
     };
-    Ok(json!({"execution_id":execution,"status":status,"model_requests":requests,"findings":findings}))
+    Ok(
+        json!({"execution_id":execution,"status":status,"model_requests":requests,"findings":findings}),
+    )
 }
 
 fn native_model_build_request(
@@ -2899,23 +2903,28 @@ mod tests {
             preflights.fetch_add(1, Ordering::SeqCst);
             let ready = preflights.clone();
             let observed = calls.clone();
-            let inner: crate::agent::AssistantResponder = Arc::new(move |model, context, options| {
-                assert_eq!(ready.load(Ordering::SeqCst), 2);
-                assert!(context.tools.is_empty());
-                assert_eq!(context.messages.len(), 1);
-                assert_eq!(context.messages[0].text_preview(), "Review the plan");
-                assert_eq!(options.max_tokens, Some(2048));
-                assert_eq!(
-                    options.required_auth,
-                    Some(crate::catalog::AuthMechanism::OauthLogin)
-                );
-                observed.fetch_add(1, Ordering::SeqCst);
-                Ok(AssistantMessage {
-                    content: vec![ContentBlock::text(format!("{}{}", model.id, "x".repeat(9000)))],
-                    stop_reason: crate::stream::STOP_STOP.into(),
-                    ..Default::default()
-                })
-            });
+            let inner: crate::agent::AssistantResponder =
+                Arc::new(move |model, context, options| {
+                    assert_eq!(ready.load(Ordering::SeqCst), 2);
+                    assert!(context.tools.is_empty());
+                    assert_eq!(context.messages.len(), 1);
+                    assert_eq!(context.messages[0].text_preview(), "Review the plan");
+                    assert_eq!(options.max_tokens, Some(2048));
+                    assert_eq!(
+                        options.required_auth,
+                        Some(crate::catalog::AuthMechanism::OauthLogin)
+                    );
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Ok(AssistantMessage {
+                        content: vec![ContentBlock::text(format!(
+                            "{}{}",
+                            model.id,
+                            "x".repeat(9000)
+                        ))],
+                        stop_reason: crate::stream::STOP_STOP.into(),
+                        ..Default::default()
+                    })
+                });
             let pinned = pin_workspace_responder(model.clone(), inner, WorkspaceMode::Council);
             Ok((model, pinned))
         })
