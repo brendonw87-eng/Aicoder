@@ -194,6 +194,103 @@ class NativeBrowser(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_native_two_device_selective_revocation(self):
+        with tempfile.TemporaryDirectory(prefix="aicoder-devices-") as root, sync_playwright() as pw:
+            state = str(Path(root) / "state")
+            Path(state).mkdir()
+            env = {k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","LD_LIBRARY_PATH")}
+            env.update(HOME=state, XDG_CONFIG_HOME=state, XDG_DATA_HOME=state,
+                       XDG_CACHE_HOME=state, GOSHCODER_AGENT_DIR=state,
+                       AICODER_NATIVE_FIXTURE_ROOT=state, AICODER_NATIVE_TEST_LEASE="revoke")
+            proc = subprocess.Popen([
+                os.environ["AICODER_NATIVE_TEST_BINARY"],
+                "workspace_mode::native_browser_fixture::serve_native_browser_fixture",
+                "--exact", "--ignored", "--nocapture"
+            ], env=env, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+               stderr=subprocess.STDOUT, text=True)
+            lines = queue.Queue()
+            def read():
+                for line in proc.stdout:
+                    lines.put(line)
+                lines.put(None)
+            threading.Thread(target=read, daemon=True).start()
+            browser = None
+            contexts = []
+            try:
+                def await_match(pattern):
+                    deadline = time.monotonic() + 20
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        self.assertGreater(remaining, 0, "Expected host event missing")
+                        line = lines.get(timeout=remaining)
+                        self.assertIsNotNone(line, "Host fixture exited")
+                        match = re.search(pattern, line)
+                        if match:
+                            return match
+                def command(value):
+                    proc.stdin.write(value + "\n")
+                    proc.stdin.flush()
+                host = await_match(r"http://127\.0\.0\.1:\d+/#(?:ab){32}").group()
+                origin = host.split("/#")[0]
+                devices = []
+                for expected in (1, 2):
+                    command("add-device")
+                    issued = await_match(r"Private device (\d+) URL: (http://127\.0\.0\.1:\d+/#([0-9a-f]{64}))")
+                    self.assertEqual(int(issued[1]), expected)
+                    self.assertEqual(issued[2].split("/#")[0], origin)
+                    devices.append((issued[2], issued[3]))
+                self.assertNotEqual(devices[0][1], devices[1][1])
+                self.assertNotIn("ab"*32, [device[1] for device in devices])
+                browser = pw.chromium.launch()
+                pages = []
+                for url, token in devices:
+                    context = browser.new_context()
+                    contexts.append(context)
+                    context.route("**/*", lambda route: route.continue_()
+                                  if route.request.url.startswith(origin+"/")
+                                  or route.request.url == "about:blank" else route.abort())
+                    page = context.new_page()
+                    pages.append(page)
+                    self.assertEqual(page.goto(url).status, 200)
+                    expect(page.locator("#send")).to_be_enabled()
+                def history(page, token):
+                    return page.evaluate("""async token => {
+                        const r = await fetch('/history', {method:'POST',
+                            headers:{'X-Aicoder-Token':token,'Content-Type':'text/plain;charset=UTF-8'},
+                            body:'{}'});
+                        return [r.status, await r.json()];
+                    }""", token)
+                for page, (_, token) in zip(pages, devices):
+                    self.assertEqual(history(page, token)[0], 200)
+                    self.assertEqual(history(page, "cd"*32)[0], 400)
+                command("revoke-device 1")
+                await_match(r"Device 1 revoked\.")
+                for _ in range(2):
+                    self.assertEqual(history(pages[0], devices[0][1]),
+                                     [400, {"error":"Invalid or unauthorized request"}])
+                    self.assertEqual(history(pages[1], devices[1][1])[0], 200)
+                self.assertEqual(history(pages[1], devices[0][1])[0], 400)
+                command("")
+                deadline = time.monotonic() + 10
+                while history(pages[1], devices[1][1])[0] != 400:
+                    self.assertLess(time.monotonic(), deadline, "Global revocation failed")
+                    time.sleep(0.1)
+                for page, (_, token) in zip(pages, devices):
+                    self.assertEqual(history(page, token)[0], 400)
+                print("Native two-device selective and global revocation verified", flush=True)
+            finally:
+                for context in contexts:
+                    context.close()
+                if browser is not None:
+                    browser.close()
+                proc.terminate()
+                try: proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                proc.stdin.close()
+                proc.stdout.close()
+
     def test_native_workspace(self):
         if os.environ.get("AICODER_REQUIRE_LOOPBACK_ONLY") == "1":
             # Probe both address families without contacting a real service.
