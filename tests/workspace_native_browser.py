@@ -217,6 +217,22 @@ class NativeBrowser(unittest.TestCase):
                         self.assertFalse(post(cancel)["accepted"])
                         self.assertEqual(output.read_text(), "world")
                         print("Native HTTP model Build, OAuth request pinning, replay, evidence, busy and cancellation verified", flush=True)
+                        page.reload()
+                        # The token is intentionally removed from browser history; reopen private URL.
+                        page.goto(origin + "/#" + "ab"*32)
+                        expect(page.locator("#planList button").first).to_be_visible()
+                        page.locator("#planList button").filter(has_text="Native plan").click()
+                        expect(page.locator("#startBuild")).to_be_enabled()
+                        page.locator("#buildPrompt").fill("Execute approved plan")
+                        page.once("dialog", lambda dialog: dialog.dismiss())
+                        page.locator("#startBuild").click()
+                        expect(page.locator("#buildStatus")).to_have_text("")
+                        page.once("dialog", lambda dialog: dialog.accept())
+                        page.locator("#startBuild").click()
+                        expect(page.locator("#buildStatus")).to_contain_text("Build completed", timeout=15000)
+                        expect(page.locator("#cancelBuild")).to_be_disabled()
+                        self.assertEqual(output.read_text(), "world")
+                        print("Graphical approved Build confirmation and completion verified", flush=True)
                     finally:
                         browser.close()
             finally:

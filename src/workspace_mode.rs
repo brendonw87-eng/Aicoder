@@ -1833,7 +1833,7 @@ const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 <title>Aicoder local Chat</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 </style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
-<aside aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New Chat conversation</button><button type="button" id="newPlanConversation">New read-only Plan conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p><h3>Development plans</h3><div id="planList"></div><label for="planTitle">Plan title</label><input id="planTitle" maxlength="256"><label for="planDescription">Scope and approach</label><textarea id="planDescription"></textarea><div id="planMilestones"></div><button type="button" id="addMilestone">Add milestone</button><button type="button" id="newPlan">New draft</button><button type="button" id="savePlan">Save revision</button><button type="button" id="approvePlan">Approve saved revision</button><button type="button" id="rejectPlan">Reject saved revision</button><button type="button" id="planHistory">History</button><button type="button" id="discussPlan">Discuss saved plan</button><button type="button" id="draftWithAI">Draft with AI</button><label for="proposalJson">Paste AI proposal JSON for review</label><textarea id="proposalJson" maxlength="64000"></textarea><button type="button" id="reviewProposal">Review proposal</button><button type="button" id="applyProposal" disabled>Apply to editor (not saved)</button><pre id="proposalDiff"></pre><button type="button" id="exportHandover">Prepare approved handover</button><textarea id="handoverText" readonly hidden aria-label="Approved handover"></textarea><h4>External execution records</h4><small>Operator-reported only. These controls do not start an agent.</small><div id="executionList"></div><button type="button" id="prepareExecution">Prepare execution record</button><button type="button" id="reloadExecutions">Reload records</button><p id="executionStatus" role="status"></p><label for="executionEvidence">Evidence / progress note</label><textarea id="executionEvidence" maxlength="16000"></textarea><div id="executionActions"></div><pre id="executionHistory"></pre><div id="planRevisions"></div><p id="planStatus" role="status"></p><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
+<aside aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New Chat conversation</button><button type="button" id="newPlanConversation">New read-only Plan conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p><h3>Development plans</h3><div id="planList"></div><label for="planTitle">Plan title</label><input id="planTitle" maxlength="256"><label for="planDescription">Scope and approach</label><textarea id="planDescription"></textarea><div id="planMilestones"></div><button type="button" id="addMilestone">Add milestone</button><button type="button" id="newPlan">New draft</button><button type="button" id="savePlan">Save revision</button><button type="button" id="approvePlan">Approve saved revision</button><button type="button" id="rejectPlan">Reject saved revision</button><button type="button" id="planHistory">History</button><button type="button" id="discussPlan">Discuss saved plan</button><button type="button" id="draftWithAI">Draft with AI</button><label for="proposalJson">Paste AI proposal JSON for review</label><textarea id="proposalJson" maxlength="64000"></textarea><button type="button" id="reviewProposal">Review proposal</button><button type="button" id="applyProposal" disabled>Apply to editor (not saved)</button><pre id="proposalDiff"></pre><button type="button" id="exportHandover">Prepare approved handover</button><textarea id="handoverText" readonly hidden aria-label="Approved handover"></textarea><h4>Native model Build</h4><small>Runs the saved approved revision with the selected subscription model. Workspace files may change. No shell or external agents. Cancellation does not undo changes.</small><label for="buildPrompt">Build instructions</label><textarea id="buildPrompt" maxlength="16000" placeholder="Execute the approved plan"></textarea><button type="button" id="startBuild" disabled>Run approved Build</button><button type="button" id="cancelBuild" disabled>Cancel Build</button><p id="buildStatus" role="status"></p><h4>External execution records</h4><small>Operator-reported only. These controls do not start an agent.</small><div id="executionList"></div><button type="button" id="prepareExecution">Prepare execution record</button><button type="button" id="reloadExecutions">Reload records</button><p id="executionStatus" role="status"></p><label for="executionEvidence">Evidence / progress note</label><textarea id="executionEvidence" maxlength="16000"></textarea><div id="executionActions"></div><pre id="executionHistory"></pre><div id="planRevisions"></div><p id="planStatus" role="status"></p><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
 <form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop generation</button></form>
 <script>
 "use strict";
@@ -1885,6 +1885,27 @@ async function restoreHistory(){
 }
 let memoryProject=null,memoryEpoch=0;
 let selectedPlan=null,planEpoch=0,planBusy=false;
+let buildRun=null;
+function buildControls(){el("startBuild").disabled=!valid||!!buildRun||selectedPlan?.approval!=="Approved"||!memoryProject;el("cancelBuild").disabled=!buildRun;}
+function savedPlanMatchesEditor(p){return p.title===el("planTitle").value&&p.description===el("planDescription").value&&JSON.stringify(p.milestones)===JSON.stringify(milestones());}
+async function startBuild(){
+ const p=selectedPlan,id=memoryProject;
+ if(!valid||buildRun||controller||switching||historyLoading||planBusy||executionBusy||!id||p?.approval!=="Approved")return;
+ if(!savedPlanMatchesEditor(p)){el("buildStatus").textContent="Save and approve editor changes before starting Build.";return;}
+ const prompt=el("buildPrompt").value.trim()||"Execute the approved plan.";
+ if(new TextEncoder().encode(prompt).length>16384){el("buildStatus").textContent="Build instructions exceed byte limit.";return;}
+ if(!confirm("Run native Build for "+p.title+" (approved revision "+p.revision+")? The selected subscription model receives plan context and tool results and can modify workspace files. Cancellation is not rollback."))return;
+ const execution=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+ const run={id:execution,project:id,plan:p.id,revision:p.revision};buildRun=run;buildControls();el("send").disabled=true;
+ el("buildStatus").textContent="Build running • revision "+run.revision+" • "+execution;
+ try{const data=await planRequest("plan_native_build_model",id,{plan_id:run.plan,revision:run.revision,execution_id:execution,confirm:true,prompt});
+ if(!["completed","stopped","cancelled"].includes(data.status)||!Number.isInteger(data.tool_calls)||!Number.isInteger(data.model_requests))throw Error("Invalid Build response");
+ if(buildRun===run)el("buildStatus").textContent="Build "+data.status+" • revision "+run.revision+" • "+data.tool_calls+" tool calls • "+data.model_requests+" model requests • "+execution;
+ }catch{if(buildRun===run)el("buildStatus").textContent="Build rejected or response unavailable. Inspect workspace and evidence before starting a new execution. "+execution;}
+ finally{if(buildRun===run){buildRun=null;buildControls();el("send").disabled=switching||historyLoading||!conversationGeneration;}}
+}
+el("startBuild").onclick=startBuild;
+el("cancelBuild").onclick=async()=>{const run=buildRun;if(!run)return;try{const data=await planRequest("plan_native_build_cancel",run.project,{execution_id:run.id});if(buildRun===run)el("buildStatus").textContent=data.accepted?"Cancellation requested; awaiting settlement. "+run.id:"No matching active Build. "+run.id;}catch{if(buildRun===run)el("buildStatus").textContent="Cancellation request failed. "+run.id;}};
 function planInput(value){const i=document.createElement("input");i.value=value;i.maxLength=256;return i;}
 function addMilestone(m={title:"",tasks:[]}){
  const section=document.createElement("section"),title=planInput(m.title),tasks=document.createElement("div"),add=document.createElement("button"),remove=document.createElement("button");
@@ -1897,7 +1918,7 @@ function addMilestone(m={title:"",tasks:[]}){
 }
 function editPlan(p){
  resetExecution();reviewedProposal=null;el("applyProposal").disabled=true;el("proposalDiff").textContent="";el("proposalJson").value="";el("handoverText").value="";el("handoverText").hidden=true;selectedPlan=p;el("planTitle").value=p?.title||"";el("planDescription").value=p?.description||"";el("planMilestones").replaceChildren();el("planRevisions").replaceChildren();(p?.milestones||[]).forEach(addMilestone);
- el("planStatus").textContent=p?"Revision "+p.revision+" • "+p.approval:"New draft";if(p)void loadExecutions();
+ el("planStatus").textContent=p?"Revision "+p.revision+" • "+p.approval:"New draft";buildControls();if(p)void loadExecutions();
 }
 function milestones(){return Array.from(el("planMilestones").children,s=>({title:s.children[0].value,tasks:Array.from(s.children[1].children,r=>({title:r.children[0].value,done:r.children[1].checked}))}));}
 async function planRequest(action,id,fields={}){
@@ -1906,11 +1927,11 @@ async function planRequest(action,id,fields={}){
 async function loadPlans(id){
  const epoch=++planEpoch;editPlan(null);el("planList").replaceChildren();if(!id)return;
  try{const data=await planRequest("plan_list",id);if(epoch!==planEpoch||id!==memoryProject)return;
- for(const p of data.plans){const b=document.createElement("button");b.type="button";b.textContent=p.title+" • "+p.approval;b.onclick=()=>{if(!planBusy)editPlan(p);};el("planList").append(b);}
+ for(const p of data.plans){const b=document.createElement("button");b.type="button";b.textContent=p.title+" • "+p.approval;b.onclick=()=>{if(!planBusy&&!buildRun)editPlan(p);};el("planList").append(b);}
  }catch{if(epoch===planEpoch)el("planStatus").textContent="Plan list unavailable";}
 }
 async function planAction(action){
- if(!valid||!memoryProject||planBusy)return;
+ if(!valid||buildRun||!memoryProject||planBusy)return;
  const id=memoryProject,p=selectedPlan,epoch=planEpoch;
  if(action!=="plan_create"&&!p)return;
  if((action==="plan_approve"||action==="plan_reject")&&!confirm("Decide saved revision "+p.revision+"? Unsaved edits are not included."))return;
@@ -1925,7 +1946,7 @@ async function planAction(action){
  }catch{if(id===memoryProject)el("planStatus").textContent="Plan operation failed. Reload before retrying.";}finally{planBusy=false;}
 }
 el("addMilestone").onclick=()=>addMilestone();
-el("newPlan").onclick=()=>{if(!planBusy)editPlan(null);};
+el("newPlan").onclick=()=>{if(!planBusy&&!buildRun)editPlan(null);};
 el("savePlan").onclick=()=>planAction(selectedPlan?"plan_revise":"plan_create");
 el("approvePlan").onclick=()=>planAction("plan_approve");
 el("rejectPlan").onclick=()=>planAction("plan_reject");
@@ -2030,7 +2051,7 @@ el("exportHandover").onclick=async()=>{
 let activeProject=null,activeSession=null,switching=false;
 void restoreHistory();
 async function switchSession(project,session=null,mode=session?undefined:"chat"){
- if(!valid||!project||controller||switching||historyLoading)return;
+ if(!valid||!project||controller||buildRun||switching||historyLoading)return;
  if(el("prompt").value.trim()&&!confirm("Discard the unsent draft before switching conversations?"))return;
  el("prompt").value="";
  switching=true;el("prompt").disabled=true;el("send").disabled=true;el("switchStatus").textContent="Switching conversation…";
@@ -2082,7 +2103,7 @@ async function changeMemory(action,id,key,value){
 el("purgeSnapshots").addEventListener("click",async()=>{if(!valid||!confirm("Remove obsolete registry snapshots for all projects? Current data is retained."))return;try{const r=await post("/projects",JSON.stringify({action:"purge_snapshots"}));const data=await r.json();if(!r.ok||data.error)throw Error("Cleanup failed");el("memoryStatus").textContent="Obsolete snapshots removed.";}catch{el("memoryStatus").textContent="Snapshot cleanup failed.";}});
 el("saveMemory").addEventListener("click",()=>changeMemory("put_memory",memoryProject,el("memoryKey").value.trim(),el("memoryValue").value));
 async function projects(action="list",fields={}){
- if(!valid)return;
+ if(!valid||buildRun)return;
  try{
   const r=await post("/projects",JSON.stringify({action,...fields}));const data=await r.json();
   if(!r.ok||!Array.isArray(data.projects))throw Error("Project operation failed");
@@ -2110,7 +2131,7 @@ async function projects(action="list",fields={}){
 el("createProject").addEventListener("click",()=>{const name=el("projectName").value.trim();if(name)projects("create",{name});});
 projects();
 el("form").addEventListener("submit",async e=>{
- e.preventDefault();if(!valid||switching||!conversationGeneration||el("send").disabled)return;
+ e.preventDefault();if(!valid||buildRun||switching||!conversationGeneration||el("send").disabled)return;
  const prompt=el("prompt").value.trim();if(!prompt)return;
  controller=new AbortController();
  turn=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
