@@ -466,6 +466,7 @@ fn serve_local_chat_with_factory(
     let mut session = Some(session);
     let active = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, bool)>));
     let active_worker = active.clone();
+    let build_active = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, crate::agent::CancellationToken)>));
     let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String, bool)>(1);
     std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -477,6 +478,7 @@ fn serve_local_chat_with_factory(
                 let agent = agent.clone();
                 let epoch = epoch.clone();
                 let active = active.clone();
+                let build_active = build_active.clone();
                 let tx = tx.clone();
                 let token = token.clone();
                 let projects = projects.clone();
@@ -535,9 +537,45 @@ fn serve_local_chat_with_factory(
                         serde_json::json!({"accepted":accepted})
                     }
                     Ok(Some((route, body, _))) if route == "projects" => {
-                        match projects.lock() {
-                            Ok(mut store) => project_request(&mut store, &workdir, &body),
-                            Err(_) => serde_json::json!({"error":"Project registry unavailable"}),
+                        let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+                        let action = parsed.as_ref().and_then(|v| v.get("action")).and_then(serde_json::Value::as_str);
+                        let execution = parsed.as_ref().and_then(|v| v.get("execution_id")).and_then(serde_json::Value::as_str).unwrap_or("");
+                        if action == Some("plan_native_build_cancel") {
+                            let accepted = build_active.lock().is_ok_and(|slot| {
+                                slot.as_ref().is_some_and(|(id, token)| {
+                                    if id == execution { token.cancel(); true } else { false }
+                                })
+                            });
+                            serde_json::json!({"accepted":accepted})
+                        } else if action == Some("plan_native_build_dispatch") {
+                            let cancellation = crate::agent::CancellationToken::new();
+                            let admitted = active.lock().is_ok_and(|mut slot| {
+                                if slot.is_some() { return false; }
+                                let Ok(mut build) = build_active.lock() else { return false; };
+                                if build.is_some() { return false; }
+                                *slot = Some(("native-build".into(), false));
+                                *build = Some((execution.to_owned(), cancellation.clone()));
+                                true
+                            });
+                            if !admitted { serde_json::json!({"error":"Session busy"}) }
+                            else {
+                                let result = match projects.lock() {
+                                    Ok(mut store) => project_request(&mut store, &workdir, &body, &cancellation),
+                                    Err(_) => serde_json::json!({"error":"Project registry unavailable"}),
+                                };
+                                if let Ok(mut slot) = active.lock() {
+                                    if let Ok(mut build) = build_active.lock() {
+                                        *build = None;
+                                        *slot = None;
+                                    }
+                                }
+                                result
+                            }
+                        } else {
+                            match projects.try_lock() {
+                                Ok(mut store) => project_request(&mut store, &workdir, &body, &crate::agent::CancellationToken::new()),
+                                Err(_) => serde_json::json!({"error":"Project registry busy or unavailable"}),
+                            }
                         }
                     }
                     Ok(Some((route, _, _))) if route == "history" => {
@@ -1083,7 +1121,9 @@ fn native_build_dispatch(
     use serde_json::{Value, json};
     let field = |name: &str| request.get(name).and_then(Value::as_str).unwrap_or("");
     if request.get("confirm").and_then(Value::as_bool) != Some(true) {
-        return Err(std::io::Error::other("Explicit Build confirmation required"));
+        return Err(std::io::Error::other(
+            "Explicit Build confirmation required",
+        ));
     }
     let revision = request
         .get("revision")
@@ -1100,10 +1140,9 @@ fn native_build_dispatch(
         if !matches!(name, "read" | "ls" | "grep" | "find" | "write" | "edit") {
             return Err(std::io::Error::other("Build tool not allowed"));
         }
-        let args: std::collections::BTreeMap<String, Value> = serde_json::from_value(
-            call.get("arguments").cloned().unwrap_or(Value::Null),
-        )
-        .map_err(std::io::Error::other)?;
+        let args: std::collections::BTreeMap<String, Value> =
+            serde_json::from_value(call.get("arguments").cloned().unwrap_or(Value::Null))
+                .map_err(std::io::Error::other)?;
         // Explicit paths only; no absolute paths or dot-prefixed components.
         // Keep application metadata and Git internals out of mutation scope.
         if matches!(name, "write" | "edit") {
@@ -1133,7 +1172,9 @@ fn native_build_dispatch(
     // Never authorize writes in a workspace containing application state.
     let state = state_dir.canonicalize()?;
     if state.starts_with(workspace.root()) || workspace.root().starts_with(&state) {
-        return Err(std::io::Error::other("Application state overlaps workspace"));
+        return Err(std::io::Error::other(
+            "Application state overlaps workspace",
+        ));
     }
     let tools = [
         workspace.read_tool(),
@@ -1165,9 +1206,29 @@ fn native_build_dispatch(
             args,
             std::sync::Arc::new(|_| {}),
         );
-        let phase = if result.is_ok() { "succeeded" } else { "failed" };
+        let phase = if result.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        };
         plans.native_tool_evidence(&permit, sequence, name, phase)?;
-        outcomes.push(json!({"sequence":sequence,"tool":name,"status":phase}));
+        let output = match &result {
+            Ok(value) => value
+                .content
+                .iter()
+                .filter_map(crate::llm::ContentBlock::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(_) => "Tool failed; inspect workspace state before retrying".into(),
+        };
+        let mut end = output.len().min(8192);
+        while !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        outcomes.push(json!({
+            "sequence":sequence,"tool":name,"status":phase,
+            "output":&output[..end],"truncated":end < output.len(),
+        }));
         if result.is_err() || cancellation.is_cancelled() {
             return Ok(json!({"status":"stopped","completed":outcomes}));
         }
@@ -1181,6 +1242,7 @@ fn project_request(
     store: &mut crate::workspace_projects::ProjectStore,
     workdir: &std::path::Path,
     body: &str,
+    cancellation: &crate::agent::CancellationToken,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     let Ok(request) = serde_json::from_str::<Value>(body) else {
@@ -1208,7 +1270,7 @@ fn project_request(
                     store,
                     &plans,
                     &request,
-                    &crate::agent::CancellationToken::new(),
+                    cancellation,
                     &crate::config::agent_dir(),
                 ),
                 "plan_execution_list" => {
@@ -1969,11 +2031,27 @@ mod tests {
             "calls": [{"tool":"bash","arguments":{}}],
         });
         assert!(native_build_dispatch(&projects, &plans, &request, &token, &state).is_err());
+        for path in ["../outside.txt", ".git/config", "nested/.hidden", "C:escape"] {
+            request["calls"] = serde_json::json!([
+                {"tool":"write","arguments":{"path":path,"content":"blocked"}}
+            ]);
+            assert!(native_build_dispatch(&projects, &plans, &request, &token, &state).is_err());
+        }
         request["calls"] = serde_json::json!([
-            {"tool":"write","arguments":{"path":"output.txt","content":"hello"}}
+            {"tool":"write","arguments":{"path":"output.txt","content":"hello"}},
+            {"tool":"read","arguments":{"path":"output.txt"}}
         ]);
         let result = native_build_dispatch(&projects, &plans, &request, &token, &state).unwrap();
         assert_eq!(result["status"], "completed");
+        assert_eq!(result["completed"][1]["output"], "hello");
+        let events = state.join("plans/.native-build-claims/.v2");
+        for phase in ["started", "succeeded"] {
+            let path = events.join(format!("event-dispatch-one-0001-{phase}.json"));
+            let event: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(event["phase"], phase);
+            assert_eq!(event["tool"], "write");
+        }
         assert_eq!(
             std::fs::read_to_string(workdir.join("output.txt")).unwrap(),
             "hello"
@@ -1984,6 +2062,8 @@ mod tests {
         token.cancel();
         let result = native_build_dispatch(&projects, &plans, &request, &token, &state).unwrap();
         assert_eq!(result["status"], "cancelled");
+        assert!(events.join("event-dispatch-two-0001-cancelled.json").exists());
+        assert!(!events.join("event-dispatch-two-0001-started.json").exists());
         assert_eq!(
             std::fs::read_to_string(workdir.join("output.txt")).unwrap(),
             "hello"
