@@ -118,6 +118,82 @@ class NativeBrowser(unittest.TestCase):
                     proc.wait(timeout=10)
                 proc.stdout.close()
 
+    def test_native_lease_expiry_and_revocation(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            try:
+                for mode in ("expiry", "revoke"):
+                    with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="aicoder-lease-") as root:
+                        state = str(Path(root) / "state")
+                        Path(state).mkdir()
+                        env = {k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","LD_LIBRARY_PATH")}
+                        env.update(HOME=state, XDG_CONFIG_HOME=state, XDG_DATA_HOME=state,
+                                   XDG_CACHE_HOME=state, GOSHCODER_AGENT_DIR=state,
+                                   AICODER_NATIVE_FIXTURE_ROOT=state, AICODER_NATIVE_TEST_LEASE=mode)
+                        proc = subprocess.Popen([
+                            os.environ["AICODER_NATIVE_TEST_BINARY"],
+                            "workspace_mode::native_browser_fixture::serve_native_browser_fixture",
+                            "--exact", "--ignored", "--nocapture"
+                        ], env=env, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True)
+                        lines = queue.Queue()
+                        def read():
+                            for line in proc.stdout:
+                                lines.put(line)
+                            lines.put(None)
+                        threading.Thread(target=read, daemon=True).start()
+                        context = browser.new_context()
+                        try:
+                            while True:
+                                line = lines.get(timeout=30)
+                                self.assertIsNotNone(line, "Lease fixture exited before startup")
+                                match = re.search(r"http://127\.0\.0\.1:\d+/#(?:ab){32}", line)
+                                if match:
+                                    url = match.group()
+                                    break
+                            origin = url.split("/#")[0]
+                            context.route("**/*", lambda route: route.continue_()
+                                          if route.request.url.startswith(origin+"/")
+                                          or route.request.url == "about:blank" else route.abort())
+                            page = context.new_page()
+                            page.goto(url)
+                            expect(page.locator("#send")).to_be_enabled()
+                            def history(token):
+                                return page.evaluate("""async token => {
+                                    const r = await fetch('/history', {method:'POST',
+                                        headers:{'X-Aicoder-Token':token,'Content-Type':'text/plain;charset=UTF-8'},
+                                        body:'{}'});
+                                    return [r.status, await r.json()];
+                                }""", token)
+                            self.assertEqual(history("ab"*32)[0], 200)
+                            self.assertEqual(history("cd"*32)[0], 400)
+                            if mode == "revoke":
+                                proc.stdin.write("\n")
+                                proc.stdin.flush()
+                            deadline = time.monotonic() + 15
+                            while True:
+                                result = history("ab"*32)
+                                if result[0] == 400:
+                                    break
+                                self.assertLess(time.monotonic(), deadline, "Lease did not terminate")
+                                time.sleep(0.1)
+                            self.assertEqual(result[1], {"error":"Invalid or unauthorized request"})
+                            self.assertEqual(history("ab"*32)[0], 400)
+                            response = page.goto(origin+"/")
+                            self.assertEqual(response.status, 400)
+                            print("Native browser lease "+mode+" and repeat denial verified", flush=True)
+                        finally:
+                            context.close()
+                            proc.terminate()
+                            try: proc.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=10)
+                            proc.stdin.close()
+                            proc.stdout.close()
+            finally:
+                browser.close()
+
     def test_native_workspace(self):
         if os.environ.get("AICODER_REQUIRE_LOOPBACK_ONLY") == "1":
             # Probe both address families without contacting a real service.

@@ -661,6 +661,17 @@ fn serve_local_chat_with_ready(
     ));
     let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String, bool)>(1);
     let expires = ssh_forward_duration.map(|duration| std::time::Instant::now() + duration);
+    let revoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if ssh_forward_duration.is_some() {
+        let revoked = revoked.clone();
+        std::thread::spawn(move || {
+            let mut input = String::new();
+            // Any input or EOF permanently revokes this lease. No HTTP route
+            // can reset the flag or grant a new lease.
+            let _ = std::io::stdin().read_line(&mut input);
+            revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
     if let Some(duration) = ssh_forward_duration {
         println!(
             "SSH forwarding explicitly requested: authorization expires in {} minutes.",
@@ -672,7 +683,7 @@ fn serve_local_chat_with_ready(
         );
         println!("Use the same private localhost workspace URL on the client.");
         println!(
-            "Do not expose the HTTP port. Revoke SSH device access and close its tunnel; stop Aicoder to revoke the workspace token immediately."
+            "Do not expose the HTTP port. Press Enter in this host terminal to revoke this entire lease permanently."
         );
     }
     ready(port, &token)?;
@@ -693,6 +704,7 @@ fn serve_local_chat_with_ready(
                 let token = token.clone();
                 let projects = projects.clone();
                 let workdir = workdir.clone();
+                let revoked = revoked.clone();
                 workers.push(std::thread::spawn(move || {
                 if socket.set_read_timeout(Some(Duration::from_secs(5))).is_err()
                     || socket.set_write_timeout(Some(Duration::from_secs(5))).is_err() { return; }
@@ -709,7 +721,7 @@ fn serve_local_chat_with_ready(
                         if header.len() >= 8192 { return Ok(None); }
                     }
                     let Ok(header) = std::str::from_utf8(&header) else { return Ok(None) };
-                    if !workspace_lease_allows(expires, std::time::Instant::now()) { return Ok(None); }
+                    if revoked.load(std::sync::atomic::Ordering::SeqCst) || !workspace_lease_allows(expires, std::time::Instant::now()) { return Ok(None); }
                     if page_request_allowed(header, port) {
                         let page = LIVE_CHAT_PAGE;
                         write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nConnection: close\r\n\r\n{}", page.len(), page)?;
@@ -724,7 +736,7 @@ fn serve_local_chat_with_ready(
                         reader.read_exact(chunk)?;
                     }
                     let Ok(body) = String::from_utf8(body) else { return Ok(None) };
-                    if !workspace_lease_allows(expires, std::time::Instant::now()) { return Ok(None); }
+                    if revoked.load(std::sync::atomic::Ordering::SeqCst) || !workspace_lease_allows(expires, std::time::Instant::now()) { return Ok(None); }
                     if route == "history" || route == "projects" || route == "switch" { return Ok(Some((route.into(), body, String::new()))); }
                     let Some((turn, prompt)) = body.split_once('\n') else { return Ok(None) };
                     if turn.len() != 32 || !turn.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(None); }
@@ -4603,7 +4615,19 @@ mod native_browser_fixture {
             WorkspaceMode::Chat,
         )
         .expect("fixture session");
-        serve_local_chat_with_factory(session, "ab".repeat(32), None, fixture_session)
-            .expect("fixture server");
+        let lease = match std::env::var("AICODER_NATIVE_TEST_LEASE").as_deref() {
+            Ok("expiry") => Some(std::time::Duration::from_secs(8)),
+            Ok("revoke") => Some(std::time::Duration::from_secs(60)),
+            _ => None,
+        };
+        serve_local_chat_with_ready(
+            session,
+            "ab".repeat(32),
+            None,
+            fixture_session,
+            lease,
+            |_, _| Ok(()),
+        )
+        .expect("fixture server");
     }
 }
