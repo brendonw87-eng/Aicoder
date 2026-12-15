@@ -149,3 +149,17 @@ and SSH account. Revocation blocks new admissions, not previously admitted
 operations. SSH server configuration, physical iPhone testing and individual
 device browser acceptance are separate requirements. The workspace continues
 to reject metered model authentication.
+
+
+## Experimental Sign in with ChatGPT integration
+
+Aicoder is implementing the official open-source public-client protocol:
+https://developers.openai.com/siwc/token-sharing-open-source/sign-in .
+The first stage constructs dynamic registration and reauthorization requests,
+binds callbacks to their exact IPv4 loopback URI, verifies state, preserves
+the issued client ID and checks the plan-usage scope. This is not yet a
+usable sign-in: host identity persistence, callback transport, token exchange,
+JWKS signature and identity validation, protected account storage, refresh,
+and allowance-only model admission remain mandatory before activation.
+No purchased-credit permission, API-key fallback or inference is enabled by
+this stage.

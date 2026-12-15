@@ -2148,3 +2148,237 @@ mod tests {
         assert!(transport.requests().is_empty());
     }
 }
+
+/// First-stage public-client protocol for Sign in with ChatGPT.
+/// This module deliberately does not activate credentials or model execution.
+pub mod chatgpt_registration {
+    use super::{PkcePair, generate_pkce, random_state};
+    use std::collections::BTreeMap;
+    use url::Url;
+
+    pub const AUTHORIZE: &str = "https://auth.openai.com/api/accounts/authorize";
+    pub const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
+    pub const RESOURCE: &str = "https://api.openai.com/v1";
+    pub const SCOPES: &str =
+        "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+
+    // No Debug implementation: an attempt contains secret PKCE and state material.
+    pub struct RegistrationAttempt {
+        redirect: String,
+        host_id: String,
+        client_id: Option<String>,
+        state: String,
+        nonce: String,
+        pkce: PkcePair,
+    }
+
+    // An exchanged code is not an authenticated account.
+    pub struct PendingExchange {
+        pub issued_client_id: String,
+        pub form: BTreeMap<String, String>,
+        pub expected_nonce: String,
+    }
+
+    impl RegistrationAttempt {
+        pub fn new(
+            host_id: &str,
+            port: u16,
+            client_id: Option<&str>,
+        ) -> Result<Self, &'static str> {
+            let host_uuid = host_id
+                .strip_prefix("urn:uuid:")
+                .and_then(|value| uuid::Uuid::parse_str(value).ok());
+            if port == 0 || host_uuid.is_none_or(|value| value.is_nil()) {
+                return Err("Invalid host identity or callback port");
+            }
+            if client_id.is_some_and(|value| !valid_client(value)) {
+                return Err("Invalid issued client identity");
+            }
+            Ok(Self {
+                redirect: format!("http://127.0.0.1:{port}/auth/callback"),
+                host_id: host_id.to_owned(),
+                client_id: client_id.map(str::to_owned),
+                state: random_state(),
+                nonce: random_state(),
+                pkce: generate_pkce(),
+            })
+        }
+
+        pub fn authorization_url(&self) -> Url {
+            let mut url = Url::parse(AUTHORIZE).expect("constant authorization URL");
+            {
+                let mut query = url.query_pairs_mut();
+                query
+                    .append_pair(
+                        "client_id",
+                        self.client_id.as_deref().unwrap_or("dynamic_agent_client"),
+                    )
+                    .append_pair("ext_agent_host_id", &self.host_id)
+                    .append_pair("response_type", "code")
+                    .append_pair("redirect_uri", &self.redirect)
+                    .append_pair("scope", SCOPES)
+                    .append_pair("resource", RESOURCE)
+                    .append_pair("state", &self.state)
+                    .append_pair("nonce", &self.nonce)
+                    .append_pair("code_challenge_method", "S256")
+                    .append_pair("code_challenge", self.pkce.challenge());
+                if self.client_id.is_none() {
+                    query.append_pair("agent_name_hint", "Aicoder");
+                }
+            }
+            url
+        }
+
+        /// Consume an attempt exactly once; validate callback origin and state
+        /// before accepting its issued identity or authorization code.
+        pub fn accept(self, callback: &Url) -> Result<PendingExchange, &'static str> {
+            let mut target = callback.clone();
+            target.set_query(None);
+            if target.as_str() != self.redirect || callback.fragment().is_some() {
+                return Err("Unexpected callback URI");
+            }
+            let mut fields = BTreeMap::new();
+            for (key, value) in callback.query_pairs() {
+                if fields
+                    .insert(key.into_owned(), value.into_owned())
+                    .is_some()
+                {
+                    return Err("Duplicate callback parameter");
+                }
+            }
+            if fields.get("state") != Some(&self.state) {
+                return Err("Invalid authorization state");
+            }
+            if fields.contains_key("error") {
+                return Err("Authorization denied");
+            }
+            let issued = match (self.client_id, fields.get("client_id")) {
+                (Some(saved), Some(returned)) if saved != *returned => {
+                    return Err("Changed issued client identity");
+                }
+                (Some(saved), _) => saved,
+                (None, Some(returned)) if valid_client(returned) => returned.clone(),
+                _ => return Err("Missing issued client identity"),
+            };
+            let code = fields
+                .remove("code")
+                .filter(|value| !value.is_empty() && value.len() <= 8192)
+                .ok_or("Missing authorization code")?;
+            Ok(PendingExchange {
+                issued_client_id: issued.clone(),
+                form: BTreeMap::from([
+                    ("grant_type".into(), "authorization_code".into()),
+                    ("client_id".into(), issued),
+                    ("code".into(), code),
+                    ("code_verifier".into(), self.pkce.verifier().to_owned()),
+                    ("redirect_uri".into(), self.redirect),
+                    ("resource".into(), RESOURCE.into()),
+                ]),
+                expected_nonce: self.nonce,
+            })
+        }
+    }
+
+    fn valid_client(value: &str) -> bool {
+        value.starts_with("oaiapp_")
+            && value.len() > 7
+            && value.len() <= 256
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    }
+
+    /// Check the token response's grants, never the callback's scope hint.
+    pub fn has_plan_permission(granted: &str) -> bool {
+        let scopes: std::collections::BTreeSet<_> = granted.split_ascii_whitespace().collect();
+        [
+            "openid",
+            "offline_access",
+            "resource.invoke",
+            "chatgpt.tokens.use.direct",
+        ]
+        .iter()
+        .all(|scope| scopes.contains(scope))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const HOST: &str = "urn:uuid:12345678-1234-4234-8234-123456789abc";
+
+        fn callback(attempt: &RegistrationAttempt, client: Option<&str>) -> Url {
+            let mut url = Url::parse(&attempt.redirect).unwrap();
+            url.query_pairs_mut()
+                .append_pair("state", &attempt.state)
+                .append_pair("code", "fixture-code");
+            if let Some(client) = client {
+                url.query_pairs_mut().append_pair("client_id", client);
+            }
+            url
+        }
+
+        #[test]
+        fn registration_and_exchange_use_issued_identity_and_exact_redirect() {
+            let attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            let url = attempt.authorization_url();
+            let fields: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(fields["client_id"], "dynamic_agent_client");
+            assert_eq!(fields["agent_name_hint"], "Aicoder");
+            assert_eq!(fields["scope"], SCOPES);
+            assert_eq!(fields["ext_agent_host_id"], HOST);
+            assert_eq!(fields["resource"], RESOURCE);
+            assert_eq!(fields["code_challenge_method"], "S256");
+            assert!(!url.as_str().contains("credit"));
+            let response = callback(&attempt, Some("oaiapp_fixture"));
+            let exchange = attempt.accept(&response).unwrap();
+            assert_eq!(exchange.issued_client_id, "oaiapp_fixture");
+            assert_eq!(exchange.form["client_id"], "oaiapp_fixture");
+            assert_eq!(exchange.form["redirect_uri"], fields["redirect_uri"]);
+            assert_eq!(exchange.expected_nonce, fields["nonce"]);
+            assert!(!exchange.form.contains_key("client_secret"));
+        }
+
+        #[test]
+        fn rejects_wrong_state_duplicate_callback_and_identity_replacement() {
+            let attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            let mut response = callback(&attempt, Some("oaiapp_fixture"));
+            response.query_pairs_mut().append_pair("state", "forged");
+            assert!(attempt.accept(&response).is_err());
+            let attempt = RegistrationAttempt::new(HOST, 12345, Some("oaiapp_original")).unwrap();
+            let response = callback(&attempt, Some("oaiapp_other"));
+            assert!(attempt.accept(&response).is_err());
+            let attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            let response = callback(&attempt, Some("dynamic_agent_client"));
+            assert!(attempt.accept(&response).is_err());
+            let attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            let mut response = callback(&attempt, Some("oaiapp_fixture"));
+            response.set_path("/other");
+            assert!(attempt.accept(&response).is_err());
+        }
+
+        #[test]
+        fn returning_client_and_scope_checks_fail_closed() {
+            let attempt = RegistrationAttempt::new(HOST, 12345, Some("oaiapp_original")).unwrap();
+            assert!(
+                !attempt
+                    .authorization_url()
+                    .as_str()
+                    .contains("agent_name_hint")
+            );
+            let response = callback(&attempt, None);
+            assert_eq!(
+                attempt.accept(&response).unwrap().issued_client_id,
+                "oaiapp_original"
+            );
+            assert!(has_plan_permission(SCOPES));
+            assert!(!has_plan_permission(
+                "openid offline_access resource.invoke"
+            ));
+            assert!(!has_plan_permission(
+                "openid offline_access resource.invoke chatgpt.tokens.use.direct.fake"
+            ));
+            assert!(RegistrationAttempt::new("invalid", 12345, None).is_err());
+        }
+    }
+}
