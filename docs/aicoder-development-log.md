@@ -85,3 +85,20 @@ Source: explicit owner selections following the Aicoder project status review on
 - Require pre-commit verification: format/check, compile, strict Clippy and relevant regression tests in a suitable development environment before implementation commits. GitHub CI remains independent verification, not a replacement. If the environment cannot perform required checks, report the blocker and use an authorized capable environment; do not claim verification or silently waive the gate. Documentation-only changes require appropriate document/diff checks rather than recompiling unchanged source.
 - Mandatory real-provider acceptance for the first usable release: demonstrate legitimate authorized subscription-backed operation and intended multi-model workflows with actual providers, preserving explicit billing authorization, no paid calls without approval and no silent metered fallback. Mock-provider tests alone cannot satisfy release acceptance.
 - Preserve main, draft PR #1, Windows/Linux acceptance, single-session architecture and all existing security/billing safeguards. Continue autonomously within this revised scope; no routine approval stops.
+
+# Aicoder — owner-confirmed product scope
+
+Confirmed 2026-12-15 AEST. Aicoder is the product name; upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCoder) is its open-source foundation. Preserve upstream attribution and reuse compatible native functionality rather than recreating it.
+
+## Three core objectives
+
+1. ChatGPT-style graphical interface: conversational streaming, project and history navigation, model selection and access to existing coding functionality.
+2. Dedicated long-term project memory: durable project goals, architecture, decisions, progress and relevant context retrieval across conversations and restarts, with inspectable and correctable memory.
+3. Multi-model conversational planning: independent model opinions, bounded collaborative refinement and consolidated plans through the graphical workspace.
+
+## Delivery priorities
+
+Complete Council graphical conversational integration, then project memory and interface completion, then compatible upstream agent/provider integration and first usable release. Retain useful Build/Audit and validator work, but avoid speculative hardening or expansion unrelated to the three objectives. Fix confirmed defects and genuine security risks. Existing security, billing, single-session, Windows/Linux, secure opt-in remote/iPhone and real authorized provider acceptance requirements remain in force. No paid inference, silent metered fallback, unrestricted shell/external agents in restricted modes, production main changes or autonomous merge. Mandatory pre-commit formatting, compilation, strict Clippy and relevant regression verification; independent CI afterwards.
+
+## Current verified checkpoint
+Council formatting and exhaustive-match correction published at 885583cf0a4bd4599773358559b202c30a9c061a, exact validated tree cc80b257b6638f34ede2da55081d315d60702b6b. Separate validator workflow 49462211926/job 152261804739 passed isolated offline Linux formatting, compilation, strict Clippy, 1360 Rust tests (0 failures, 4 ignored), browser unit tests and final tree verification. Independent push CI 49463441061/49463441049/49463441167 and PR CI 49463447348/49463447249/49463447275 pending at checkpoint. Council graphical integration remains next; do not claim complete or real-provider acceptance. Main preserved. Validator handles existing Rust source replacements only; extend narrowly if needed for actual feature work. Scope supersedes conflicting older sequencing; no security/billing gate removed.
