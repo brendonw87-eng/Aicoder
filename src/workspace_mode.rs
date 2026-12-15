@@ -2050,7 +2050,6 @@ el("exportHandover").onclick=async()=>{
  }catch{if(epoch===planEpoch)el("planStatus").textContent="Handover refused: select the current approved revision.";}
 };
 let activeProject=null,activeSession=null,switching=false;
-void restoreHistory();
 async function switchSession(project,session=null,mode=session?undefined:"chat"){
  if(!valid||!project||controller||buildRun||switching||historyLoading)return;
  if(el("prompt").value.trim()&&!confirm("Discard the unsent draft before switching conversations?"))return;
@@ -2074,10 +2073,12 @@ el("newConversation").addEventListener("click",()=>switchSession(memoryProject))
 el("newPlanConversation").addEventListener("click",()=>switchSession(memoryProject,null,"plan"));
 el("refreshContext").addEventListener("click",()=>{if(activeProject&&activeSession&&memoryProject===activeProject)switchSession(activeProject,activeSession);});
 async function loadMemories(id){
- const epoch=++memoryEpoch;memoryProject=id||null;void loadPlans(memoryProject);
+ const epoch=++memoryEpoch;memoryProject=id||null;
  el("memoryPanel").hidden=!id;el("memoryList").replaceChildren();el("memoryKey").value="";el("memoryValue").value="";
- if(!id)return;
+ if(!id){await loadPlans(null);return;}
  el("memoryStatus").textContent="Loading…";
+ await loadPlans(id);
+ if(epoch!==memoryEpoch)return;
  try{
   const r=await post("/projects",JSON.stringify({action:"get_memory",id}));const data=await r.json();
   if(epoch!==memoryEpoch)return;
@@ -2130,7 +2131,8 @@ async function projects(action="list",fields={}){
  }catch{el("projectStatus").textContent="Project operation failed";}
 }
 el("createProject").addEventListener("click",()=>{const name=el("projectName").value.trim();if(name)projects("create",{name});});
-projects();
+async function initializeWorkspace(){await restoreHistory();await projects();}
+void initializeWorkspace();
 el("form").addEventListener("submit",async e=>{
  e.preventDefault();if(!valid||buildRun||switching||!conversationGeneration||el("send").disabled)return;
  const prompt=el("prompt").value.trim();if(!prompt)return;

@@ -87,6 +87,7 @@ class NativeBrowser(unittest.TestCase):
                         expect(page.locator("#messages")).to_contain_text("Native question")
                         expect(page.locator("#messages")).to_contain_text("Native fixture answer")
                         expect(page.locator("#planList")).to_contain_text("Native plan")
+                        expect(page.locator("#memoryStatus")).to_have_text("Loaded")
                         page.locator("#newPlanConversation").click()
                         expect(page.locator("#switchStatus")).to_contain_text("(plan)")
                         page.locator("#prompt").fill("Inspect the project")
