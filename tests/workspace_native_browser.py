@@ -1,5 +1,9 @@
 """Run Chromium against the real Rust HTTP server in an isolated test process."""
 import os
+import json
+import time
+import urllib.request
+from pathlib import Path
 import queue
 import re
 import socket
@@ -23,7 +27,9 @@ class NativeBrowser(unittest.TestCase):
             print("Verified loopback-only network namespace; external IPv4/IPv6 probes blocked", flush=True)
         with tempfile.TemporaryDirectory(prefix="aicoder-native-") as root:
             env = {k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","LD_LIBRARY_PATH")}
-            env.update(HOME=root, XDG_CONFIG_HOME=root, XDG_DATA_HOME=root, XDG_CACHE_HOME=root, GOSHCODER_AGENT_DIR=root, AICODER_NATIVE_FIXTURE_ROOT=root)
+            state = str(Path(root) / "state")
+            Path(state).mkdir()
+            env.update(HOME=state, XDG_CONFIG_HOME=state, XDG_DATA_HOME=state, XDG_CACHE_HOME=state, GOSHCODER_AGENT_DIR=state, AICODER_NATIVE_FIXTURE_ROOT=state)
             binary = os.environ["AICODER_NATIVE_TEST_BINARY"]
             proc = subprocess.Popen([binary, "workspace_mode::native_browser_fixture::serve_native_browser_fixture", "--exact", "--ignored", "--nocapture"], env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             lines = queue.Queue()
@@ -98,7 +104,65 @@ class NativeBrowser(unittest.TestCase):
                         page.locator("#prompt").fill("Resume inspection")
                         page.locator("#send").click()
                         expect(page.locator("#messages article").last).to_have_text("Aicoder: Native plan answer")
+                        expect(page.locator("#send")).to_be_enabled()
                         self.assertEqual(errors,[])
+                        def post(payload):
+                            req = urllib.request.Request(
+                                origin + "/projects", data=json.dumps(payload).encode(),
+                                headers={"Origin": origin, "X-Aicoder-Token": "ab"*32,
+                                         "Content-Type": "text/plain;charset=UTF-8"},
+                                method="POST")
+                            with urllib.request.urlopen(req, timeout=15) as response:
+                                return json.load(response)
+
+                        # Use the actual persisted project and plan identities,
+                        # not a mock API or an operator-reported execution.
+                        registry = sorted((Path(state) / "workspace-projects").glob("registry-*.json"))
+                        self.assertTrue(registry)
+                        projects = json.loads(registry[-1].read_text())["projects"]
+                        project = next(iter(projects))
+                        plans = post({"action":"plan_list", "id":project})["plans"]
+                        plan = next(x for x in plans if x["title"] == "Native plan")
+                        approved = post({"action":"plan_approve", "id":project,
+                                         "plan_id":plan["id"], "revision":plan["revision"]})["plan"]
+                        batch = {"action":"plan_native_build_dispatch", "id":project,
+                                 "plan_id":plan["id"], "revision":approved["revision"],
+                                 "execution_id":"http-write-fixture", "confirm":True,
+                                 "calls":[{"tool":"write","arguments":{"path":"output.txt","content":"hello"}},
+                                          {"tool":"edit","arguments":{"path":"output.txt","edits":[{"oldText":"hello","newText":"world"}]}},
+                                          {"tool":"read","arguments":{"path":"output.txt"}}]}
+                        result = post(batch)
+                        self.assertEqual(result["status"], "completed")
+                        self.assertEqual(result["completed"][2]["output"], "world")
+                        self.assertEqual((Path(root)/"workspace"/"output.txt").read_text(), "world")
+                        self.assertIn("error", post(batch))
+                        batch["execution_id"] = "http-cancel-fixture"
+                        batch["calls"] = [{"tool":"write","arguments":{"path":"output.txt","content":"unexpected"}}]
+                        responses = queue.Queue()
+                        def run_batch():
+                            try:
+                                responses.put(post(batch))
+                            except Exception as exc:
+                                responses.put(exc)
+                        worker = threading.Thread(target=run_batch, daemon=True)
+                        worker.start()
+                        claim = Path(state)/"workspace-plans"/".native-build-claims"/".v2"/"claim-http-cancel-fixture"
+                        deadline = time.monotonic() + 5
+                        while not claim.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue(claim.exists(), "Build did not reach cancellation rendezvous")
+                        cancel = {"action":"plan_native_build_cancel","execution_id":"wrong-id"}
+                        self.assertFalse(post(cancel)["accepted"])
+                        self.assertIn("error", post(dict(batch, execution_id="other-batch")))
+                        cancel["execution_id"] = "http-cancel-fixture"
+                        self.assertTrue(post(cancel)["accepted"])
+                        worker.join(timeout=15)
+                        result = responses.get(timeout=1)
+                        self.assertIsInstance(result, dict)
+                        self.assertEqual(result["status"], "cancelled")
+                        self.assertFalse(post(cancel)["accepted"])
+                        self.assertEqual((Path(root)/"workspace"/"output.txt").read_text(), "world")
+                        print("Native HTTP Build write/edit/read, replay, busy gate and cancellation verified", flush=True)
                     finally:
                         browser.close()
             finally:

@@ -466,7 +466,9 @@ fn serve_local_chat_with_factory(
     let mut session = Some(session);
     let active = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, bool)>));
     let active_worker = active.clone();
-    let build_active = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, crate::agent::CancellationToken)>));
+    let build_active = std::sync::Arc::new(std::sync::Mutex::new(
+        None::<(String, crate::agent::CancellationToken)>,
+    ));
     let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String, bool)>(1);
     std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -1148,7 +1150,9 @@ fn native_build_dispatch(
         if matches!(name, "write" | "edit") {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
             if path.is_empty()
-                || path.split(['/', '\\']).any(|part| part.starts_with('.'))
+                || path.split(['/', '\\']).any(|part| {
+                    part.starts_with('.') || part.ends_with([' ', '.']) || part.contains('~')
+                })
                 || std::path::Path::new(path).is_absolute()
                 || path.contains(':')
             {
@@ -1184,10 +1188,26 @@ fn native_build_dispatch(
         workspace.write_tool(),
         workspace.edit_tool(),
     ];
+    // Deterministic cancellation rendezvous only in the isolated test binary.
+    #[cfg(test)]
+    if std::env::var_os("AICODER_NATIVE_FIXTURE_ROOT").is_some()
+        && permit.execution_id() == "http-cancel-fixture"
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cancellation.is_cancelled() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !cancellation.is_cancelled() {
+            return Err(std::io::Error::other("Fixture cancellation timed out"));
+        }
+    }
     let mut outcomes = Vec::new();
     for (index, (name, mut args)) in validated.into_iter().enumerate() {
         let sequence = index + 1;
         permit.validate(projects, plans)?;
+        if permit.workdir().canonicalize()? != workspace.root() {
+            return Err(std::io::Error::other("Workspace identity changed"));
+        }
         if cancellation.is_cancelled() {
             plans.native_tool_evidence(&permit, sequence, name, "cancelled")?;
             return Ok(json!({"status":"cancelled","completed":outcomes}));
@@ -2031,7 +2051,12 @@ mod tests {
             "calls": [{"tool":"bash","arguments":{}}],
         });
         assert!(native_build_dispatch(&projects, &plans, &request, &token, &state).is_err());
-        for path in ["../outside.txt", ".git/config", "nested/.hidden", "C:escape"] {
+        for path in [
+            "../outside.txt",
+            ".git/config",
+            "nested/.hidden",
+            "C:escape",
+        ] {
             request["calls"] = serde_json::json!([
                 {"tool":"write","arguments":{"path":path,"content":"blocked"}}
             ]);
@@ -2062,7 +2087,11 @@ mod tests {
         token.cancel();
         let result = native_build_dispatch(&projects, &plans, &request, &token, &state).unwrap();
         assert_eq!(result["status"], "cancelled");
-        assert!(events.join("event-dispatch-two-0001-cancelled.json").exists());
+        assert!(
+            events
+                .join("event-dispatch-two-0001-cancelled.json")
+                .exists()
+        );
         assert!(!events.join("event-dispatch-two-0001-started.json").exists());
         assert_eq!(
             std::fs::read_to_string(workdir.join("output.txt")).unwrap(),
@@ -2251,9 +2280,11 @@ mod native_browser_fixture {
             .provider("openai")
             .and_then(|p| p.models().last().map(|m| m.id.clone()))
             .expect("fixture model");
+        let workdir = root.parent().unwrap().join("workspace");
+        std::fs::create_dir_all(&workdir).unwrap();
         let session = fixture_session(
             &catalog,
-            root,
+            workdir,
             &format!("openai/{model}"),
             None,
             None,
