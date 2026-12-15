@@ -26,7 +26,7 @@ Run cargo fmt --all -- --check, cargo clippy --workspace --all-targets --all-fea
 
 ## Current state
 
-Phase 0 static review complete. Baseline CI on this fork had no recorded runs. Phase 1 is in progress; this document is not evidence of implemented UI or successful builds.
+Historical Phase 0 baseline review complete. Subsequent Chat, Plan, governed Build and initial Audit milestones have mock-provider and CI evidence documented in CURRENT_STATE.md. The current gate is dedicated Audit budget and billing regression verification; Council follows. This normative roadmap is not a substitute for commit-specific acceptance evidence.
 
 ## Owner scope amendment — 2026-12-15
 Windows and Linux are required acceptance platforms. macOS compatibility and runner allocation are no longer required; do not claim macOS verification. Preserve inherited code, CLI behavior, production release controls and all security/reliability requirements. Continue autonomously through agreed milestones, reporting evidence and requesting attention only for necessary decisions or access.
