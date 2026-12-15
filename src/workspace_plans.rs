@@ -422,9 +422,148 @@ impl PlanStore {
     }
 }
 
+/// Native authorization is separate from operator-reported execution records.
+/// The permit is intentionally not serializable or cloneable. The durable claim
+/// is never removed or reused, including after a crash.
+#[derive(Debug)]
+pub struct NativeBuildPermit {
+    project: String,
+    plan_id: String,
+    approved_revision: u64,
+    execution_id: String,
+    workdir: PathBuf,
+}
+
+impl NativeBuildPermit {
+    pub fn execution_id(&self) -> &str {
+        &self.execution_id
+    }
+
+    /// Check again at each future dispatch boundary while holding the project
+    /// registry lock. This is authorization, not a filesystem sandbox.
+    pub fn validate(
+        &self,
+        projects: &crate::workspace_projects::ProjectStore,
+        plans: &PlanStore,
+    ) -> io::Result<()> {
+        let (workdir, _) = projects.session_context(&self.project, None)?;
+        let plan = plans.load(&self.project, &self.plan_id)?;
+        if workdir != self.workdir
+            || plan.revision != self.approved_revision
+            || plan.approval != Approval::Approved
+        {
+            return Err(invalid("Native Build authorization is stale"));
+        }
+        Ok(())
+    }
+}
+
+impl PlanStore {
+    /// Explicit native authorization only; ordinary approval and external
+    /// execution records cannot produce this permit. Caller must serialize
+    /// project and plan mutations using the registry lock.
+    pub fn claim_native_build(
+        &self,
+        projects: &crate::workspace_projects::ProjectStore,
+        project: &str,
+        plan_id: &str,
+        approved_revision: u64,
+        execution_id: &str,
+    ) -> io::Result<NativeBuildPermit> {
+        if !safe_id(execution_id) {
+            return Err(invalid("Invalid native execution identity"));
+        }
+        let (workdir, _) = projects.session_context(project, None)?;
+        let permit = NativeBuildPermit {
+            project: project.into(),
+            plan_id: plan_id.into(),
+            approved_revision,
+            execution_id: execution_id.into(),
+            workdir,
+        };
+        permit.validate(projects, self)?;
+        // Global identity namespace, not per plan: the same execution cannot
+        // be claimed under a different project or revision.
+        let dir = self.root.join(".native-build-claims");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(execution_id.to_ascii_lowercase());
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        let evidence = serde_json::json!({
+            "project": project,
+            "plan_id": plan_id,
+            "approved_revision": approved_revision,
+            "execution_id": execution_id,
+            "workdir": permit.workdir,
+        });
+        file.write_all(&serde_json::to_vec(&evidence).map_err(io::Error::other)?)?;
+        file.sync_all()?;
+        // Fail closed if approval changed during claim. Never erase a claim.
+        permit.validate(projects, self)?;
+        Ok(permit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_build_claim_is_scoped_single_use_and_revocable() {
+        let root = std::env::temp_dir().join(format!("aicoder-claim-{}", uuid::Uuid::new_v4()));
+        let mut projects =
+            crate::workspace_projects::ProjectStore::open(&root.join("registry")).unwrap();
+        let project = projects.create("A", &root).unwrap();
+        let other = projects.create("B", &root).unwrap();
+        let plans = PlanStore::open(&root.join("plans")).unwrap();
+        let plan = plans.create(&project, "Build", "Design").unwrap();
+        assert!(
+            plans
+                .claim_native_build(&projects, &project, &plan.id, 1, "run-one")
+                .is_err()
+        );
+        plans
+            .decide(&project, &plan.id, 1, Approval::Approved)
+            .unwrap();
+        assert!(
+            plans
+                .claim_native_build(&projects, &other, &plan.id, 2, "run-one")
+                .is_err()
+        );
+        let permit = plans
+            .claim_native_build(&projects, &project, &plan.id, 2, "run-one")
+            .unwrap();
+        assert_eq!(permit.execution_id(), "run-one");
+        permit.validate(&projects, &plans).unwrap();
+        let reopened = PlanStore::open(&root.join("plans")).unwrap();
+        assert!(
+            reopened
+                .claim_native_build(&projects, &project, &plan.id, 2, "RUN-ONE")
+                .is_err()
+        );
+        plans
+            .revise(&project, &plan.id, 2, "Changed".into(), "".into(), vec![])
+            .unwrap();
+        assert!(permit.validate(&projects, &plans).is_err());
+        assert!(
+            plans
+                .claim_native_build(&projects, &project, &plan.id, 2, "run-two")
+                .is_err()
+        );
+        plans
+            .decide(&project, &plan.id, 3, Approval::Approved)
+            .unwrap();
+        let second = plans
+            .claim_native_build(&projects, &project, &plan.id, 4, "run-two")
+            .unwrap();
+        projects.delete(&project).unwrap();
+        assert!(second.validate(&projects, &plans).is_err());
+        drop(projects);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn execution_requires_current_approval_and_evidence() {
         let root = std::env::temp_dir().join(format!("aicoder-run-{}", uuid::Uuid::new_v4()));
