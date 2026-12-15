@@ -8,7 +8,7 @@ The canonical milestone specification remains [docs/aicoder-workspace-roadmap.md
 6. Independent Council.
 7. Governed Build and Audit.
 8. Opt-in provider rotation and explicit billing/context handover.
-9. Windows packaging and end-to-end verification; remote access deferred.
+9. Windows/Linux packaging, secure opt-in remote/iPhone access and real-provider end-to-end release acceptance.
 Acceptance status must be updated from implementation and tests, not inferred from ordering. Current verification gate: Linux/Windows comprehensive CI, hermeticity and release archives; see CURRENT_STATE.md. macOS compatibility is no longer required by owner direction (2026-12-15). Retain security requirements. Resume agreed roadmap after verification; advance independent safe work where blocked.
 
 ## Acceptance gap review — 2026-12-15
@@ -16,3 +16,11 @@ Current evidence is recorded in CURRENT_STATE.md; initial summaries are supersed
 
 
 2026-12-15: bc5c52c Audit functional acceptance passed in all eight platform suites (10356 passes, zero failures, 32 ignored; jobs 152241387627/152241388263/152241437160/152241437373); both native and Chromium workflows passed. Push archive job 152241387944 failed aws-lc undefined symbols while PR archive 152241436667 passed checksum installation and tamper rejection; root cause unresolved. Added authenticated council_run/council_cancel with shared session exclusion, action-specific cancellation namespace, explicit confirmation and 2–4 distinct model identities, all-member OAuth subscription preflight, independent tool-free direct requests, 2048 requested tokens and 8192 output bytes per reviewer, bounded sequential dispatch and individual result/failure records. Added mock tests for isolation, all-member preflight, output bounds, forbidden tools, cancellation and API-key denial. New code not yet compiled or tested; GUI, persistence and consolidation remain pending. No paid calls/main changes.
+
+## Owner project-review decisions — 2026-12-15 AEST
+Source: explicit owner selections following the Aicoder project status review on 2026-12-15. These supersede conflicting earlier scope/sequence statements, not existing security controls.
+- Continue the current agreed milestone sequence, starting with Council verification and completion; do not elevate provider integration ahead of it. Real provider feasibility remains a tracked risk and mandatory release gate.
+- Include secure remote/iPhone access in the first usable release. Retain loopback-only default and existing local HTTP protection. Remote access must be separately secured and opt-in before exposure; no unrestricted public listener, weakened authentication or permission bypass. The transport/access mechanism is not yet selected.
+- Require pre-commit verification: format/check, compile, strict Clippy and relevant regression tests in a suitable development environment before implementation commits. GitHub CI remains independent verification, not a replacement. If the environment cannot perform required checks, report the blocker and use an authorized capable environment; do not claim verification or silently waive the gate. Documentation-only changes require appropriate document/diff checks rather than recompiling unchanged source.
+- Mandatory real-provider acceptance for the first usable release: demonstrate legitimate authorized subscription-backed operation and intended multi-model workflows with actual providers, preserving explicit billing authorization, no paid calls without approval and no silent metered fallback. Mock-provider tests alone cannot satisfy release acceptance.
+- Preserve main, draft PR #1, Windows/Linux acceptance, single-session architecture and all existing security/billing safeguards. Continue autonomously within this revised scope; no routine approval stops.
