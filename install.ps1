@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Installs GoshCoder on Windows.
+    Installs Aicoder on Windows.
 
 .DESCRIPTION
     Downloads the latest published release for this machine's architecture and
@@ -24,7 +24,7 @@
     Do not add the install directory to the user PATH.
 
 .EXAMPLE
-    irm https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.ps1 | iex
+    irm https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.ps1 | iex
 
 .EXAMPLE
     .\install.ps1 -FromSource -InstallDir C:\tools\bin
@@ -40,7 +40,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$Repo   = 'goshitsarch-eng/goshcoder'
+$Repo   = 'brendonw87-eng/Aicoder'
 $Binary = 'goshcoder'
 
 function Write-Step { param([string] $Message) Write-Host "==> $Message" -ForegroundColor Cyan }
@@ -52,7 +52,7 @@ function Write-Warn { param([string] $Message) Write-Host "warning: $Message" -F
 function Stop-WithError {
     param([string] $Message)
     Write-Host "error: $Message" -ForegroundColor Red
-    throw "GoshCoder was not installed: $Message"
+    throw "Aicoder was not installed: $Message"
 }
 
 function Test-Command { param([string] $Name) [bool] (Get-Command $Name -ErrorAction SilentlyContinue) }

@@ -1,7 +1,7 @@
 #!/bin/sh
-# GoshCoder installer for Linux and macOS.
+# Aicoder installer for Linux and macOS.
 #
-#   curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.sh | sh
 #
 # By default this downloads the latest published release for your platform and
 # verifies its SHA-256 against the published checksums file before installing. If
@@ -19,7 +19,7 @@
 # (it needs --version); the release round-trip test serves archives locally.
 set -eu
 
-REPO="goshitsarch-eng/goshcoder"
+REPO="brendonw87-eng/Aicoder"
 BINARY="goshcoder"
 
 INSTALL_DIR="${GOSHCODER_INSTALL_DIR:-}"

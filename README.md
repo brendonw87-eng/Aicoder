@@ -1,11 +1,15 @@
 <div align="center">
 
-# GoshCoder
+# Aicoder
+
+Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCoder) with a graphical workspace, persistent project memory and multi-model Council planning. The executable remains `goshcoder` for CLI and credential compatibility. **Development preview: no official Aicoder release is available yet.** Do not use upstream release binaries to test Aicoder functionality. Until a verified Aicoder release is published, use the exact development-branch CI artifacts or build the selected development commit from source. Run `goshcoder workspace setup` to discover subscription sign-in options, `goshcoder workspace setup login <provider>` to use existing OAuth authentication, and `goshcoder workspace --subscription-model provider/model` to launch with an explicitly selected eligible model. For graphical model selection, run `goshcoder workspace --graphical-setup` and open the private localhost URL printed in the terminal. No metered fallback is permitted in the workspace.
+
+Predecessor comprehensive CI 49478589853 and 49478596438 passed Linux/Windows regressions and release archive jobs; Linux installer round-trip and tampered archive rejection passed. Subscription setup validated by 49479243966/job 152318365286 (1366 Rust, 35 JS passes). Real subscription-provider acceptance is still required.
 
 **A fast Rust terminal agent that turns your existing coding CLIs, subscriptions, and API keys into one governed engineering team.**
 
-[![CI](https://github.com/goshitsarch-eng/GoshCoder/actions/workflows/ci.yml/badge.svg)](https://github.com/goshitsarch-eng/GoshCoder/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/goshitsarch-eng/GoshCoder)](https://github.com/goshitsarch-eng/GoshCoder/releases/latest)
+[![CI](https://github.com/brendonw87-eng/Aicoder/actions/workflows/ci.yml/badge.svg)](https://github.com/brendonw87-eng/Aicoder/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/brendonw87-eng/Aicoder)](https://github.com/brendonw87-eng/Aicoder/releases/latest)
 
 ![GoshCoder 2.3.6 running Codex CLI, Claude Code, Muse Code, and OpenRouter together with live Provider Usage](docs/handbook/screenshots/provider-usage-sidebar.png)
 
@@ -43,12 +47,12 @@ Installers verify SHA-256 checksums against the latest published GitHub release:
 
 **Linux & macOS**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 ```powershell
-irm https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.ps1 | iex
 ```
 
 <details>
@@ -56,15 +60,15 @@ irm https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.ps1
 
 ```sh
 # Linux / macOS
-curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.sh | sh -s -- --from-source
+curl -fsSL https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.sh | sh -s -- --from-source
 ```
 
 ```powershell
 # Windows (PowerShell)
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.ps1))) -FromSource
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.ps1))) -FromSource
 ```
 
-Source installs preserve `~/.goshcoder/agent/` and workspace sessions. Pre-built CI archives for every commit on `main` are also available under [GitHub Actions](https://github.com/goshitsarch-eng/GoshCoder/actions/workflows/ci.yml).
+Source installs preserve `~/.goshcoder/agent/` and workspace sessions. Pre-built CI archives for every commit on `main` are also available under [GitHub Actions](https://github.com/brendonw87-eng/Aicoder/actions/workflows/ci.yml).
 
 </details>
 

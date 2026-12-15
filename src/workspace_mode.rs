@@ -2868,6 +2868,94 @@ fn subscription_login_allowed(provider: &str) -> bool {
             == crate::advisor::BillingKind::Subscription
 }
 
+const SETUP_PAGE: &str = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Aicoder setup</title><style>body{font:16px system-ui;max-width:44rem;margin:3rem auto;padding:1rem}select,button{font:inherit;padding:.7rem;max-width:100%}label{display:block;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Welcome to Aicoder</h1><p>Choose an existing authenticated subscription model. No API keys or metered fallback.</p><p>If no models appear, run <code>goshcoder workspace setup</code> in a terminal and follow the existing OAuth login instructions, then refresh.</p><label for="model">Subscription model</label><select id="model"><option value="">Choose a model</option></select><button id="choose" disabled>Open workspace</button><p id="status" role="status"></p><script>
+const token=location.hash.slice(1);history.replaceState(null,"",location.pathname);
+const model=document.getElementById("model"),choose=document.getElementById("choose"),status=document.getElementById("status");
+async function request(body){const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body,credentials:"omit",redirect:"error",cache:"no-store"});if(!r.ok)throw Error("Setup request rejected");return r.json();}
+model.onchange=()=>{choose.disabled=!model.value;};
+choose.onclick=async()=>{choose.disabled=true;try{await request(JSON.stringify({model:model.value,confirm:true}));status.textContent="Model selected. Open the new private workspace URL printed in your terminal.";}catch{status.textContent="Selection rejected. Restart setup to retry.";choose.disabled=!model.value;}};
+if(/^[a-f0-9]{64}$/.test(token)){request("models").then(data=>{for(const value of data.models){const option=document.createElement("option");option.value=value;option.textContent=value;model.append(option);}status.textContent=data.models.length?"Select a model explicitly.":"No eligible subscription models.";}).catch(()=>{status.textContent="Setup unavailable.";});}else{status.textContent="Use the private setup URL printed in your terminal.";}
+</script></html>"#;
+
+fn setup_selection(body: &str, models: &[String]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let object = value.as_object()?;
+    if object.len() != 2 || !value.get("confirm")?.as_bool()? {
+        return None;
+    }
+    let model = value.get("model")?.as_str()?;
+    models
+        .iter()
+        .any(|entry| entry == model)
+        .then(|| model.to_owned())
+}
+
+fn graphical_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufReader, Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::time::Duration;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    println!("Open the private Aicoder setup URL: http://127.0.0.1:{port}/#{token}");
+    for connection in listener.incoming() {
+        let mut stream = connection?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let result = (|| -> Result<Option<String>, Box<dyn std::error::Error>> {
+            let mut reader = BufReader::new(&mut stream);
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") && header.len() < 16384 {
+                let mut byte = [0u8; 1];
+                reader.read_exact(&mut byte)?;
+                header.push(byte[0]);
+            }
+            let header = std::str::from_utf8(&header)?;
+            let mut selection = None;
+            let (code, kind, body) = if page_request_allowed(header, port) {
+                ("200 OK", "text/html; charset=utf-8", SETUP_PAGE.to_owned())
+            } else if let Some(length) = chat_request_length(header, port, &token) {
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body)?;
+                let body = std::str::from_utf8(&body)?;
+                let catalog = crate::catalog::Catalog::with_default_credentials()?;
+                let models = council_models(&catalog);
+                if body == "models" {
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::json!({"models": models}).to_string(),
+                    )
+                } else if let Some(reference) = setup_selection(body, &models) {
+                    selection = Some(reference);
+                    ("200 OK", "application/json", "{}".to_owned())
+                } else {
+                    ("400 Bad Request", "application/json", "{}".to_owned())
+                }
+            } else {
+                ("403 Forbidden", "application/json", "{}".to_owned())
+            };
+            drop(reader);
+            write!(
+                stream,
+                "HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n{body}",
+                body.len()
+            )?;
+            stream.flush()?;
+            Ok(selection)
+        })();
+        if let Ok(Some(reference)) = result {
+            drop(listener);
+            return launch_workspace(&["--subscription-model".to_owned(), reference]);
+        }
+    }
+    Ok(())
+}
+
 fn workspace_setup(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args {
         [] => {
@@ -2907,6 +2995,9 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
     if args[0] == "setup" {
         return workspace_setup(&args[1..]);
+    }
+    if args == ["--graphical-setup"] {
+        return graphical_workspace_setup();
     }
     if args.len() < 2 || args[0] != "--subscription-model" {
         return Err("Usage: goshcoder workspace setup | goshcoder workspace --subscription-model provider/model [--project project-id] [--resume-session session-id]".into());
@@ -2956,6 +3047,23 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphical_setup_requires_explicit_eligible_selection() {
+        let models = vec!["provider/model".to_owned()];
+        assert_eq!(
+            setup_selection(r#"{"model":"provider/model","confirm":true}"#, &models),
+            Some("provider/model".to_owned())
+        );
+        for invalid in [
+            r#"{"model":"provider/model","confirm":false}"#,
+            r#"{"model":"unknown/model","confirm":true}"#,
+            r#"{"model":"provider/model"}"#,
+            r#"{"model":"provider/model","confirm":true,"extra":1}"#,
+        ] {
+            assert!(setup_selection(invalid, &models).is_none());
+        }
+    }
 
     #[test]
     fn subscription_setup_rejects_metered_and_unknown_login_before_dispatch() {
