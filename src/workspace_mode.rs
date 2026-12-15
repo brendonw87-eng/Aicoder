@@ -581,6 +581,23 @@ fn serve_local_chat_with_factory(
         WorkspaceMode,
     ) -> Result<ChatSession, String>,
 ) -> std::io::Result<()> {
+    serve_local_chat_with_ready(session, token, project_id, open_session, |_, _| Ok(()))
+}
+
+fn serve_local_chat_with_ready(
+    session: ChatSession,
+    token: String,
+    project_id: Option<String>,
+    open_session: impl Fn(
+        &crate::catalog::Catalog,
+        std::path::PathBuf,
+        &str,
+        Option<String>,
+        Option<String>,
+        WorkspaceMode,
+    ) -> Result<ChatSession, String>,
+    ready: impl FnOnce(u16, &str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::{BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::time::Duration;
@@ -635,6 +652,7 @@ fn serve_local_chat_with_factory(
         None::<(String, crate::agent::CancellationToken)>,
     ));
     let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String, bool)>(1);
+    ready(port, &token)?;
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut workers = Vec::<std::thread::JoinHandle<()>>::new();
@@ -2873,7 +2891,7 @@ const token=location.hash.slice(1);history.replaceState(null,"",location.pathnam
 const model=document.getElementById("model"),choose=document.getElementById("choose"),status=document.getElementById("status");
 async function request(body){const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body,credentials:"omit",redirect:"error",cache:"no-store"});if(!r.ok)throw Error("Setup request rejected");return r.json();}
 model.onchange=()=>{choose.disabled=!model.value;};
-choose.onclick=async()=>{choose.disabled=true;try{await request(JSON.stringify({model:model.value,confirm:true}));status.textContent="Model selected. Open the new private workspace URL printed in your terminal.";}catch{status.textContent="Selection rejected. Restart setup to retry.";choose.disabled=!model.value;}};
+choose.onclick=async()=>{choose.disabled=true;try{const data=await request(JSON.stringify({model:model.value,confirm:true}));const target=new URL(data.workspace);if(target.protocol!=="http:"||target.hostname!=="127.0.0.1"||!target.port||target.origin===location.origin||target.username||target.password||target.pathname!=="/"||target.search||!/^#[a-f0-9]{64}$/.test(target.hash)||target.hash.slice(1)===token)throw Error("Invalid workspace transition");location.replace(target.href);}catch{status.textContent="Selection rejected. Restart setup to retry.";choose.disabled=!model.value;}};
 if(/^[a-f0-9]{64}$/.test(token)){request("models").then(data=>{for(const value of data.models){const option=document.createElement("option");option.value=value;option.textContent=value;model.append(option);}status.textContent=data.models.length?"Select a model explicitly.":"No eligible subscription models.";}).catch(()=>{status.textContent="Setup unavailable.";});}else{status.textContent="Use the private setup URL printed in your terminal.";}
 </script></html>"#;
 
@@ -2891,6 +2909,68 @@ fn setup_selection(body: &str, models: &[String]) -> Option<String> {
 }
 
 fn graphical_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
+    graphical_workspace_setup_with(
+        || {
+            let catalog = crate::catalog::Catalog::with_default_credentials()?;
+            Ok(council_models(&catalog))
+        },
+        |reference, mut stream, setup_listener| {
+            let catalog = crate::catalog::Catalog::with_default_credentials()?;
+            let session = ChatSession::open_mode(
+                &catalog,
+                std::env::current_dir()?,
+                &reference,
+                None,
+                None,
+                WorkspaceMode::Chat,
+            )?;
+            let token = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            serve_local_chat_with_ready(
+                session,
+                token,
+                None,
+                ChatSession::open_mode,
+                |port, token| {
+                    drop(setup_listener);
+                    setup_transition_response(&mut stream, port, token)
+                },
+            )?;
+            Ok(())
+        },
+    )
+}
+
+fn setup_transition_response(
+    stream: &mut std::net::TcpStream,
+    port: u16,
+    token: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let body = serde_json::json!({
+        "workspace": format!("http://127.0.0.1:{port}/#{token}")
+    })
+    .to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}",
+        body.len()
+    )?;
+    stream.flush()?;
+    stream.shutdown(std::net::Shutdown::Both)
+}
+
+fn graphical_workspace_setup_with(
+    models: impl Fn() -> Result<Vec<String>, Box<dyn std::error::Error>>,
+    launch: impl FnOnce(
+        String,
+        std::net::TcpStream,
+        std::net::TcpListener,
+    ) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::time::Duration;
@@ -2922,8 +3002,7 @@ fn graphical_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body)?;
                 let body = std::str::from_utf8(&body)?;
-                let catalog = crate::catalog::Catalog::with_default_credentials()?;
-                let models = council_models(&catalog);
+                let models = models()?;
                 if body == "models" {
                     (
                         "200 OK",
@@ -2940,6 +3019,9 @@ fn graphical_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
                 ("403 Forbidden", "application/json", "{}".to_owned())
             };
             drop(reader);
+            if selection.is_some() {
+                return Ok(selection);
+            }
             write!(
                 stream,
                 "HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n{body}",
@@ -2949,8 +3031,7 @@ fn graphical_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
             Ok(selection)
         })();
         if let Ok(Some(reference)) = result {
-            drop(listener);
-            return launch_workspace(&["--subscription-model".to_owned(), reference]);
+            return launch(reference, stream, listener);
         }
     }
     Ok(())
@@ -4355,6 +4436,55 @@ mod native_browser_fixture {
             audit_budget: (mode == WorkspaceMode::Audit)
                 .then(|| Arc::new(std::sync::Mutex::new(None))),
         })
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture; launched and terminated by native browser harness"]
+    fn serve_native_setup_fixture() {
+        let root = crate::config::agent_dir();
+        assert_eq!(
+            std::env::var_os("AICODER_NATIVE_FIXTURE_ROOT").map(std::path::PathBuf::from),
+            Some(root.clone())
+        );
+        assert!(root.is_dir());
+        let catalog = crate::catalog::Catalog::with_environment(
+            None,
+            Arc::new(|name| (name == "OPENAI_API_KEY").then(|| "fixture-only".to_owned())),
+        )
+        .expect("fixture catalog");
+        let model = catalog
+            .provider("openai")
+            .and_then(|p| p.models().last().map(|m| m.id.clone()))
+            .expect("fixture model");
+        let reference = format!("openai/{model}");
+        let workdir = root.parent().unwrap().join("workspace");
+        std::fs::create_dir_all(&workdir).unwrap();
+        graphical_workspace_setup_with(
+            || Ok(vec![reference.clone()]),
+            |selected, mut stream, setup_listener| {
+                assert_eq!(selected, reference);
+                let session = fixture_session(
+                    &catalog,
+                    workdir,
+                    &selected,
+                    None,
+                    None,
+                    WorkspaceMode::Chat,
+                )?;
+                serve_local_chat_with_ready(
+                    session,
+                    "ab".repeat(32),
+                    None,
+                    fixture_session,
+                    |port, token| {
+                        drop(setup_listener);
+                        setup_transition_response(&mut stream, port, token)
+                    },
+                )?;
+                Ok(())
+            },
+        )
+        .expect("setup fixture server");
     }
 
     #[test]

@@ -15,6 +15,95 @@ import unittest
 from playwright.sync_api import sync_playwright, expect
 
 class NativeBrowser(unittest.TestCase):
+    def test_graphical_setup_transition(self):
+        with tempfile.TemporaryDirectory(prefix="aicoder-setup-") as root:
+            state = str(Path(root) / "state")
+            Path(state).mkdir()
+            env = {k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","LD_LIBRARY_PATH")}
+            env.update(HOME=state, XDG_CONFIG_HOME=state, XDG_DATA_HOME=state,
+                       XDG_CACHE_HOME=state, GOSHCODER_AGENT_DIR=state,
+                       AICODER_NATIVE_FIXTURE_ROOT=state)
+            proc = subprocess.Popen([
+                os.environ["AICODER_NATIVE_TEST_BINARY"],
+                "workspace_mode::native_browser_fixture::serve_native_setup_fixture",
+                "--exact", "--ignored", "--nocapture"
+            ], env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            lines = queue.Queue()
+            def read():
+                for line in proc.stdout:
+                    lines.put(line)
+                lines.put(None)
+            threading.Thread(target=read, daemon=True).start()
+            try:
+                while True:
+                    line = lines.get(timeout=30)
+                    self.assertIsNotNone(line, "Setup fixture exited before startup")
+                    match = re.search(r"http://127\.0\.0\.1:\d+/#([a-f0-9]{64})", line)
+                    if match:
+                        url, token = match.group(), match.group(1)
+                        break
+                origin = url.split("/#")[0]
+                def post(body, supplied=token, supplied_origin=origin, target=origin):
+                    req = urllib.request.Request(
+                        target + "/chat", data=body.encode(),
+                        headers={"Origin": supplied_origin, "X-Aicoder-Token": supplied,
+                                 "Content-Type": "text/plain;charset=UTF-8"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=5) as response:
+                        return json.load(response)
+                for supplied, supplied_origin in (("cd"*32, origin), (token, "http://example.invalid")):
+                    with self.assertRaises(urllib.error.HTTPError) as rejected:
+                        post("models", supplied, supplied_origin)
+                    self.assertEqual(rejected.exception.code, 403)
+                    rejected.exception.close()
+                models = post("models")["models"]
+                self.assertEqual(len(models), 1)
+                for body in ({"model":models[0],"confirm":False},
+                             {"model":"unknown/model","confirm":True}):
+                    with self.assertRaises(urllib.error.HTTPError) as rejected:
+                        post(json.dumps(body))
+                    self.assertEqual(rejected.exception.code, 400)
+                    rejected.exception.close()
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch()
+                    try:
+                        context = browser.new_context()
+                        context.route("**/*", lambda route: route.continue_()
+                                      if re.match(r"^http://127\.0\.0\.1:\d+/", route.request.url)
+                                      or route.request.url == "about:blank" else route.abort())
+                        page = context.new_page()
+                        page.goto(origin+"/#"+"cd"*32)
+                        expect(page.locator("#status")).to_have_text("Setup unavailable.")
+                        expect(page.locator("#choose")).to_be_disabled()
+                        page.goto("about:blank")
+                        page.goto(url)
+                        expect(page.locator("#status")).to_have_text("Select a model explicitly.")
+                        self.assertEqual(page.url, origin+"/")
+                        expect(page.locator("#choose")).to_be_disabled()
+                        page.locator("#model").select_option(models[0])
+                        expect(page.locator("#choose")).to_be_enabled()
+                        page.locator("#choose").click()
+                        expect(page.locator("#send")).to_be_enabled(timeout=15000)
+                        self.assertNotEqual(page.url, origin+"/")
+                        self.assertNotIn("#", page.url)
+                        workspace_origin = page.url.rstrip("/")
+                        with self.assertRaises(urllib.error.HTTPError) as rejected:
+                            post("models", token, workspace_origin, workspace_origin)
+                        self.assertEqual(rejected.exception.code, 403)
+                        rejected.exception.close()
+                        page.locator("#prompt").fill("Setup transition question")
+                        page.locator("#send").click()
+                        expect(page.locator("#messages article").last).to_have_text("Aicoder: Native fixture answer")
+                        print("Native graphical setup authentication, explicit selection and automatic workspace transition verified", flush=True)
+                    finally:
+                        browser.close()
+            finally:
+                proc.terminate()
+                try: proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                proc.stdout.close()
+
     def test_native_workspace(self):
         if os.environ.get("AICODER_REQUIRE_LOOPBACK_ONLY") == "1":
             # Probe both address families without contacting a real service.
