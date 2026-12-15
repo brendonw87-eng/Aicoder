@@ -2980,6 +2980,9 @@ pub mod chatgpt_registration {
         pub trait Backend {
             fn seal(&self, key: &str, secret: &[u8]) -> super::super::Result<Vec<u8>>;
             fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>>;
+            fn delete(&self, _key: &str, _record: &[u8]) -> super::super::Result<()> {
+                Err(invalid("Protected backend deletion unavailable"))
+            }
         }
 
         pub fn seal(
@@ -3016,18 +3019,180 @@ pub mod chatgpt_registration {
             Ok(secret)
         }
 
+        /// A durable opaque record, never a plaintext credential.
+        /// The caller must supply a trusted owner-controlled application directory.
+        /// Creation never overwrites; deletion must be explicitly requested.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct ProtectedRecord {
+            version: u32,
+            binding: String,
+            payload: String,
+        }
+
+        impl ProtectedRecord {
+            pub fn create(
+                backend: &dyn Backend,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+                secret: &[u8],
+            ) -> super::super::Result<Self> {
+                Ok(Self {
+                    version: 1,
+                    binding: binding_key(binding, identity)?,
+                    payload: URL_SAFE_NO_PAD.encode(seal(backend, binding, identity, secret)?),
+                })
+            }
+
+            fn checked_payload(
+                &self,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::Result<Vec<u8>> {
+                if self.version != 1
+                    || self.binding != binding_key(binding, identity)?
+                    || self.payload.len() > MAX_SECRET * 6
+                {
+                    return Err(invalid("Invalid protected record binding or version"));
+                }
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(&self.payload)
+                    .map_err(|_| invalid("Invalid protected record encoding"))?;
+                if bytes.is_empty() || bytes.len() > MAX_SECRET * 4 {
+                    return Err(invalid("Invalid protected record length"));
+                }
+                Ok(bytes)
+            }
+
+            pub fn recover(
+                &self,
+                backend: &dyn Backend,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::Result<Vec<u8>> {
+                let bytes = self.checked_payload(binding, identity)?;
+                open(backend, binding, identity, &bytes)
+            }
+
+            #[cfg(unix)]
+            pub fn persist(&self, directory: &std::path::Path) -> super::super::Result<()> {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                super::check_binding_directory(directory)?;
+                let path = directory.join("chatgpt-protected-record.json");
+                let temporary = directory.join(format!(".protected-{}", uuid::Uuid::new_v4()));
+                let bytes = serde_json::to_vec(self)
+                    .map_err(|_| invalid("Cannot encode protected record"))?;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)
+                    .map_err(|_| invalid("Cannot create protected record"))?;
+                let result = (|| {
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::hard_link(&temporary, &path)?;
+                    std::fs::remove_file(&temporary)?;
+                    std::fs::File::open(directory)?.sync_all()
+                })();
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(invalid("Cannot publish protected record"));
+                }
+                Ok(())
+            }
+
+            #[cfg(unix)]
+            pub fn load(directory: &std::path::Path) -> super::super::Result<Self> {
+                use std::io::Read;
+                use std::os::unix::fs::MetadataExt;
+                super::check_binding_directory(directory)?;
+                let path = directory.join("chatgpt-protected-record.json");
+                let metadata = std::fs::symlink_metadata(&path)
+                    .map_err(|_| invalid("Cannot inspect protected record"))?;
+                if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1
+                {
+                    return Err(invalid("Insecure protected record"));
+                }
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .map_err(|_| invalid("Cannot open protected record"))?
+                    .take((MAX_SECRET * 6 + 1025) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| invalid("Cannot read protected record"))?;
+                if bytes.len() > MAX_SECRET * 6 + 1024 {
+                    return Err(invalid("Oversized protected record"));
+                }
+                serde_json::from_slice(&bytes).map_err(|_| invalid("Malformed protected record"))
+            }
+
+            #[cfg(unix)]
+            pub fn delete(
+                directory: &std::path::Path,
+                backend: &dyn Backend,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::Result<()> {
+                let record = Self::load(directory)?;
+                let payload = record.checked_payload(binding, identity)?;
+                backend.delete(&record.binding, &payload)?;
+                std::fs::remove_file(directory.join("chatgpt-protected-record.json"))
+                    .map_err(|_| invalid("Cannot remove protected record"))?;
+                std::fs::File::open(directory)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|_| invalid("Cannot sync protected record removal"))
+            }
+        }
+
         #[cfg(windows)]
         pub struct WindowsDpapi;
 
         #[cfg(windows)]
         impl Backend for WindowsDpapi {
             fn seal(&self, key: &str, secret: &[u8]) -> super::super::Result<Vec<u8>> {
-                dpapi(key, secret, false)
+                bounded_dpapi(key, secret, false)
             }
 
             fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>> {
-                dpapi(key, record, true)
+                bounded_dpapi(key, record, true)
             }
+        }
+
+        // At most one native operation may remain in flight after a timeout.
+        // DPAPI itself is synchronous and cannot safely be cancelled by killing a thread.
+        #[cfg(windows)]
+        fn bounded_dpapi(key: &str, data: &[u8], decrypt: bool) -> super::super::Result<Vec<u8>> {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            if key.len() > 1024 || data.is_empty() || data.len() > MAX_SECRET * 4 {
+                return Err(invalid("Invalid DPAPI request size"));
+            }
+            if BUSY.swap(true, Ordering::AcqRel) {
+                return Err(invalid("DPAPI operation already in flight"));
+            }
+            let key = key.to_owned();
+            let data = data.to_vec();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new().spawn(move || {
+                struct Release;
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        BUSY.store(false, Ordering::Release);
+                    }
+                }
+                let release = Release;
+                let result = dpapi(&key, &data, decrypt);
+                drop(release);
+                let _ = tx.send(result);
+            });
+            if worker.is_err() {
+                BUSY.store(false, Ordering::Release);
+                return Err(invalid("Cannot start DPAPI operation"));
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| invalid("DPAPI operation timed out or failed"))?
         }
 
         // Native current-user DPAPI; no machine scope, UI, subprocess or key file.
@@ -3147,6 +3312,18 @@ pub mod chatgpt_registration {
                 URL_SAFE_NO_PAD
                     .decode(encoded.trim_end_matches(['\r', '\n']))
                     .map_err(|_| invalid("Invalid Secret Service response"))
+            }
+
+            fn delete(&self, key: &str, record: &[u8]) -> super::super::Result<()> {
+                let reference = std::str::from_utf8(record)
+                    .map_err(|_| invalid("Invalid Secret Service reference"))?;
+                let id = uuid::Uuid::parse_str(reference)
+                    .map_err(|_| invalid("Invalid Secret Service reference"))?;
+                if id.is_nil() || id.to_string() != reference {
+                    return Err(invalid("Invalid Secret Service reference"));
+                }
+                secret_tool("clear", key, reference, None)?;
+                Ok(())
             }
         }
 
@@ -3565,6 +3742,59 @@ pub mod chatgpt_registration {
                 .unwrap();
             assert_eq!(identity.subject(), "fixture-subject");
             assert_eq!(identity.client_id(), "oaiapp_fixture");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn protected_record_lifecycle_rejects_overwrite_and_corruption() {
+            use protected_storage::{Backend, ProtectedRecord};
+            use std::os::unix::fs::PermissionsExt;
+            struct Fixture;
+            impl Backend for Fixture {
+                fn seal(&self, key: &str, _: &[u8]) -> super::super::Result<Vec<u8>> {
+                    Ok(key.as_bytes().to_vec())
+                }
+
+                fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>> {
+                    if key.as_bytes() != record {
+                        return Err(invalid("Fixture mismatch"));
+                    }
+                    Ok(b"synthetic-only".to_vec())
+                }
+
+                fn delete(&self, key: &str, record: &[u8]) -> super::super::Result<()> {
+                    self.open(key, record).map(|_| ())
+                }
+            }
+            let directory =
+                std::env::temp_dir().join(format!("protected-record-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let identity = VerifiedIdentity {
+                subject: "fixture".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            let binding = AccountBinding::from_verified(&directory, &identity).unwrap();
+            let record =
+                ProtectedRecord::create(&Fixture, &binding, &identity, b"synthetic-only").unwrap();
+            record.persist(&directory).unwrap();
+            assert!(record.persist(&directory).is_err());
+            let loaded = ProtectedRecord::load(&directory).unwrap();
+            assert_eq!(
+                loaded.recover(&Fixture, &binding, &identity).unwrap(),
+                b"synthetic-only"
+            );
+            let mut wrong = identity.clone();
+            wrong.subject = "other".into();
+            assert!(ProtectedRecord::delete(&directory, &Fixture, &binding, &wrong).is_err());
+            let path = directory.join("chatgpt-protected-record.json");
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"corrupt").unwrap();
+            assert!(ProtectedRecord::load(&directory).is_err());
+            std::fs::write(&path, original).unwrap();
+            ProtectedRecord::delete(&directory, &Fixture, &binding, &identity).unwrap();
+            assert!(!path.exists());
+            std::fs::remove_dir_all(directory).unwrap();
         }
 
         #[cfg(windows)]

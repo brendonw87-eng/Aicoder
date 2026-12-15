@@ -201,3 +201,12 @@ Native Windows synthetic DPAPI round-trip and wrong-entropy rejection are
 covered by a Windows-only regression. Linux Secret Service round-trip and
 cleanup require an explicitly provisioned disposable unlocked test keyring;
 the test is ignored by default and is not native acceptance evidence until run.
+
+### Dormant protected record lifecycle
+
+The candidate adds Unix private atomic no-overwrite opaque record publication,
+bounded record loading, identity-bound recovery and backend-first deletion.
+Windows DPAPI callers have a ten-second response deadline and a single in-flight
+native operation limit; a timed-out native call is not forcibly cancelled.
+Windows durable record persistence, crash recovery, rotation and Linux keyring
+provisioning remain outstanding. No live tokens or inference are wired.
