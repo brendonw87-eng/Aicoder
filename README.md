@@ -157,9 +157,11 @@ Aicoder is implementing the official open-source public-client protocol:
 https://developers.openai.com/siwc/token-sharing-open-source/sign-in .
 The first stage constructs dynamic registration and reauthorization requests,
 binds callbacks to their exact IPv4 loopback URI, verifies state, preserves
-the issued client ID and checks the plan-usage scope. This is not yet a
-usable sign-in: host identity persistence, callback transport, token exchange,
-JWKS signature and identity validation, protected account storage, refresh,
+the issued client ID and checks the plan-usage scope. The transport stage adds stable host identity in a private application directory,
+a bounded IPv4 loopback listener, system-browser authorization, fixed HTTPS
+exchange with redirects disabled, and strict token-response admission. Tokens
+remain unverified and are not installed or persisted. JWKS signature and
+identity validation, protected account storage, refresh, UI integration,
 and allowance-only model admission remain mandatory before activation.
 No purchased-credit permission, API-key fallback or inference is enabled by
 this stage.

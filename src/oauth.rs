@@ -2279,6 +2279,323 @@ pub mod chatgpt_registration {
         }
     }
 
+    /// Stable non-secret host identity. The caller supplies an existing private
+    /// application directory. Never replace a malformed or unreadable identity.
+    pub fn load_or_create_host_id(directory: &std::path::Path) -> std::io::Result<String> {
+        use std::io::{Read, Write};
+        let path = directory.join("chatgpt-host-id");
+        let read = || -> std::io::Result<String> {
+            if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
+                return Err(std::io::Error::other("Invalid ChatGPT host identity file"));
+            }
+            let mut value = String::new();
+            std::fs::File::open(&path)?
+                .take(128)
+                .read_to_string(&mut value)?;
+            let value = value.trim();
+            if !value
+                .strip_prefix("urn:uuid:")
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_some_and(|id| !id.is_nil())
+            {
+                return Err(std::io::Error::other(
+                    "Invalid persisted ChatGPT host identity",
+                ));
+            }
+            Ok(value.to_owned())
+        };
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let value = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                file.write_all(value.as_bytes())?;
+                file.sync_all()?;
+                Ok(value)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read(),
+            Err(error) => Err(error),
+        }
+    }
+
+    // No Debug or Serialize: unverified tokens must not be logged, stored,
+    // installed in the catalog, or used for model requests.
+    #[derive(serde::Deserialize)]
+    pub struct UnverifiedTokens {
+        id_token: String,
+        access_token: String,
+        refresh_token: String,
+        token_type: String,
+        expires_in: u64,
+        scope: String,
+    }
+
+    pub struct UnverifiedAuthorization {
+        pub issued_client_id: String,
+        pub expected_nonce: String,
+        pub tokens: UnverifiedTokens,
+    }
+
+    fn invalid(message: &'static str) -> super::OAuthError {
+        super::OAuthError::InvalidConfiguration(message.to_owned())
+    }
+
+    fn parse_tokens(response: super::OAuthResponse) -> super::Result<UnverifiedTokens> {
+        if response.status != 200 || response.body.len() >= super::MAX_TOKEN_RESPONSE_BYTES {
+            return Err(invalid("ChatGPT token exchange was unsuccessful"));
+        }
+        let tokens: UnverifiedTokens = serde_json::from_slice(&response.body)
+            .map_err(|_| invalid("Invalid ChatGPT token response"))?;
+        let valid = |token: &str| {
+            !token.is_empty() && token.len() <= 131072 && !token.chars().any(char::is_whitespace)
+        };
+        if !valid(&tokens.id_token)
+            || !valid(&tokens.access_token)
+            || !valid(&tokens.refresh_token)
+            || !tokens.token_type.eq_ignore_ascii_case("bearer")
+            || tokens.expires_in == 0
+            || !has_plan_permission(&tokens.scope)
+            || tokens.scope.split_ascii_whitespace().any(|scope| {
+                !SCOPES
+                    .split_ascii_whitespace()
+                    .any(|allowed| scope == allowed)
+            })
+        {
+            return Err(invalid("Incomplete or unauthorized ChatGPT token response"));
+        }
+        Ok(tokens)
+    }
+
+    fn exchange(
+        pending: PendingExchange,
+        transport: &dyn super::OAuthTransport,
+        cancellation: &super::CancellationToken,
+    ) -> super::Result<UnverifiedAuthorization> {
+        cancellation.check()?;
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&pending.form)
+            .finish();
+        let response = transport
+            .execute(
+                super::OAuthRequest {
+                    method: reqwest::Method::POST,
+                    url: Url::parse(TOKEN).expect("constant token endpoint"),
+                    headers: BTreeMap::from([
+                        (
+                            "content-type".into(),
+                            "application/x-www-form-urlencoded".into(),
+                        ),
+                        ("accept".into(), "application/json".into()),
+                    ]),
+                    body: body.into_bytes(),
+                    timeout: super::DEFAULT_TOKEN_REQUEST_TIMEOUT,
+                },
+                cancellation,
+            )
+            .map_err(|_| invalid("ChatGPT token transport failed"))?;
+        cancellation.check()?;
+        Ok(UnverifiedAuthorization {
+            issued_client_id: pending.issued_client_id,
+            expected_nonce: pending.expected_nonce,
+            tokens: parse_tokens(response)?,
+        })
+    }
+
+    /// Fixed HTTPS destination, no redirects or environment proxy, no API key.
+    /// The result is deliberately unverified and cannot authorize inference.
+    pub fn authorize(
+        directory: &std::path::Path,
+        client_id: Option<&str>,
+        cancellation: &super::CancellationToken,
+    ) -> super::Result<UnverifiedAuthorization> {
+        cancellation.check()?;
+        let host = load_or_create_host_id(directory)
+            .map_err(|_| invalid("Cannot load stable ChatGPT host identity"))?;
+        let client = reqwest::blocking::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent(super::OAUTH_USER_AGENT)
+            .build()
+            .map_err(|_| invalid("Cannot build ChatGPT HTTPS transport"))?;
+        let transport = super::ReqwestOAuthTransport::with_client(client);
+        authorize_with(
+            &host,
+            client_id,
+            &super::SystemBrowser,
+            &transport,
+            cancellation,
+        )
+    }
+
+    fn authorize_with(
+        host: &str,
+        client_id: Option<&str>,
+        browser: &dyn super::BrowserOpener,
+        transport: &dyn super::OAuthTransport,
+        cancellation: &super::CancellationToken,
+    ) -> super::Result<UnverifiedAuthorization> {
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::time::{Duration, Instant};
+        cancellation.check()?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|_| invalid("Cannot bind ChatGPT loopback callback"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| invalid("Cannot configure ChatGPT callback"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| invalid("Cannot inspect ChatGPT callback"))?
+            .port();
+        let attempt = RegistrationAttempt::new(host, port, client_id).map_err(invalid)?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        browser.open(&attempt.authorization_url())?;
+        loop {
+            cancellation.check()?;
+            if Instant::now() >= deadline {
+                return Err(invalid("ChatGPT authorization timed out"));
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let callback = receive_callback(&mut stream, port, deadline, cancellation)?;
+                    let Some(callback) = callback else {
+                        reply(&mut stream, false);
+                        continue;
+                    };
+                    // Ignore unrelated requests; valid-state denials end the attempt.
+                    let states: Vec<_> = callback
+                        .query_pairs()
+                        .filter(|(key, _)| key == "state")
+                        .map(|(_, value)| value.into_owned())
+                        .collect();
+                    if states.as_slice() != [attempt.state.as_str()] {
+                        reply(&mut stream, false);
+                        continue;
+                    }
+                    let pending = attempt.accept(&callback).map_err(invalid);
+                    reply(&mut stream, pending.is_ok());
+                    drop(listener);
+                    return exchange(pending?, transport, cancellation);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return Err(invalid("ChatGPT callback listener failed")),
+            }
+        }
+    }
+
+    fn receive_callback(
+        stream: &mut std::net::TcpStream,
+        port: u16,
+        deadline: std::time::Instant,
+        cancellation: &super::CancellationToken,
+    ) -> super::Result<Option<Url>> {
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+        if stream.set_nonblocking(false).is_err()
+            || stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 1024];
+        while Instant::now() < deadline {
+            cancellation.check()?;
+            match stream.read(&mut buffer) {
+                Ok(0) => return Ok(None),
+                Ok(size) => {
+                    bytes.extend_from_slice(&buffer[..size]);
+                    if bytes.len() > 16384 {
+                        return Ok(None);
+                    }
+                    if bytes.ends_with(b"\r\n\r\n") {
+                        return Ok(parse_callback_headers(&bytes, port));
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn parse_callback_headers(bytes: &[u8], port: u16) -> Option<Url> {
+        let mut lines = std::str::from_utf8(bytes)
+            .ok()?
+            .strip_suffix("\r\n\r\n")?
+            .split("\r\n");
+        let mut request = lines.next()?.split(' ');
+        if request.next()? != "GET" {
+            return None;
+        }
+        let target = request.next()?;
+        if !target.starts_with("/auth/callback?")
+            || request.next()? != "HTTP/1.1"
+            || request.next().is_some()
+        {
+            return None;
+        }
+        let mut fields = BTreeMap::new();
+        for line in lines {
+            let (key, value) = line.split_once(':')?;
+            if key.is_empty()
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || value.bytes().any(|b| b < 32 || b == 127)
+                || fields
+                    .insert(key.to_ascii_lowercase(), value.trim())
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        let authority = format!("127.0.0.1:{port}");
+        if fields.get("host") != Some(&authority.as_str())
+            || fields.contains_key("transfer-encoding")
+            || fields
+                .get("content-length")
+                .is_some_and(|value| *value != "0")
+        {
+            return None;
+        }
+        Url::parse(&format!("http://{authority}{target}")).ok()
+    }
+
+    fn reply(stream: &mut std::net::TcpStream, accepted: bool) {
+        use std::io::Write;
+        let (status, body) = if accepted {
+            (
+                "200 OK",
+                "Authorization received. Account verification is still required.",
+            )
+        } else {
+            ("400 Bad Request", "Authorization callback rejected.")
+        };
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
     fn valid_client(value: &str) -> bool {
         value.starts_with("oaiapp_")
             && value.len() > 7
@@ -2355,6 +2672,59 @@ pub mod chatgpt_registration {
             let mut response = callback(&attempt, Some("oaiapp_fixture"));
             response.set_path("/other");
             assert!(attempt.accept(&response).is_err());
+        }
+
+        #[test]
+        fn callback_headers_require_exact_host_and_complete_request() {
+            let good =
+                "GET /auth/callback?code=a&state=b HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n";
+            assert!(parse_callback_headers(good.as_bytes(), 12345).is_some());
+            assert!(parse_callback_headers(good.as_bytes(), 12346).is_none());
+            assert!(parse_callback_headers(good.trim_end().as_bytes(), 12345).is_none());
+            let duplicate = good.replace("\r\n\r\n", "\r\nHost: evil.example\r\n\r\n");
+            assert!(parse_callback_headers(duplicate.as_bytes(), 12345).is_none());
+        }
+
+        #[test]
+        fn token_response_is_unverified_and_requires_exact_plan_grants() {
+            let body = serde_json::json!({
+                "id_token": "fixture.id.token",
+                "access_token": "fixture-access",
+                "refresh_token": "fixture-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": SCOPES
+            });
+            let response = |status, body: &serde_json::Value| super::super::OAuthResponse {
+                status,
+                body: serde_json::to_vec(body).unwrap(),
+            };
+            assert!(parse_tokens(response(200, &body)).is_ok());
+            assert!(parse_tokens(response(302, &body)).is_err());
+            let mut invalid = body.clone();
+            invalid["scope"] = serde_json::json!("openid offline_access resource.invoke");
+            assert!(parse_tokens(response(200, &invalid)).is_err());
+            invalid["scope"] = serde_json::json!(format!("{SCOPES} unexpected.credit"));
+            assert!(parse_tokens(response(200, &invalid)).is_err());
+            invalid = body;
+            invalid["refresh_token"] = serde_json::json!("");
+            assert!(parse_tokens(response(200, &invalid)).is_err());
+        }
+
+        #[test]
+        fn host_identity_persists_and_corruption_is_not_replaced() {
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-host-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let first = load_or_create_host_id(&directory).unwrap();
+            assert_eq!(load_or_create_host_id(&directory).unwrap(), first);
+            std::fs::write(directory.join("chatgpt-host-id"), "corrupt").unwrap();
+            assert!(load_or_create_host_id(&directory).is_err());
+            assert_eq!(
+                std::fs::read_to_string(directory.join("chatgpt-host-id")).unwrap(),
+                "corrupt"
+            );
+            std::fs::remove_dir_all(directory).unwrap();
         }
 
         #[test]
