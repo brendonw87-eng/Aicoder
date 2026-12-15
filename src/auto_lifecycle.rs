@@ -3538,7 +3538,10 @@ fn open_workspace_state_file(path: &Path) -> io::Result<fs::File> {
         for attempt in 0..20u32 {
             match fs::File::open(path) {
                 Ok(file) => return Ok(file),
-                Err(err) if config::is_transient_windows_fs_contention(&err) => {
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || config::is_transient_windows_fs_contention(&err) =>
+                {
                     last_err = Some(err);
                     std::thread::sleep(std::time::Duration::from_millis(
                         u64::from(attempt + 1).min(10) * 2,

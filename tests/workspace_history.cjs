@@ -71,7 +71,7 @@ function switchHarness(allow,post){
  const elements={prompt:{value:'private draft',disabled:false},send:{disabled:false},switchStatus:{textContent:''},messages:{replaceChildren(){}}};
  const start=source.indexOf('async function switchSession('),end=source.indexOf('\nel("newConversation")',start);
  assert.ok(start>=0&&end>start);
- const ctx={valid:true,buildRun:null,controller:null,switching:false,historyLoading:false,activeProject:'old',activeSession:'old-session',conversationGeneration:'old-generation',el:id=>elements[id],confirm:()=>allow,post:()=>post(elements),restoreHistory:async()=>{ctx.conversationGeneration='new-generation';return true;},projects:async()=>{}};
+ const ctx={valid:true,buildRun:null,controller:null,switching:false,historyLoading:false,activeProject:'old',activeSession:'old-session',conversationGeneration:'old-generation',el:id=>elements[id],confirm:()=>allow,post:()=>post(elements),restoreHistory:async()=>{ctx.conversationGeneration='new-generation';return true;},projects:async()=>{},showWorkspaceView:name=>{ctx.view=name;}};
  const run=vm.runInNewContext(source.slice(start,end)+'\nswitchSession',ctx);
  return {run,elements,ctx};
 }
@@ -81,7 +81,7 @@ test('declined switch preserves unsent draft',async()=>{
 });
 test('confirmed switch clears and locks draft during replacement',async()=>{
  const h=switchHarness(true,async e=>{assert.equal(e.prompt.value,'');assert.equal(e.prompt.disabled,true);e.prompt.value='injected draft';return {ok:true,json:async()=>({session:'new-session'})};});
- await h.run('new');assert.equal(h.elements.prompt.value,'');assert.equal(h.elements.prompt.disabled,false);assert.equal(h.elements.send.disabled,false);
+ await h.run('new');assert.equal(h.elements.prompt.value,'');assert.equal(h.elements.prompt.disabled,false);assert.equal(h.elements.send.disabled,false);assert.equal(h.ctx.view,"Chat");
 });
 test('failed switch clears identity and disables sending',async()=>{
  const h=switchHarness(true,async()=>({ok:false,json:async()=>({})}));
@@ -96,7 +96,7 @@ test('active Build blocks conversation switching',async()=>{
 
 function councilHarness(handler,allow=true){
  const rows=[],requests=[];
- const elements={reviewCouncilPlan:{},proposalJson:{value:'',focus(){}},reviewProposal:{onclick(){}},loadCouncilHistory:{},restoreCouncil:{},councilHistory:{value:'saved',replaceChildren(){},append(){}},followCouncil:{checked:false},synthesisCouncil:{value:''},startCouncil:{},cancelCouncil:{},discoverCouncil:{},eligibleCouncil:{replaceChildren(){},append(){}},useCouncilModels:{},councilModels:{value:'one/model\ntwo/model'},councilPrompt:{value:'Plan next step'},councilStatus:{},councilMessages:{replaceChildren(){rows.length=0;},append(a){rows.push(a.textContent);}},send:{}};
+ const elements={reviewCouncilPlan:{},proposalJson:{value:'',focus(){}},reviewProposal:{onclick(){}},loadCouncilHistory:{},restoreCouncil:{},councilHistory:{value:'saved',replaceChildren(){},append(){}},followCouncil:{checked:false},synthesisCouncil:{value:''},synthesisOptions:{options:[],replaceChildren(){this.options=[];},append(o){this.options.push(o.value);}},startCouncil:{},cancelCouncil:{},discoverCouncil:{},eligibleCouncil:{replaceChildren(){},append(){}},useCouncilModels:{},councilModels:{value:'one/model\ntwo/model'},councilPrompt:{value:'Plan next step'},councilStatus:{},councilMessages:{replaceChildren(){rows.length=0;},append(a){rows.push(a.textContent);}},send:{}};
  const ctx={parsePlanProposal:raw=>{const p=JSON.parse(raw);if(!p.title||!Array.isArray(p.milestones))throw Error('Invalid proposal');return p;},valid:true,memoryProject:'project-a',buildRun:null,controller:null,switching:false,historyLoading:false,planBusy:false,executionBusy:false,conversationGeneration:'generation',TextEncoder,crypto:require('node:crypto').webcrypto,el:id=>elements[id],document:{createElement:()=>({textContent:''})},confirm:()=>allow,buildControls(){},planRequest:async(action,id,fields={})=>handler({action,id,...fields}),post:async(route,body)=>{const req=JSON.parse(body);requests.push(req);return {ok:true,json:async()=>handler(req)};}};
  const start=source.indexOf('let councilProposal=null;'),end=source.indexOf('function planInput(value)',start);
  assert.ok(start>=0&&end>start);
@@ -134,7 +134,7 @@ test('Council cancellation targets active identity and blocks overlapping consul
 test('Council discovery uses metadata request and does not dispatch inference',async()=>{
  const h=councilHarness(req=>{assert.equal(req.action,'council_models');return {models:['one/model','two/model']};});
  await h.elements.discoverCouncil.onclick();assert.equal(h.requests.length,1);assert.match(h.elements.councilStatus.textContent,/Select two to four configured models/);
- h.elements.eligibleCouncil.selectedOptions=[{value:'one/model'},{value:'two/model'}];h.elements.useCouncilModels.onclick();assert.equal(h.elements.councilModels.value,'one/model\ntwo/model');
+ h.elements.eligibleCouncil.selectedOptions=[{value:'one/model'},{value:'two/model'}];h.elements.useCouncilModels.onclick();assert.equal(h.elements.councilModels.value,'one/model\ntwo/model');assert.deepEqual(h.elements.synthesisOptions.options,['one/model','two/model']);
 });
 
 test('Council restores only matching project and consultation',async()=>{
@@ -186,3 +186,10 @@ test('responsive workspace retains unique original controls and initial Chat vie
  assert.match(page,/id="chatView" class="workspace-panel" aria-label="Conversation">/);
  for(const view of ['council','memory','plan'])assert.match(page,new RegExp('id="'+view+'View"[^>]* hidden>'));
 });
+
+ test('memory search filters names and content without changing stored data',()=>{
+ const start=source.indexOf('function filterMemoryRows()'),end=source.indexOf('async function loadMemories',start);
+ const rows=[{dataset:{search:'goal local storage'}},{dataset:{search:'decision subscription only'}}];
+ const elements={memorySearch:{value:'STORAGE'},memoryList:{children:rows}};
+ vm.runInNewContext(source.slice(start,end),{el:id=>elements[id]});elements.memorySearch.oninput();assert.equal(rows[0].hidden,false);assert.equal(rows[1].hidden,true);elements.memorySearch.value='';elements.memorySearch.oninput();assert.equal(rows[1].hidden,false);
+ });
