@@ -2328,6 +2328,285 @@ pub mod chatgpt_registration {
         }
     }
 
+    // An issued registration is not a verified account or a credential.
+    // Store only the host and client identifiers, never the code or tokens.
+    #[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct IssuedRegistration {
+        version: u32,
+        host_id: String,
+        client_id: String,
+    }
+
+    #[cfg(unix)]
+    fn load_registration(
+        directory: &std::path::Path,
+        host: &str,
+    ) -> super::Result<Option<IssuedRegistration>> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        check_binding_directory(directory)?;
+        let path = directory.join("chatgpt-issued-registration.json");
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(invalid("Cannot inspect ChatGPT registration")),
+        };
+        if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1 {
+            return Err(invalid("Insecure ChatGPT registration"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .map_err(|_| invalid("Cannot open ChatGPT registration"))?
+            .take(1025)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid("Cannot read ChatGPT registration"))?;
+        if bytes.len() > 1024 {
+            return Err(invalid("Oversized ChatGPT registration"));
+        }
+        let registration: IssuedRegistration =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid ChatGPT registration"))?;
+        if registration.version != 1
+            || registration.host_id != host
+            || !valid_client(&registration.client_id)
+        {
+            return Err(invalid("Invalid ChatGPT registration identity"));
+        }
+        Ok(Some(registration))
+    }
+
+    #[cfg(windows)]
+    fn check_registration_directory(directory: &std::path::Path) -> super::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(directory)
+            .map_err(|_| invalid("Cannot inspect Windows registration directory"))?;
+        if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid("Unsafe Windows registration directory"));
+        }
+        match std::fs::symlink_metadata(directory.join("chatgpt-host-id")) {
+            Ok(metadata) if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 => {
+                Err(invalid("Unsafe Windows host identity"))
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(invalid("Cannot inspect Windows host identity")),
+        }
+    }
+
+    // Current-user DPAPI protects this non-token checkpoint, with host-specific
+    // entropy distinct from the credential record backend.
+    #[cfg(windows)]
+    fn load_registration(
+        directory: &std::path::Path,
+        host: &str,
+    ) -> super::Result<Option<IssuedRegistration>> {
+        use protected_storage::{Backend, WindowsDpapi};
+        use std::io::Read;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        check_registration_directory(directory)?;
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x00200000)
+            .open(directory.join("chatgpt-issued-registration.dpapi"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(invalid("Cannot open Windows registration")),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|_| invalid("Cannot inspect Windows registration"))?;
+        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid("Unsafe Windows registration"));
+        }
+        let mut bytes = Vec::new();
+        file.take(8193)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid("Cannot read Windows registration"))?;
+        if bytes.is_empty() || bytes.len() > 8192 {
+            return Err(invalid("Invalid Windows registration size"));
+        }
+        let plaintext = WindowsDpapi.open(&format!("aicoder-registration-v1:{host}"), &bytes)?;
+        if plaintext.len() > 1024 {
+            return Err(invalid("Oversized Windows registration plaintext"));
+        }
+        let registration: IssuedRegistration = serde_json::from_slice(&plaintext)
+            .map_err(|_| invalid("Invalid Windows registration"))?;
+        if registration.version != 1
+            || registration.host_id != host
+            || !valid_client(&registration.client_id)
+        {
+            return Err(invalid("Invalid Windows registration identity"));
+        }
+        Ok(Some(registration))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn load_registration(
+        _directory: &std::path::Path,
+        _host: &str,
+    ) -> super::Result<Option<IssuedRegistration>> {
+        Err(invalid(
+            "Protected ChatGPT registration storage is unavailable on this platform",
+        ))
+    }
+
+    #[cfg(unix)]
+    fn persist_registration(
+        directory: &std::path::Path,
+        host: &str,
+        client: &str,
+    ) -> super::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if !valid_client(client) {
+            return Err(invalid("Invalid issued ChatGPT client identity"));
+        }
+        let registration = IssuedRegistration {
+            version: 1,
+            host_id: host.to_owned(),
+            client_id: client.to_owned(),
+        };
+        if let Some(saved) = load_registration(directory, host)? {
+            if saved != registration {
+                return Err(invalid("Changed issued ChatGPT registration identity"));
+            }
+            return std::fs::File::open(directory)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|_| invalid("Cannot sync ChatGPT registration directory"));
+        }
+        let path = directory.join("chatgpt-issued-registration.json");
+        let temporary = directory.join(format!(".chatgpt-registration-{}", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec(&registration)
+            .map_err(|_| invalid("Cannot encode ChatGPT registration"))?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|_| invalid("Cannot create private ChatGPT registration"))?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            // Never overwrite another concurrently published registration.
+            std::fs::hard_link(&temporary, &path)?;
+            std::fs::remove_file(&temporary)?;
+            std::fs::File::open(directory)?.sync_all()
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(invalid("Cannot publish ChatGPT registration"));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn persist_registration(
+        directory: &std::path::Path,
+        host: &str,
+        client: &str,
+    ) -> super::Result<()> {
+        use protected_storage::{Backend, WindowsDpapi};
+        use std::io::Write;
+        use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(old: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        if !valid_client(client) {
+            return Err(invalid("Invalid issued ChatGPT client identity"));
+        }
+        let registration = IssuedRegistration {
+            version: 1,
+            host_id: host.to_owned(),
+            client_id: client.to_owned(),
+        };
+        if let Some(saved) = load_registration(directory, host)? {
+            if saved != registration {
+                return Err(invalid("Changed issued ChatGPT registration identity"));
+            }
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&registration)
+            .map_err(|_| invalid("Cannot encode Windows registration"))?;
+        let sealed = WindowsDpapi.seal(&format!("aicoder-registration-v1:{host}"), &bytes)?;
+        if sealed.is_empty() || sealed.len() > 8192 {
+            return Err(invalid("Invalid sealed Windows registration size"));
+        }
+        let path = directory.join("chatgpt-issued-registration.dpapi");
+        let temporary = directory.join(format!(".chatgpt-registration-{}", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&temporary)
+            .map_err(|_| invalid("Cannot create Windows registration"))?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(&sealed)?;
+            file.sync_all()?;
+            drop(file);
+            let wide = |path: &std::path::Path| {
+                path.as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<_>>()
+            };
+            let old = wide(&temporary);
+            let new = wide(&path);
+            // SAFETY: live NUL-terminated paths; write-through without replacement
+            // or cross-volume copy. A competing registration cannot be overwritten.
+            if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 8) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(invalid("Cannot publish Windows registration"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn persist_registration(
+        _directory: &std::path::Path,
+        _host: &str,
+        _client: &str,
+    ) -> super::Result<()> {
+        Err(invalid(
+            "Protected ChatGPT registration storage is unavailable on this platform",
+        ))
+    }
+
+    fn registration_client(
+        directory: &std::path::Path,
+        host: &str,
+        requested: Option<&str>,
+    ) -> super::Result<Option<String>> {
+        let saved = load_registration(directory, host)?.map(|registration| registration.client_id);
+        // Existing dormant account bindings must also agree with registration.
+        let binding_path = directory.join("chatgpt-account-binding.json");
+        let bound = match std::fs::symlink_metadata(binding_path) {
+            Ok(_) => Some(AccountBinding::load(directory)?.client_id),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(invalid("Cannot inspect ChatGPT account binding")),
+        };
+        if saved
+            .as_ref()
+            .zip(bound.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err(invalid("Changed issued ChatGPT registration identity"));
+        }
+        let client = saved.or(bound);
+        if requested.is_some_and(|value| client.as_deref() != Some(value)) {
+            return Err(invalid("Unrecognized issued ChatGPT registration identity"));
+        }
+        Ok(client)
+    }
+
     // No Debug or Serialize: unverified tokens must not be logged, stored,
     // installed in the catalog, or used for model requests.
     #[derive(serde::Deserialize)]
@@ -2419,8 +2698,6 @@ pub mod chatgpt_registration {
         cancellation: &super::CancellationToken,
     ) -> super::Result<UnverifiedAuthorization> {
         cancellation.check()?;
-        let host = load_or_create_host_id(directory)
-            .map_err(|_| invalid("Cannot load stable ChatGPT host identity"))?;
         let client = reqwest::blocking::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -2430,7 +2707,7 @@ pub mod chatgpt_registration {
             .map_err(|_| invalid("Cannot build ChatGPT HTTPS transport"))?;
         let transport = super::ReqwestOAuthTransport::with_client(client);
         authorize_with(
-            &host,
+            directory,
             client_id,
             &super::SystemBrowser,
             &transport,
@@ -2439,7 +2716,7 @@ pub mod chatgpt_registration {
     }
 
     fn authorize_with(
-        host: &str,
+        directory: &std::path::Path,
         client_id: Option<&str>,
         browser: &dyn super::BrowserOpener,
         transport: &dyn super::OAuthTransport,
@@ -2448,6 +2725,16 @@ pub mod chatgpt_registration {
         use std::net::{Ipv4Addr, TcpListener};
         use std::time::{Duration, Instant};
         cancellation.check()?;
+        // Require protected storage before opening a browser or exchanging a code.
+        #[cfg(unix)]
+        check_binding_directory(directory)?;
+        #[cfg(windows)]
+        check_registration_directory(directory)?;
+        #[cfg(not(any(unix, windows)))]
+        let _ = load_registration(directory, "")?;
+        let host = load_or_create_host_id(directory)
+            .map_err(|_| invalid("Cannot load stable ChatGPT host identity"))?;
+        let saved_client = registration_client(directory, &host, client_id)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| invalid("Cannot bind ChatGPT loopback callback"))?;
         listener
@@ -2457,7 +2744,8 @@ pub mod chatgpt_registration {
             .local_addr()
             .map_err(|_| invalid("Cannot inspect ChatGPT callback"))?
             .port();
-        let attempt = RegistrationAttempt::new(host, port, client_id).map_err(invalid)?;
+        let attempt =
+            RegistrationAttempt::new(&host, port, saved_client.as_deref()).map_err(invalid)?;
         let deadline = Instant::now() + Duration::from_secs(180);
         browser.open(&attempt.authorization_url())?;
         loop {
@@ -2482,7 +2770,14 @@ pub mod chatgpt_registration {
                         reply(&mut stream, false);
                         continue;
                     }
-                    let pending = attempt.accept(&callback).map_err(invalid);
+                    let pending = attempt
+                        .accept(&callback)
+                        .map_err(invalid)
+                        .and_then(|pending| {
+                            cancellation.check()?;
+                            persist_registration(directory, &host, &pending.issued_client_id)?;
+                            Ok(pending)
+                        });
                     reply(&mut stream, pending.is_ok());
                     drop(listener);
                     return exchange(pending?, transport, cancellation);
@@ -3756,6 +4051,192 @@ pub mod chatgpt_registration {
             assert!(parse_callback_headers(duplicate.as_bytes(), 12345).is_none());
         }
 
+        #[cfg(windows)]
+        static DPAPI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        #[cfg(any(unix, windows))]
+        #[test]
+        fn issued_registration_survives_failed_exchange_and_rejects_identity_change() {
+            use std::io::Write;
+            #[cfg(unix)]
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            #[cfg(windows)]
+            let _guard = DPAPI_TEST_LOCK.lock().unwrap();
+
+            struct Browser<'a> {
+                expected: &'a str,
+                returned: Option<&'a str>,
+                obstruct: Option<&'a std::path::Path>,
+            }
+            impl super::super::BrowserOpener for Browser<'_> {
+                fn open(&self, url: &Url) -> super::super::Result<()> {
+                    let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+                    assert_eq!(query["client_id"], self.expected);
+                    assert_eq!(
+                        query.contains_key("agent_name_hint"),
+                        self.expected == "dynamic_agent_client"
+                    );
+                    if let Some(path) = self.obstruct {
+                        std::fs::create_dir(path).unwrap();
+                    }
+                    let mut callback = Url::parse(&query["redirect_uri"]).unwrap();
+                    callback
+                        .query_pairs_mut()
+                        .append_pair("state", &query["state"])
+                        .append_pair("code", "fixture-code");
+                    if let Some(client) = self.returned {
+                        callback.query_pairs_mut().append_pair("client_id", client);
+                    }
+                    let port = callback.port().unwrap();
+                    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    write!(
+                        stream,
+                        "GET {}?{} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+                        callback.path(),
+                        callback.query().unwrap()
+                    )
+                    .unwrap();
+                    Ok(())
+                }
+            }
+            struct Transport<'a> {
+                directory: &'a std::path::Path,
+                calls: AtomicUsize,
+                fail: bool,
+            }
+            impl super::super::OAuthTransport for Transport<'_> {
+                fn execute(
+                    &self,
+                    request: super::super::OAuthRequest,
+                    _: &super::super::CancellationToken,
+                ) -> super::super::Result<super::super::OAuthResponse> {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(request.url().as_str(), TOKEN);
+                    let host = load_or_create_host_id(self.directory).unwrap();
+                    let persisted = load_registration(self.directory, &host).unwrap().unwrap();
+                    let form: BTreeMap<_, _> = url::form_urlencoded::parse(request.body())
+                        .into_owned()
+                        .collect();
+                    assert_eq!(persisted.client_id, "oaiapp_fixture");
+                    assert_eq!(form["client_id"], persisted.client_id);
+                    assert_eq!(form["code"], "fixture-code");
+                    assert!(!form["code_verifier"].is_empty());
+                    if self.fail {
+                        return Err(invalid("Offline fixture transport failure"));
+                    }
+                    Ok(super::super::OAuthResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "id_token": "fixture.id.token",
+                            "access_token": "fixture-access",
+                            "refresh_token": "fixture-refresh",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "scope": SCOPES
+                        }))
+                        .unwrap(),
+                    })
+                }
+            }
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-registration-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(unix)]
+            let path = directory.join("chatgpt-issued-registration.json");
+            #[cfg(windows)]
+            let path = directory.join("chatgpt-issued-registration.dpapi");
+            let cancellation = super::super::CancellationToken::new();
+            let mut transport = Transport {
+                directory: &directory,
+                calls: AtomicUsize::new(0),
+                fail: true,
+            };
+
+            // A storage failure blocks the exchange, even after a valid callback.
+            let browser = Browser {
+                expected: "dynamic_agent_client",
+                returned: Some("oaiapp_fixture"),
+                obstruct: Some(&path),
+            };
+            let result = authorize_with(&directory, None, &browser, &transport, &cancellation);
+            assert!(result.is_err());
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+            std::fs::remove_dir(&path).unwrap();
+
+            let browser = Browser {
+                expected: "dynamic_agent_client",
+                returned: Some("oaiapp_fixture"),
+                obstruct: None,
+            };
+            let result = authorize_with(&directory, None, &browser, &transport, &cancellation);
+            assert!(result.is_err());
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+            let original = std::fs::read(&path).unwrap();
+            assert!(!String::from_utf8_lossy(&original).contains("fixture-code"));
+            assert!(!String::from_utf8_lossy(&original).contains("token"));
+            transport.fail = false;
+
+            // Fresh sign-in reuses the durable identity; changed callback and
+            // caller-supplied identities do not reach the token endpoint.
+            let changed = Browser {
+                expected: "oaiapp_fixture",
+                returned: Some("oaiapp_other"),
+                obstruct: None,
+            };
+            let result = authorize_with(&directory, None, &changed, &transport, &cancellation);
+            assert!(result.is_err());
+            assert!(
+                authorize_with(
+                    &directory,
+                    Some("oaiapp_other"),
+                    &changed,
+                    &transport,
+                    &cancellation
+                )
+                .is_err()
+            );
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+            let returning = Browser {
+                expected: "oaiapp_fixture",
+                returned: None,
+                obstruct: None,
+            };
+            let authorization =
+                authorize_with(&directory, None, &returning, &transport, &cancellation).unwrap();
+            assert_eq!(authorization.issued_client_id, "oaiapp_fixture");
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(!directory.join("chatgpt-account-binding.json").exists());
+            assert!(!directory.join("chatgpt-protected-record.json").exists());
+
+            // Corrupt or insecure records are not replaced or bypassed.
+            std::fs::write(&path, b"corrupt").unwrap();
+            let result = authorize_with(&directory, None, &returning, &transport, &cancellation);
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(), b"corrupt");
+            std::fs::write(&path, original).unwrap();
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let result =
+                    authorize_with(&directory, None, &returning, &transport, &cancellation);
+                assert!(result.is_err());
+            }
+            #[cfg(windows)]
+            {
+                assert!(load_registration(&directory, HOST).is_err());
+                let host = load_or_create_host_id(&directory).unwrap();
+                assert!(persist_registration(&directory, &host, "oaiapp_other").is_err());
+                assert!(load_registration(&directory, &host).unwrap().is_some());
+                assert!(!directory.join("chatgpt-protected-state.json").exists());
+            }
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
         #[test]
         fn token_response_is_unverified_and_requires_exact_plan_grants() {
             let body = serde_json::json!({
@@ -4044,6 +4525,7 @@ pub mod chatgpt_registration {
         #[test]
         fn native_dpapi_synthetic_roundtrip_rejects_wrong_entropy() {
             use protected_storage::{Backend, WindowsDpapi};
+            let _guard = DPAPI_TEST_LOCK.lock().unwrap();
             let backend = WindowsDpapi;
             let secret = b"aicoder synthetic fixture only";
             let record = backend.seal("fixture-a", secret).unwrap();
