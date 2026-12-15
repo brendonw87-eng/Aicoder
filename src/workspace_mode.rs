@@ -565,12 +565,11 @@ fn serve_local_chat_with_factory(
                                     Ok(mut store) => project_request(&mut store, &workdir, &body, &cancellation),
                                     Err(_) => serde_json::json!({"error":"Project registry unavailable"}),
                                 };
-                                if let Ok(mut slot) = active.lock() {
-                                    if let Ok(mut build) = build_active.lock() {
+                                if let Ok(mut slot) = active.lock()
+                                    && let Ok(mut build) = build_active.lock() {
                                         *build = None;
                                         *slot = None;
                                     }
-                                }
                                 result
                             }
                         } else {
