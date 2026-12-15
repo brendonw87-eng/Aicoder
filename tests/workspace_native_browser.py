@@ -2,6 +2,7 @@
 import os
 import json
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 import queue
@@ -112,8 +113,18 @@ class NativeBrowser(unittest.TestCase):
                                 headers={"Origin": origin, "X-Aicoder-Token": "ab"*32,
                                          "Content-Type": "text/plain;charset=UTF-8"},
                                 method="POST")
-                            with urllib.request.urlopen(req, timeout=15) as response:
-                                return json.load(response)
+                            try:
+                                with urllib.request.urlopen(req, timeout=15) as response:
+                                    return json.load(response)
+                            except urllib.error.HTTPError as exc:
+                                # Expected application rejections use HTTP 400.
+                                # Do not swallow transport failures or other statuses.
+                                if exc.code != 400:
+                                    raise
+                                with exc:
+                                    rejection = json.load(exc)
+                                self.assertIn("error", rejection)
+                                return rejection
 
                         # Use the actual persisted project and plan identities,
                         # not a mock API or an operator-reported execution.
@@ -135,7 +146,9 @@ class NativeBrowser(unittest.TestCase):
                         self.assertEqual(result["status"], "completed")
                         self.assertEqual(result["completed"][2]["output"], "world")
                         self.assertEqual((Path(root)/"workspace"/"output.txt").read_text(), "world")
+                        print("Native HTTP authorized write/edit/read and file contents verified", flush=True)
                         self.assertIn("error", post(batch))
+                        print("Native HTTP replay rejection verified", flush=True)
                         batch["execution_id"] = "http-cancel-fixture"
                         batch["calls"] = [{"tool":"write","arguments":{"path":"output.txt","content":"unexpected"}}]
                         responses = queue.Queue()
