@@ -1070,6 +1070,111 @@ fn native_build_preflight(
     }))
 }
 
+/// Bounded, explicit operator batch. The registry lock remains held by the
+/// caller throughout dispatch, preventing concurrent plan changes in this
+/// server. No model, shell or external integration is invoked.
+fn native_build_dispatch(
+    projects: &crate::workspace_projects::ProjectStore,
+    plans: &crate::workspace_plans::PlanStore,
+    request: &serde_json::Value,
+    cancellation: &crate::agent::CancellationToken,
+    state_dir: &std::path::Path,
+) -> std::io::Result<serde_json::Value> {
+    use serde_json::{Value, json};
+    let field = |name: &str| request.get(name).and_then(Value::as_str).unwrap_or("");
+    if request.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Err(std::io::Error::other("Explicit Build confirmation required"));
+    }
+    let revision = request
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| std::io::Error::other("Revision required"))?;
+    let calls = request
+        .get("calls")
+        .and_then(Value::as_array)
+        .filter(|calls| !calls.is_empty() && calls.len() <= 16)
+        .ok_or_else(|| std::io::Error::other("Expected 1 to 16 tool calls"))?;
+    let mut validated = Vec::new();
+    for call in calls {
+        let name = call.get("tool").and_then(Value::as_str).unwrap_or("");
+        if !matches!(name, "read" | "ls" | "grep" | "find" | "write" | "edit") {
+            return Err(std::io::Error::other("Build tool not allowed"));
+        }
+        let args: std::collections::BTreeMap<String, Value> = serde_json::from_value(
+            call.get("arguments").cloned().unwrap_or(Value::Null),
+        )
+        .map_err(std::io::Error::other)?;
+        // Explicit paths only; no absolute paths or dot-prefixed components.
+        // Keep application metadata and Git internals out of mutation scope.
+        if matches!(name, "write" | "edit") {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            if path.is_empty()
+                || path.split(['/', '\\']).any(|part| part.starts_with('.'))
+                || std::path::Path::new(path).is_absolute()
+                || path.contains(':')
+            {
+                return Err(std::io::Error::other("Build mutation path not allowed"));
+            }
+        }
+        validated.push((name, args));
+    }
+    let permit = plans.claim_native_build(
+        projects,
+        field("id"),
+        field("plan_id"),
+        revision,
+        field("execution_id"),
+    )?;
+    let workspace = crate::tools::Workspace::new(permit.workdir())
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    if workspace.root() != permit.workdir() {
+        return Err(std::io::Error::other("Workspace identity changed"));
+    }
+    // Never authorize writes in a workspace containing application state.
+    let state = state_dir.canonicalize()?;
+    if state.starts_with(workspace.root()) || workspace.root().starts_with(&state) {
+        return Err(std::io::Error::other("Application state overlaps workspace"));
+    }
+    let tools = [
+        workspace.read_tool(),
+        workspace.ls_tool(),
+        workspace.grep_tool(),
+        workspace.find_tool(),
+        workspace.write_tool(),
+        workspace.edit_tool(),
+    ];
+    let mut outcomes = Vec::new();
+    for (index, (name, mut args)) in validated.into_iter().enumerate() {
+        let sequence = index + 1;
+        permit.validate(projects, plans)?;
+        if cancellation.is_cancelled() {
+            plans.native_tool_evidence(&permit, sequence, name, "cancelled")?;
+            return Ok(json!({"status":"cancelled","completed":outcomes}));
+        }
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .ok_or_else(|| std::io::Error::other("Build tool missing"))?;
+        if let Some(prepare) = &tool.prepare_arguments {
+            args = prepare(args);
+        }
+        plans.native_tool_evidence(&permit, sequence, name, "started")?;
+        let result = (tool.execute)(
+            cancellation.clone(),
+            format!("{}-{sequence}", permit.execution_id()),
+            args,
+            std::sync::Arc::new(|_| {}),
+        );
+        let phase = if result.is_ok() { "succeeded" } else { "failed" };
+        plans.native_tool_evidence(&permit, sequence, name, phase)?;
+        outcomes.push(json!({"sequence":sequence,"tool":name,"status":phase}));
+        if result.is_err() || cancellation.is_cancelled() {
+            return Ok(json!({"status":"stopped","completed":outcomes}));
+        }
+    }
+    Ok(json!({"status":"completed","completed":outcomes}))
+}
+
 /// Metadata-only project administration. Selecting a project here never
 /// switches the live agent or injects another project's memory.
 fn project_request(
@@ -1099,6 +1204,13 @@ fn project_request(
             };
             match field("action") {
                 "plan_native_build_preflight" => native_build_preflight(store, &plans, &request),
+                "plan_native_build_dispatch" => native_build_dispatch(
+                    store,
+                    &plans,
+                    &request,
+                    &crate::agent::CancellationToken::new(),
+                    &crate::config::agent_dir(),
+                ),
                 "plan_execution_list" => {
                     Ok(json!({"executions":plans.list_executions(id, plan_id)?}))
                 }
@@ -1825,6 +1937,58 @@ mod tests {
                 tool.name
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_build_dispatch_writes_only_with_fresh_claim() {
+        let root = std::env::temp_dir().join(format!("aicoder-dispatch-{}", uuid::Uuid::new_v4()));
+        let workdir = root.join("workspace");
+        let state = root.join("state");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut projects =
+            crate::workspace_projects::ProjectStore::open(&state.join("registry")).unwrap();
+        let project = projects.create("A", &workdir).unwrap();
+        let plans = crate::workspace_plans::PlanStore::open(&state.join("plans")).unwrap();
+        let plan = plans.create(&project, "Build", "Scope").unwrap();
+        plans
+            .decide(
+                &project,
+                &plan.id,
+                1,
+                crate::workspace_plans::Approval::Approved,
+            )
+            .unwrap();
+        let token = crate::agent::CancellationToken::new();
+        let mut request = serde_json::json!({
+            "id": project,
+            "plan_id": plan.id,
+            "revision": 2,
+            "execution_id": "dispatch-one",
+            "confirm": true,
+            "calls": [{"tool":"bash","arguments":{}}],
+        });
+        assert!(native_build_dispatch(&projects, &plans, &request, &token, &state).is_err());
+        request["calls"] = serde_json::json!([
+            {"tool":"write","arguments":{"path":"output.txt","content":"hello"}}
+        ]);
+        let result = native_build_dispatch(&projects, &plans, &request, &token, &state).unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("output.txt")).unwrap(),
+            "hello"
+        );
+        assert!(native_build_dispatch(&projects, &plans, &request, &token, &state).is_err());
+        request["execution_id"] = serde_json::json!("dispatch-two");
+        request["calls"][0]["arguments"]["content"] = serde_json::json!("changed");
+        token.cancel();
+        let result = native_build_dispatch(&projects, &plans, &request, &token, &state).unwrap();
+        assert_eq!(result["status"], "cancelled");
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("output.txt")).unwrap(),
+            "hello"
+        );
+        drop(projects);
         std::fs::remove_dir_all(root).unwrap();
     }
 

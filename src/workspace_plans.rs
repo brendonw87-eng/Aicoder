@@ -439,6 +439,10 @@ impl NativeBuildPermit {
         &self.execution_id
     }
 
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
     /// Check again at each future dispatch boundary while holding the project
     /// registry lock. This is authorization, not a filesystem sandbox.
     pub fn validate(
@@ -516,6 +520,42 @@ impl PlanStore {
         // Fail closed if approval changed during claim. Never erase a claim.
         permit.validate(projects, self)?;
         Ok(permit)
+    }
+}
+
+impl PlanStore {
+    /// Append immutable execution evidence, never operator-supplied results.
+    pub fn native_tool_evidence(
+        &self,
+        permit: &NativeBuildPermit,
+        sequence: usize,
+        tool: &str,
+        phase: &str,
+    ) -> io::Result<()> {
+        let dir = self.root.join(".native-build-claims").join(".v2");
+        let name = format!(
+            "event-{}-{sequence:04}-{phase}.json",
+            permit.execution_id.to_ascii_lowercase()
+        );
+        let evidence = serde_json::json!({
+            "project": permit.project,
+            "plan_id": permit.plan_id,
+            "revision": permit.approved_revision,
+            "execution_id": permit.execution_id,
+            "sequence": sequence,
+            "tool": tool,
+            "phase": phase,
+        });
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(name))?;
+        file.write_all(&serde_json::to_vec(&evidence).map_err(io::Error::other)?)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        fs::File::open(&dir)?.sync_all()?;
+        Ok(())
     }
 }
 
