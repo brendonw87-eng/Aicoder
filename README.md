@@ -210,3 +210,14 @@ Windows DPAPI callers have a ten-second response deadline and a single in-flight
 native operation limit; a timed-out native call is not forcibly cancelled.
 Windows durable record persistence, crash recovery, rotation and Linux keyring
 provisioning remain outstanding. No live tokens or inference are wired.
+
+### Dormant Windows durable credential state
+
+A Windows-only DPAPI record transaction uses an exclusive OS file handle,
+same-directory flushed temporary state and write-through replacement. Generation
+checks reject stale rotation/deletion; deletion publishes a tombstone and blocks
+implicit recreation. This is logical deletion, not secure erasure or provider
+revocation. It assumes a trusted owner-controlled directory; rollback by a
+same-user filesystem adversary and abrupt power-loss durability have not been
+established. Native synthetic Windows regression acceptance is mandatory before
+activation. No live credentials, catalog activation or inference are connected.

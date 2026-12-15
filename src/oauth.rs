@@ -3146,6 +3146,249 @@ pub mod chatgpt_registration {
             }
         }
 
+        /// Windows-only durable state. Only the native DPAPI adapter may create
+        /// or recover its payload. A tombstone is retained after deletion so a
+        /// missing or interrupted write cannot silently resurrect an old record.
+        #[cfg(windows)]
+        pub mod windows_record {
+            use super::{AccountBinding, ProtectedRecord, VerifiedIdentity, WindowsDpapi, invalid};
+            use std::{
+                fs::{self, File, OpenOptions},
+                io::{Read, Write},
+                os::windows::fs::{MetadataExt, OpenOptionsExt},
+                path::{Path, PathBuf},
+            };
+
+            const LIMIT: usize = super::MAX_SECRET * 6 + 4096;
+            const REPARSE_POINT: u32 = 0x400;
+
+            #[derive(serde::Serialize, serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct State {
+                version: u32,
+                binding: String,
+                generation: u64,
+                record: Option<ProtectedRecord>,
+            }
+
+            /// Open the exclusive, non-inheritable OS file handle for this
+            /// transaction. A process crash releases the handle automatically.
+            fn lock(directory: &Path) -> super::super::super::Result<File> {
+                let metadata = fs::symlink_metadata(directory)
+                    .map_err(|_| invalid("Cannot inspect Windows credential directory"))?;
+                if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+                    return Err(invalid("Unsafe Windows credential directory"));
+                }
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .share_mode(0)
+                    .custom_flags(0x00200000)
+                    .open(directory.join("chatgpt-record.lock"))
+                    .map_err(|_| invalid("Windows credential transaction unavailable"))?;
+                let metadata = file
+                    .metadata()
+                    .map_err(|_| invalid("Cannot inspect Windows credential lock"))?;
+                if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+                    return Err(invalid("Unsafe Windows credential lock"));
+                }
+                Ok(file)
+            }
+
+            fn state_path(directory: &Path) -> PathBuf {
+                directory.join("chatgpt-protected-state.json")
+            }
+
+            fn read_state(directory: &Path) -> super::super::super::Result<Option<State>> {
+                let path = state_path(directory);
+                let file = match OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .custom_flags(0x00200000)
+                    .open(path)
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(_) => return Err(invalid("Cannot open Windows credential state")),
+                };
+                let metadata = file
+                    .metadata()
+                    .map_err(|_| invalid("Cannot inspect Windows credential state"))?;
+                if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+                    return Err(invalid("Unsafe Windows credential state"));
+                }
+                let mut bytes = Vec::new();
+                file.take((LIMIT + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| invalid("Cannot read Windows credential state"))?;
+                if bytes.len() > LIMIT {
+                    return Err(invalid("Oversized Windows credential state"));
+                }
+                let state: State = serde_json::from_slice(&bytes)
+                    .map_err(|_| invalid("Malformed Windows credential state"))?;
+                if state.version != 1 || state.generation == 0 {
+                    return Err(invalid("Invalid Windows credential state"));
+                }
+                Ok(Some(state))
+            }
+
+            fn write_state(directory: &Path, state: &State) -> super::super::super::Result<()> {
+                use std::os::windows::ffi::OsStrExt;
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn MoveFileExW(old: *const u16, new: *const u16, flags: u32) -> i32;
+                }
+                let bytes = serde_json::to_vec(state)
+                    .map_err(|_| invalid("Cannot encode Windows credential state"))?;
+                if bytes.len() > LIMIT {
+                    return Err(invalid("Oversized Windows credential state"));
+                }
+                let temp = directory.join(format!(".dpapi-{}.tmp", uuid::Uuid::new_v4()));
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(0)
+                    .open(&temp)
+                    .map_err(|_| invalid("Cannot create Windows credential state"))?;
+                let result = (|| {
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                    drop(file);
+                    let wide = |path: &Path| {
+                        path.as_os_str()
+                            .encode_wide()
+                            .chain(std::iter::once(0))
+                            .collect::<Vec<_>>()
+                    };
+                    let old = wide(&temp);
+                    let new = wide(&state_path(directory));
+                    // SAFETY: both buffers are NUL-terminated and live for the
+                    // call. Same-directory replacement; no cross-volume copy.
+                    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 1 | 8) } == 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    let _ = fs::remove_file(&temp);
+                    return Err(invalid("Cannot commit Windows credential state"));
+                }
+                Ok(())
+            }
+
+            fn verify_state(
+                state: &State,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::super::Result<()> {
+                if state.binding != super::binding_key(binding, identity)? {
+                    return Err(invalid("Windows credential identity mismatch"));
+                }
+                Ok(())
+            }
+
+            /// The caller supplies an owner-controlled directory. DPAPI, not
+            /// inherited directory permissions, protects credential contents.
+            pub fn create(
+                directory: &Path,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+                secret: &[u8],
+            ) -> super::super::super::Result<()> {
+                let _guard = lock(directory)?;
+                if read_state(directory)?.is_some() {
+                    return Err(invalid("Windows credential state already exists"));
+                }
+                let record = ProtectedRecord::create(&WindowsDpapi, binding, identity, secret)?;
+                write_state(
+                    directory,
+                    &State {
+                        version: 1,
+                        binding: super::binding_key(binding, identity)?,
+                        generation: 1,
+                        record: Some(record),
+                    },
+                )
+            }
+
+            pub fn recover(
+                directory: &Path,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::super::Result<(u64, Vec<u8>)> {
+                let _guard = lock(directory)?;
+                let state = read_state(directory)?
+                    .ok_or_else(|| invalid("Windows credential state absent"))?;
+                verify_state(&state, binding, identity)?;
+                let record = state
+                    .record
+                    .ok_or_else(|| invalid("Windows credential state deleted"))?;
+                Ok((
+                    state.generation,
+                    record.recover(&WindowsDpapi, binding, identity)?,
+                ))
+            }
+
+            /// Compare-and-swap the current generation. Validate the old
+            /// ciphertext before replacing it; stale writers fail closed.
+            pub fn rotate(
+                directory: &Path,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+                expected_generation: u64,
+                secret: &[u8],
+            ) -> super::super::super::Result<()> {
+                let _guard = lock(directory)?;
+                let mut state = read_state(directory)?
+                    .ok_or_else(|| invalid("Windows credential state absent"))?;
+                verify_state(&state, binding, identity)?;
+                if state.generation != expected_generation {
+                    return Err(invalid("Stale Windows credential generation"));
+                }
+                let old = state
+                    .record
+                    .as_ref()
+                    .ok_or_else(|| invalid("Windows credential state deleted"))?;
+                old.recover(&WindowsDpapi, binding, identity)?;
+                state.generation = state
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("Windows credential generation exhausted"))?;
+                state.record = Some(ProtectedRecord::create(
+                    &WindowsDpapi,
+                    binding,
+                    identity,
+                    secret,
+                )?);
+                write_state(directory, &state)
+            }
+
+            /// Publish a tombstone instead of unlinking the active state.
+            /// This is logical deletion, not secure erasure or token revocation.
+            pub fn delete(
+                directory: &Path,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+                expected_generation: u64,
+            ) -> super::super::super::Result<()> {
+                let _guard = lock(directory)?;
+                let mut state = read_state(directory)?
+                    .ok_or_else(|| invalid("Windows credential state absent"))?;
+                verify_state(&state, binding, identity)?;
+                if state.generation != expected_generation || state.record.is_none() {
+                    return Err(invalid("Stale or deleted Windows credential state"));
+                }
+                state.generation = state
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("Windows credential generation exhausted"))?;
+                state.record = None;
+                write_state(directory, &state)
+            }
+        }
+
         #[cfg(windows)]
         pub struct WindowsDpapi;
 
@@ -3810,6 +4053,41 @@ pub mod chatgpt_registration {
             let mut corrupt = record;
             corrupt.truncate(1);
             assert!(backend.open("fixture-a", &corrupt).is_err());
+
+            use protected_storage::windows_record;
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-dpapi-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let identity = VerifiedIdentity {
+                subject: "fixture-subject".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            let binding = AccountBinding::from_verified(&directory, &identity).unwrap();
+            windows_record::create(&directory, &binding, &identity, b"first").unwrap();
+            assert!(windows_record::create(&directory, &binding, &identity, b"other").is_err());
+            assert_eq!(
+                windows_record::recover(&directory, &binding, &identity).unwrap(),
+                (1, b"first".to_vec())
+            );
+            windows_record::rotate(&directory, &binding, &identity, 1, b"second").unwrap();
+            assert!(windows_record::rotate(&directory, &binding, &identity, 1, b"stale").is_err());
+            assert_eq!(
+                windows_record::recover(&directory, &binding, &identity).unwrap(),
+                (2, b"second".to_vec())
+            );
+            let mut wrong = identity.clone();
+            wrong.subject = "other".into();
+            assert!(windows_record::delete(&directory, &binding, &wrong, 2).is_err());
+            let path = directory.join("chatgpt-protected-state.json");
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"broken").unwrap();
+            assert!(windows_record::recover(&directory, &binding, &identity).is_err());
+            std::fs::write(&path, original).unwrap();
+            windows_record::delete(&directory, &binding, &identity, 2).unwrap();
+            assert!(windows_record::recover(&directory, &binding, &identity).is_err());
+            assert!(windows_record::create(&directory, &binding, &identity, b"resurrect").is_err());
+            assert!(windows_record::rotate(&directory, &binding, &identity, 2, b"stale").is_err());
+            std::fs::remove_dir_all(directory).unwrap();
         }
 
         #[cfg(target_os = "linux")]
