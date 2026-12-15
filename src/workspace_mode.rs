@@ -662,13 +662,36 @@ fn serve_local_chat_with_ready(
     let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String, bool)>(1);
     let expires = ssh_forward_duration.map(|duration| std::time::Instant::now() + duration);
     let revoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let devices = std::sync::Arc::new(std::sync::Mutex::new(DeviceCredentials::default()));
     if ssh_forward_duration.is_some() {
         let revoked = revoked.clone();
+        let devices = devices.clone();
         std::thread::spawn(move || {
-            let mut input = String::new();
-            // Any input or EOF permanently revokes this lease. No HTTP route
-            // can reset the flag or grant a new lease.
-            let _ = std::io::stdin().read_line(&mut input);
+            loop {
+                let mut input = String::new();
+                if !matches!(std::io::stdin().read_line(&mut input), Ok(n) if n > 0) {
+                    break;
+                }
+                let command = input.trim();
+                let Ok(mut registry) = devices.lock() else {
+                    break;
+                };
+                if command == "add-device" {
+                    if let Some((id, credential)) = registry.issue() {
+                        println!("Private device {id} URL: http://127.0.0.1:{port}/#{credential}");
+                    } else {
+                        println!("Device credential limit reached.");
+                    }
+                } else if let Some(id) = command.strip_prefix("revoke-device ") {
+                    if registry.revoke(id) {
+                        println!("Device {id} revoked.");
+                    } else {
+                        println!("Unknown device.");
+                    }
+                } else {
+                    break;
+                }
+            }
             revoked.store(true, std::sync::atomic::Ordering::SeqCst);
         });
     }
@@ -681,7 +704,9 @@ fn serve_local_chat_with_ready(
         println!(
             "On the client: ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -L 127.0.0.1:{port}:127.0.0.1:{port} user@host"
         );
-        println!("Use the same private localhost workspace URL on the client.");
+        println!("Type add-device in the host terminal to issue a distinct private URL.");
+        println!("Type revoke-device ID to revoke one device without affecting others.");
+        println!("Keep the original workspace URL on the host; do not share it.");
         println!(
             "Do not expose the HTTP port. Press Enter in this host terminal to revoke this entire lease permanently."
         );
@@ -705,6 +730,7 @@ fn serve_local_chat_with_ready(
                 let projects = projects.clone();
                 let workdir = workdir.clone();
                 let revoked = revoked.clone();
+                let devices = devices.clone();
                 workers.push(std::thread::spawn(move || {
                 if socket.set_read_timeout(Some(Duration::from_secs(5))).is_err()
                     || socket.set_write_timeout(Some(Duration::from_secs(5))).is_err() { return; }
@@ -729,7 +755,14 @@ fn serve_local_chat_with_ready(
                     }
                     let route = if header.starts_with("POST /switch HTTP/1.1\r\n") { "switch" } else if header.starts_with("POST /projects HTTP/1.1\r\n") { "projects" } else if header.starts_with("POST /cancel HTTP/1.1\r\n") { "cancel" } else if header.starts_with("POST /history HTTP/1.1\r\n") { "history" } else { "chat" };
                     let normalized = header.replacen("POST /switch HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /projects HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /cancel HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1).replacen("POST /history HTTP/1.1\r\n", "POST /chat HTTP/1.1\r\n", 1);
-                    let Some(length) = chat_request_length(&normalized, port, &token) else { return Ok(None) };
+                    let accepted = if chat_request_length(&normalized, port, &token).is_some() {
+                        token.clone()
+                    } else {
+                        let Ok(registry) = devices.lock() else { return Ok(None) };
+                        let Some(credential) = registry.match_request(&normalized, port) else { return Ok(None) };
+                        credential
+                    };
+                    let Some(length) = chat_request_length(&normalized, port, &accepted) else { return Ok(None) };
                     let mut body = vec![0; length];
                     for chunk in body.chunks_mut(1024) {
                         if std::time::Instant::now() >= deadline { return Ok(None); }
@@ -737,6 +770,7 @@ fn serve_local_chat_with_ready(
                     }
                     let Ok(body) = String::from_utf8(body) else { return Ok(None) };
                     if revoked.load(std::sync::atomic::Ordering::SeqCst) || !workspace_lease_allows(expires, std::time::Instant::now()) { return Ok(None); }
+                    if accepted != token && !devices.lock().is_ok_and(|registry| registry.contains(&accepted)) { return Ok(None); }
                     if route == "history" || route == "projects" || route == "switch" { return Ok(Some((route.into(), body, String::new()))); }
                     let Some((turn, prompt)) = body.split_once('\n') else { return Ok(None) };
                     if turn.len() != 32 || !turn.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(None); }
@@ -3121,6 +3155,45 @@ fn ssh_forward_duration(value: &str) -> Result<std::time::Duration, &'static str
     Ok(std::time::Duration::from_secs(minutes * 60))
 }
 
+// Credentials are ephemeral, host-issued bearer capabilities, not hardware IDs.
+#[derive(Default)]
+struct DeviceCredentials {
+    entries: std::collections::BTreeMap<String, String>,
+    issued: usize,
+}
+
+impl DeviceCredentials {
+    fn issue(&mut self) -> Option<(String, String)> {
+        if self.issued >= 16 {
+            return None;
+        }
+        self.issued += 1;
+        let id = self.issued.to_string();
+        let credential = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        self.entries.insert(id.clone(), credential.clone());
+        Some((id, credential))
+    }
+
+    fn revoke(&mut self, id: &str) -> bool {
+        self.entries.remove(id).is_some()
+    }
+
+    fn contains(&self, credential: &str) -> bool {
+        self.entries.values().any(|value| value == credential)
+    }
+
+    fn match_request(&self, header: &str, port: u16) -> Option<String> {
+        self.entries
+            .values()
+            .find(|credential| chat_request_length(header, port, credential).is_some())
+            .cloned()
+    }
+}
+
 fn workspace_lease_allows(expires: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     expires.is_none_or(|deadline| now < deadline)
 }
@@ -3198,6 +3271,32 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_credentials_are_distinct_bounded_and_selectively_revocable() {
+        let mut registry = DeviceCredentials::default();
+        let (first, a) = registry.issue().unwrap();
+        let (second, b) = registry.issue().unwrap();
+        assert_ne!(first, second);
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 64);
+        let header = |token: &str| {
+            format!(
+                "POST /chat HTTP/1.1\r\nHost: 127.0.0.1:1234\r\nOrigin: http://127.0.0.1:1234\r\nX-Aicoder-Token: {token}\r\nContent-Type: text/plain;charset=UTF-8\r\nContent-Length: 2\r\n\r\n"
+            )
+        };
+        assert_eq!(registry.match_request(&header(&a), 1234), Some(a.clone()));
+        assert!(registry.match_request(&header(&a), 4321).is_none());
+        assert!(registry.revoke(&first));
+        assert!(!registry.contains(&a));
+        assert!(registry.match_request(&header(&a), 1234).is_none());
+        assert_eq!(registry.match_request(&header(&b), 1234), Some(b));
+        assert!(!registry.revoke(&first));
+        for _ in 0..14 {
+            assert!(registry.issue().is_some());
+        }
+        assert!(registry.issue().is_none());
+    }
 
     #[test]
     fn ssh_forwarding_lease_is_bounded_and_expires_without_changing_local_default() {

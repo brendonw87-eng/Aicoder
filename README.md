@@ -129,3 +129,23 @@ goshcoder run -tools "fix the tests"   # one-shot run for scripts and CI
 ## Credits & License
 
 Built on [pi](https://github.com/earendil-works/pi) by Mario Zechner and the pi extensions credited in [NOTICE](NOTICE) (not affiliated with or endorsed by them). Licensed under the [MIT License](LICENSE).
+
+
+## Aicoder graphical workspace: experimental remote access
+
+The workspace listens only on IPv4 localhost. For an explicitly time-limited
+remote session, start `goshcoder workspace --subscription-model provider/model --ssh-forward-minutes 30`.
+Use a separately configured SSH server and an SSH client with verified host keys
+to forward the exact localhost port shown in the host terminal. Do not expose
+the HTTP listener or share the original host workspace URL.
+
+In that same host terminal, type `add-device` to generate a separate private
+URL for one client, and `revoke-device ID` (using its displayed numeric ID)
+to revoke that credential. A maximum of 16 credentials may be issued per
+lease. Press Enter on an empty line to revoke the whole lease; EOF and
+unrecognized commands also revoke it. All credentials expire with the lease.
+These are bearer credentials, not hardware-bound identities; protect the URLs
+and SSH account. Revocation blocks new admissions, not previously admitted
+operations. SSH server configuration, physical iPhone testing and individual
+device browser acceptance are separate requirements. The workspace continues
+to reject metered model authentication.
