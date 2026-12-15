@@ -2590,6 +2590,19 @@ mod tests {
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         };
+        let request_options = || RequestOptions {
+            cancellation: crate::agent::CancellationToken::new(),
+            thinking_level: crate::llm::THINKING_OFF.to_owned(),
+            thinking_budgets: None,
+            temperature: None,
+            max_tokens: None,
+            tool_choice: None,
+            cache_retention: None,
+            session_id: "audit-budget-fixture".into(),
+            assistant_event_listener: None,
+            required_auth: None,
+            has_steering: None,
+        };
         let model = crate::llm::Model::default();
         let budget = Arc::new(Mutex::new(None));
         let count = Arc::new(AtomicUsize::new(0));
@@ -2621,21 +2634,21 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        assert!(responder(&model, &context, RequestOptions::default()).is_err());
+        assert!(responder(&model, &context, request_options()).is_err());
         {
             let _turn = AuditTurnGuard::begin(&budget).unwrap();
             for _ in 0..12 {
                 // Every invocation gets a fresh token and an empty transcript,
                 // modeling history replacement or compaction.
                 context.messages.clear();
-                responder(&model, &context, RequestOptions::default()).unwrap();
+                responder(&model, &context, request_options()).unwrap();
             }
-            assert!(responder(&model, &context, RequestOptions::default()).is_err());
+            assert!(responder(&model, &context, request_options()).is_err());
             assert_eq!(count.load(Ordering::SeqCst), 12);
         }
         let _turn = AuditTurnGuard::begin(&budget).unwrap();
-        responder(&model, &context, RequestOptions::default()).unwrap();
-        let cancelled = RequestOptions::default();
+        responder(&model, &context, request_options()).unwrap();
+        let cancelled = request_options();
         cancelled.cancellation.cancel();
         assert!(responder(&model, &context, cancelled).is_err());
         assert_eq!(count.load(Ordering::SeqCst), 13);
@@ -2662,7 +2675,7 @@ mod tests {
             WorkspaceMode::Audit,
             Some(budget.clone()),
         );
-        assert!(responder(&model, &context, RequestOptions::default()).is_err());
+        assert!(responder(&model, &context, request_options()).is_err());
         assert_eq!(*budget.lock().unwrap(), Some((2, 0)));
         let cancelling: crate::agent::AssistantResponder = Arc::new(|_, _, options| {
             options.cancellation.cancel();
@@ -2684,7 +2697,7 @@ mod tests {
             WorkspaceMode::Audit,
             Some(budget.clone()),
         );
-        assert!(responder(&model, &context, RequestOptions::default()).is_err());
+        assert!(responder(&model, &context, request_options()).is_err());
         assert_eq!(*budget.lock().unwrap(), Some((3, 0)));
     }
 
