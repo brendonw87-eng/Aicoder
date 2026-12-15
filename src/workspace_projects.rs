@@ -280,13 +280,57 @@ impl ProjectStore {
         {
             return Err(invalid("Conversation does not belong to this project"));
         }
-        // Encode as data, not instructions; do not silently truncate UTF-8.
-        // Refuse oversized context so the operator can curate the memories.
-        let memory = serde_json::to_string(&project.memories).map_err(io::Error::other)?;
-        if memory.len() > 16 * 1024 {
-            return Err(invalid("Project memory context exceeds 16 KiB"));
-        }
+        let memory = self.retrieve_memory(id, "", 16 * 1024)?;
         Ok((project.workdir.clone(), memory))
+    }
+
+    /// Deterministic local lexical retrieval; keys identify curated sources.
+    /// Whole entries only, measured after JSON escaping, never truncated.
+    pub fn retrieve_memory(&self, id: &str, query: &str, budget: usize) -> io::Result<String> {
+        let project = self.get(id).ok_or_else(|| invalid("Unknown project"))?;
+        if !(2..=16384).contains(&budget) {
+            return Err(invalid("Invalid memory context budget"));
+        }
+        let terms: std::collections::BTreeSet<_> = query
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|term| term.chars().count() >= 3)
+            .map(str::to_lowercase)
+            .collect();
+        let mut ranked: Vec<_> = project
+            .memories
+            .iter()
+            .filter_map(|(key, value)| {
+                let name = key.to_lowercase();
+                let content = value.to_lowercase();
+                let priority = ["goal", "decision", "constraint", "requirement"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix));
+                let score: usize = terms
+                    .iter()
+                    .map(|term| {
+                        usize::from(name.contains(term)) * 3 + usize::from(content.contains(term))
+                    })
+                    .sum();
+                (priority || terms.is_empty() || score > 0).then_some((priority, score, key, value))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
+        let mut selected = BTreeMap::new();
+        for (_, _, key, value) in ranked {
+            selected.insert(key, value);
+            if serde_json::to_vec(&selected)
+                .map_err(io::Error::other)?
+                .len()
+                > budget
+            {
+                selected.remove(key);
+            }
+        }
+        serde_json::to_string(&selected).map_err(io::Error::other)
     }
 
     /// Council results are separate from curated memory and native session IDs.
@@ -543,6 +587,34 @@ mod tests {
     }
 
     #[test]
+    fn relevant_memory_prioritizes_curated_decisions_and_fits_serialized_budget() {
+        let root = std::env::temp_dir().join(format!("aicoder-retrieval-{}", uuid::Uuid::new_v4()));
+        let mut store = ProjectStore::open(&root).unwrap();
+        let a = store.create("A", &root).unwrap();
+        let b = store.create("B", &root).unwrap();
+        store
+            .put_memory(&a, "decision", "Use local storage")
+            .unwrap();
+        store.put_memory(&a, "aaa", "unrelated").unwrap();
+        store.put_memory(&a, "storage", "SQLite evidence").unwrap();
+        store.put_memory(&b, "secret", "other project").unwrap();
+        let result = store.retrieve_memory(&a, "storage", 60).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(data["decision"], "Use local storage");
+        assert_eq!(data["storage"], "SQLite evidence");
+        assert!(data.get("secret").is_none());
+        assert!(data.get("aaa").is_none());
+        assert!(result.len() <= 60);
+        assert_eq!(store.retrieve_memory(&a, "storage", 60).unwrap(), result);
+        store
+            .put_memory(&a, "unicode", &"雪\\\"".repeat(100))
+            .unwrap();
+        assert!(store.retrieve_memory(&a, "unicode", 60).unwrap().len() <= 60);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn project_memory_isolation_and_restart() {
         let root = std::env::temp_dir().join(format!("aicoder-test-{}", uuid::Uuid::new_v4()));
         let mut store = ProjectStore::open(&root).unwrap();
@@ -570,7 +642,12 @@ mod tests {
         store
             .put_memory(&b, "oversized", &"x".repeat(16 * 1024))
             .unwrap();
-        assert!(store.session_context(&b, None).is_err());
+        let (_, bounded) = store.session_context(&b, None).unwrap();
+        assert!(bounded.len() <= 16384);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&bounded).unwrap()["goal"],
+            "beta"
+        );
         store.delete_memory(&b, "oversized").unwrap();
         assert_eq!(store.memory(&a, "goal"), Some("alpha"));
         assert_eq!(store.memory(&b, "goal"), Some("beta"));

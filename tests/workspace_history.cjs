@@ -169,3 +169,20 @@ test('Council plan review stages proposal only and refuses cross-project reuse',
  h.elements.synthesisCouncil.value='one/model';await h.start();assert.equal(h.elements.reviewCouncilPlan.disabled,false);let reviewed=0;h.elements.reviewProposal.onclick=()=>reviewed++;h.elements.reviewCouncilPlan.onclick();assert.equal(h.elements.proposalJson.value,raw);assert.equal(reviewed,1);assert.equal(h.requests.length,1);
  h.ctx.memoryProject='project-b';h.elements.proposalJson.value='';h.elements.reviewCouncilPlan.onclick();assert.equal(h.elements.proposalJson.value,'');assert.equal(reviewed,1);
 });
+
+
+test('workspace navigation preserves controls and switches exactly one accessible view',()=>{
+ const start=source.indexOf('function showWorkspaceView(name)'),end=source.indexOf('function message(role,text)',start);
+ assert.ok(start>=0&&end>start);
+ const elements={};for(const name of ['Chat','Council','Memory','Plan']){elements['view'+name]={setAttribute(key,value){this[key]=value;}};elements[name.toLowerCase()+'View']={hidden:name!=='Chat'};}
+ const show=vm.runInNewContext(source.slice(start,end)+'\nshowWorkspaceView',{el:id=>elements[id]});
+ for(const name of ['Chat','Council','Memory','Plan']){elements['view'+name].onclick();for(const other of ['Chat','Council','Memory','Plan']){assert.equal(elements[other.toLowerCase()+'View'].hidden,other!==name);assert.equal(elements['view'+other]['aria-pressed'],String(other===name));}}
+ assert.equal(show('unknown'),false);assert.equal(elements.planView.hidden,false);
+});
+test('responsive workspace retains unique original controls and initial Chat view',()=>{
+ const page=source.slice(source.indexOf('const LIVE_CHAT_PAGE:'),source.indexOf('</script>',source.indexOf('const LIVE_CHAT_PAGE:')));
+ for(const id of ['projects','conversationList','messages','form','send','stop','startCouncil','cancelCouncil','memoryList','saveMemory','approvePlan','startBuild','reviewCouncilPlan'])assert.equal(page.split('id="'+id+'"').length,2,id);
+ assert.match(page,/grid-template-columns:minmax\(230px,280px\)/);assert.match(page,/@media\(max-width:700px\)/);
+ assert.match(page,/id="chatView" class="workspace-panel" aria-label="Conversation">/);
+ for(const view of ['council','memory','plan'])assert.match(page,new RegExp('id="'+view+'View"[^>]* hidden>'));
+});
