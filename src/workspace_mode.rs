@@ -1036,6 +1036,40 @@ pub fn chat_request_length(header: &str, port: u16, token: &str) -> Option<usize
     (size > 0 && size <= 65536).then_some(size)
 }
 
+/// Explicit authorization-only boundary. A preflight consumes its unique
+/// identity; it cannot be resumed, converted to a write session, or used as
+/// an execution receipt. No model or tool is invoked here.
+fn native_build_preflight(
+    projects: &crate::workspace_projects::ProjectStore,
+    plans: &crate::workspace_plans::PlanStore,
+    request: &serde_json::Value,
+) -> std::io::Result<serde_json::Value> {
+    use serde_json::{Value, json};
+    if request.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Err(std::io::Error::other(
+            "Explicit preflight confirmation required",
+        ));
+    }
+    let field = |name: &str| request.get(name).and_then(Value::as_str).unwrap_or("");
+    let revision = request
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| std::io::Error::other("Revision required"))?;
+    let permit = plans.claim_native_build(
+        projects,
+        field("id"),
+        field("plan_id"),
+        revision,
+        field("execution_id"),
+    )?;
+    permit.validate(projects, plans)?;
+    Ok(json!({
+        "execution_id": permit.execution_id(),
+        "status": "preflight_consumed",
+        "execution_enabled": false,
+    }))
+}
+
 /// Metadata-only project administration. Selecting a project here never
 /// switches the live agent or injects another project's memory.
 fn project_request(
@@ -1064,6 +1098,7 @@ fn project_request(
                     .ok_or_else(|| std::io::Error::other("Revision required"))
             };
             match field("action") {
+                "plan_native_build_preflight" => native_build_preflight(store, &plans, &request),
                 "plan_execution_list" => {
                     Ok(json!({"executions":plans.list_executions(id, plan_id)?}))
                 }
@@ -1790,6 +1825,39 @@ mod tests {
                 tool.name
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_build_preflight_requires_confirmation_and_cannot_replay() {
+        let root =
+            std::env::temp_dir().join(format!("aicoder-preflight-{}", uuid::Uuid::new_v4()));
+        let mut projects =
+            crate::workspace_projects::ProjectStore::open(&root.join("registry")).unwrap();
+        let project = projects.create("A", &root).unwrap();
+        let plans = crate::workspace_plans::PlanStore::open(&root.join("plans")).unwrap();
+        let plan = plans.create(&project, "Build", "Scope").unwrap();
+        plans
+            .decide(
+                &project,
+                &plan.id,
+                1,
+                crate::workspace_plans::Approval::Approved,
+            )
+            .unwrap();
+        let mut request = serde_json::json!({
+            "id": project,
+            "plan_id": plan.id,
+            "revision": 2,
+            "execution_id": "preflight-one",
+        });
+        assert!(native_build_preflight(&projects, &plans, &request).is_err());
+        request["confirm"] = serde_json::json!(true);
+        let result = native_build_preflight(&projects, &plans, &request).unwrap();
+        assert_eq!(result["execution_enabled"], false);
+        assert_eq!(result["status"], "preflight_consumed");
+        assert!(native_build_preflight(&projects, &plans, &request).is_err());
+        drop(projects);
         std::fs::remove_dir_all(root).unwrap();
     }
 

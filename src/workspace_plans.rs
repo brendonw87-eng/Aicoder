@@ -486,7 +486,13 @@ impl PlanStore {
         // be claimed under a different project or revision.
         let dir = self.root.join(".native-build-claims");
         fs::create_dir_all(&dir)?;
-        let path = dir.join(execution_id.to_ascii_lowercase());
+        let claims = dir.join(".v2");
+        fs::create_dir_all(&claims)?;
+        let path = claims.join(format!("claim-{}", execution_id.to_ascii_lowercase()));
+        // Also honor claims written by the initial unprefixed implementation.
+        if dir.join(execution_id.to_ascii_lowercase()).exists() {
+            return Err(invalid("Native execution identity already claimed"));
+        }
         use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -501,6 +507,12 @@ impl PlanStore {
         });
         file.write_all(&serde_json::to_vec(&evidence).map_err(io::Error::other)?)?;
         file.sync_all()?;
+        #[cfg(unix)]
+        {
+            fs::File::open(&claims)?.sync_all()?;
+            fs::File::open(&dir)?.sync_all()?;
+            fs::File::open(&self.root)?.sync_all()?;
+        }
         // Fail closed if approval changed during claim. Never erase a claim.
         permit.validate(projects, self)?;
         Ok(permit)
