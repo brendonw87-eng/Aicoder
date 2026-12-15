@@ -1417,6 +1417,24 @@ fn native_model_build_request(
     )
 }
 
+// Compatible with the supported Rust toolchains, without deprecated APIs.
+fn reserve_model_request(count: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut current = count.load(Ordering::SeqCst);
+    while current < 12 {
+        match count.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+
 fn run_model_build(
     projects: &BuildRegistry,
     state_dir: &std::path::Path,
@@ -1513,11 +1531,7 @@ fn run_model_build(
             }
         }
         if !build_tool_set_allowed(context.tools.iter().map(|tool| tool.name.as_str()))
-            || request_count
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                    (count < 12).then_some(count + 1)
-                })
-                .is_err()
+            || !reserve_model_request(&request_count)
         {
             return Err("Build model budget or tool policy violated".into());
         }
@@ -2567,8 +2581,116 @@ mod tests {
                 );
             }
         }
+        // The model keeps requesting one valid read per turn. The thirteenth
+        // provider invocation must never occur, even though tool budget remains.
+        request["execution_id"] = serde_json::json!("model-request-budget");
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        let repeated: crate::agent::AssistantResponder = Arc::new(move |_, _, options| {
+            assert_eq!(options.max_tokens, Some(4096));
+            let step = counter.fetch_add(1, Ordering::SeqCst);
+            assert!(step < 12);
+            Ok(AssistantMessage {
+                content: vec![ContentBlock::ToolCall(ToolCall {
+                    id: format!("read-{step}"),
+                    name: "read".into(),
+                    arguments: serde_json::from_value(serde_json::json!({"path":"output.txt"}))
+                        .unwrap(),
+                    thought_signature: String::new(),
+                    namespace: String::new(),
+                })],
+                stop_reason: crate::stream::STOP_TOOL_USE.into(),
+                ..Default::default()
+            })
+        });
+        let result = run_model_build(
+            &projects,
+            &state,
+            &request,
+            &token,
+            crate::llm::Model::default(),
+            repeated,
+        )
+        .unwrap();
+        assert_eq!(result["status"], "stopped");
+        assert_eq!(result["model_requests"], 12);
+        assert_eq!(result["tool_calls"], 12);
+        assert_eq!(count.load(Ordering::SeqCst), 12);
+
+        // Revoke the approved revision while a provider response is in flight.
+        request["execution_id"] = serde_json::json!("model-revoked");
+        let plan_store = state.join("workspace-plans");
+        let project_id = project.clone();
+        let plan_id = plan.id.clone();
+        let revoked: crate::agent::AssistantResponder = Arc::new(move |_, _, _| {
+            crate::workspace_plans::PlanStore::open(&plan_store)
+                .unwrap()
+                .revise(
+                    &project_id,
+                    &plan_id,
+                    2,
+                    "Revised scope".into(),
+                    "Revoked".into(),
+                    vec![],
+                )
+                .unwrap();
+            Ok(AssistantMessage {
+                content: vec![ContentBlock::ToolCall(ToolCall {
+                    id: "revoked-write".into(),
+                    name: "write".into(),
+                    arguments: serde_json::from_value(serde_json::json!({
+                        "path":"output.txt","content":"unexpected"
+                    }))
+                    .unwrap(),
+                    thought_signature: String::new(),
+                    namespace: String::new(),
+                })],
+                stop_reason: crate::stream::STOP_TOOL_USE.into(),
+                ..Default::default()
+            })
+        });
+        let result = run_model_build(
+            &projects,
+            &state,
+            &request,
+            &token,
+            crate::llm::Model::default(),
+            revoked,
+        )
+        .unwrap();
+        assert_eq!(result["status"], "stopped");
+        assert_eq!(result["tool_calls"], 0);
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("output.txt")).unwrap(),
+            "world"
+        );
         drop(projects);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn model_build_rejects_api_key_only_catalog() {
+        use std::sync::Arc;
+        let catalog = crate::catalog::Catalog::with_environment(
+            None,
+            Arc::new(|name| (name == "OPENAI_API_KEY").then(|| "fixture-only".to_owned())),
+        )
+        .unwrap();
+        let model = catalog
+            .provider("openai")
+            .and_then(|p| p.models().last().map(|m| m.id.clone()))
+            .unwrap();
+        let inner: crate::agent::AssistantResponder =
+            Arc::new(|_, _, _| panic!("API-key-only Build must not reach provider"));
+        assert!(
+            restricted_workspace_responder(
+                catalog,
+                &format!("openai/{model}"),
+                inner,
+                WorkspaceMode::Build,
+            )
+            .is_err()
+        );
     }
 
     #[test]
