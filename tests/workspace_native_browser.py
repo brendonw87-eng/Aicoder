@@ -176,6 +176,47 @@ class NativeBrowser(unittest.TestCase):
                         self.assertFalse(post(cancel)["accepted"])
                         self.assertEqual((Path(root)/"workspace"/"output.txt").read_text(), "world")
                         print("Native HTTP Build write/edit/read, replay, busy gate and cancellation verified", flush=True)
+                        model_run = {"action":"plan_native_build_model", "id":project,
+                                     "plan_id":plan["id"], "revision":approved["revision"],
+                                     "execution_id":"http-model-run", "confirm":True,
+                                     "prompt":"Execute the approved plan"}
+                        result = post(model_run)
+                        self.assertEqual(result["status"], "completed")
+                        self.assertEqual(result["tool_calls"], 3)
+                        self.assertEqual(result["model_requests"], 4)
+                        output = Path(root)/"workspace"/"model-output.txt"
+                        self.assertEqual(output.read_text(), "world")
+                        self.assertIn("error", post(model_run))
+                        for sequence in range(1, 4):
+                            for phase in ("started", "succeeded"):
+                                event = claim.parent/f"event-http-model-run-{sequence:04d}-{phase}.json"
+                                self.assertTrue(event.is_file())
+                        model_run["execution_id"] = "http-model-cancel"
+                        def run_model():
+                            try:
+                                responses.put(post(model_run))
+                            except Exception as exc:
+                                responses.put(exc)
+                        worker = threading.Thread(target=run_model, daemon=True)
+                        worker.start()
+                        ready = Path(state)/"model-cancel-ready"
+                        deadline = time.monotonic() + 5
+                        while not ready.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue(ready.exists(), "Model did not reach cancellation rendezvous")
+                        cancel["execution_id"] = "wrong-model"
+                        self.assertFalse(post(cancel)["accepted"])
+                        self.assertIn("error", post(dict(model_run, execution_id="other-model")))
+                        cancel["execution_id"] = "http-model-cancel"
+                        self.assertTrue(post(cancel)["accepted"])
+                        worker.join(timeout=15)
+                        result = responses.get(timeout=1)
+                        self.assertIsInstance(result, dict)
+                        self.assertEqual(result["status"], "cancelled")
+                        self.assertEqual(result["tool_calls"], 0)
+                        self.assertFalse(post(cancel)["accepted"])
+                        self.assertEqual(output.read_text(), "world")
+                        print("Native HTTP model Build, OAuth request pinning, replay, evidence, busy and cancellation verified", flush=True)
                     finally:
                         browser.close()
             finally:

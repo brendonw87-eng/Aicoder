@@ -190,8 +190,18 @@ fn restricted_workspace_responder(
     {
         return Err("Provider billing or containment is not approved for this workspace".into());
     }
-    let expected = resolved.model;
-    Ok(std::sync::Arc::new(move |model, context, mut options| {
+    Ok(pin_workspace_responder(resolved.model, inner, mode))
+}
+
+// This boundary is shared by production and the isolated mock-provider test.
+// Credential eligibility is checked by restricted_workspace_responder first.
+fn pin_workspace_responder(
+    expected: crate::llm::Model,
+    inner: crate::agent::AssistantResponder,
+    mode: WorkspaceMode,
+) -> crate::agent::AssistantResponder {
+    use crate::catalog::AuthMechanism;
+    std::sync::Arc::new(move |model, context, mut options| {
         if model.provider != expected.provider
             || model.id != expected.id
             || model.api != expected.api
@@ -211,7 +221,7 @@ fn restricted_workspace_responder(
         }
         options.required_auth = Some(AuthMechanism::OauthLogin);
         inner(model, context, options)
-    }))
+    })
 }
 
 /// Construct only the four native filesystem readers. Do not use Workspace::planning:
@@ -1396,6 +1406,10 @@ fn native_model_build_request(
     use crate::catalog::AuthMechanism;
     let request: serde_json::Value =
         serde_json::from_str(body).map_err(|_| "Invalid Build request")?;
+    #[cfg(test)]
+    if std::env::var_os("AICODER_NATIVE_FIXTURE_ROOT").is_some() {
+        return native_model_http_fixture(projects, &request, cancellation);
+    }
     let inner = crate::providers::assistant_responder_from_catalog(
         std::sync::Arc::new(catalog.clone()),
         crate::providers::ProviderConfig::default(),
@@ -1417,17 +1431,91 @@ fn native_model_build_request(
     )
 }
 
+// Only the isolated test binary can install this synthetic provider. It
+// exercises the same request, permit, tool, model pinning and cancellation
+// boundaries, without resolving real credentials or reaching any network.
+#[cfg(test)]
+fn native_model_http_fixture(
+    projects: &BuildRegistry,
+    request: &serde_json::Value,
+    cancellation: &crate::agent::CancellationToken,
+) -> Result<serde_json::Value, String> {
+    use crate::llm::{AssistantMessage, ContentBlock, ToolCall};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let model = crate::llm::Model {
+        id: "fixture-model".into(),
+        provider: "fixture".into(),
+        api: "fixture".into(),
+        base_url: "https://fixture.invalid".into(),
+        ..Default::default()
+    };
+    let state = crate::config::agent_dir();
+    let wait = request["execution_id"] == "http-model-cancel";
+    let ready = state.join("model-cancel-ready");
+    let counter = AtomicUsize::new(0);
+    let inner: crate::agent::AssistantResponder = Arc::new(move |_, context, options| {
+        assert_eq!(
+            options.required_auth,
+            Some(crate::catalog::AuthMechanism::OauthLogin)
+        );
+        assert!(build_tool_set_allowed(
+            context.tools.iter().map(|tool| tool.name.as_str())
+        ));
+        let step = counter.fetch_add(1, Ordering::SeqCst);
+        if wait {
+            std::fs::write(&ready, b"ready").map_err(|error| error.to_string())?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !options.cancellation.is_cancelled() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !options.cancellation.is_cancelled() {
+                return Err("Fixture cancellation timed out".into());
+            }
+        }
+        let (name, arguments) = match step {
+            0 => (
+                "write",
+                serde_json::json!({"path":"model-output.txt","content":"hello"}),
+            ),
+            1 => (
+                "edit",
+                serde_json::json!({"path":"model-output.txt","edits":[{"oldText":"hello","newText":"world"}]}),
+            ),
+            2 => ("read", serde_json::json!({"path":"model-output.txt"})),
+            _ => {
+                return Ok(AssistantMessage {
+                    content: vec![ContentBlock::text("Done")],
+                    stop_reason: crate::stream::STOP_STOP.into(),
+                    ..Default::default()
+                });
+            }
+        };
+        Ok(AssistantMessage {
+            content: vec![ContentBlock::ToolCall(ToolCall {
+                id: format!("http-model-{step}"),
+                name: name.into(),
+                arguments: serde_json::from_value(arguments).unwrap(),
+                thought_signature: String::new(),
+                namespace: String::new(),
+            })],
+            stop_reason: crate::stream::STOP_TOOL_USE.into(),
+            ..Default::default()
+        })
+    });
+    let responder = pin_workspace_responder(model.clone(), inner, WorkspaceMode::Build);
+    run_model_build(projects, &state, request, cancellation, model, responder)
+}
+
 // Compatible with the supported Rust toolchains, without deprecated APIs.
 fn reserve_model_request(count: &std::sync::atomic::AtomicUsize) -> bool {
     use std::sync::atomic::Ordering;
     let mut current = count.load(Ordering::SeqCst);
     while current < 12 {
-        match count.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
+        match count.compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
             Ok(_) => return true,
             Err(actual) => current = actual,
         }
