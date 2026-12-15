@@ -221,3 +221,21 @@ revocation. It assumes a trusted owner-controlled directory; rollback by a
 same-user filesystem adversary and abrupt power-loss durability have not been
 established. Native synthetic Windows regression acceptance is mandatory before
 activation. No live credentials, catalog activation or inference are connected.
+
+### First-release core journey
+
+Native graphical integration coverage now targets project memory save/search/reload,
+Council consultation, refinement, synthesis, history restoration and project isolation.
+Council uses an explicitly enabled Rust-test-only responder, never live inference.
+Production subscription eligibility and dispatch remain unchanged. Native browser
+acceptance is required independently of the isolated Rust/JS validator.
+
+The native integration test also terminates and restarts the Rust workspace
+process using the same registry, then checks memory, Council history, synthesis
+and project isolation. The responder verifies the actual retrieved memory value,
+not merely the keyword already present in the question. Acceptance is pending.
+
+Mobile workspace: collapse the Projects sidebar using the header Projects button
+on narrow screens. The desktop sidebar remains visible. Touch-sized navigation,
+16px input text and safe-area composer spacing improve phone usability. The native
+browser suite checks a 390px viewport; this is not physical iPhone acceptance.
