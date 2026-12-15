@@ -257,3 +257,13 @@ forwarding. Use a distinct device URL, verify expiry/revocation and reconnect;
 never expose the workspace HTTP port or share the owner token. Provider acceptance
 requires an eligible account and documented authorized subscription access;
 OAuth alone does not establish billing eligibility. Do not enable paid fallback.
+
+**Production inference hold:** no provider route currently proves included-plan-only
+consumption. Workspace discovery, login and model admission deny all unverified
+routes, including existing OAuth credentials. This is an intentional release
+blocker, not a working subscription integration. Offline mock-provider tests
+remain available only in test binaries. The official OpenAI sign-in guide allows
+plan allowance or available credits; do not activate credentials or dispatch
+until an authorized integration can enforce the owner’s no-additional-spend
+policy. See https://developers.openai.com/siwc/quickstart and
+https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt.

@@ -176,6 +176,16 @@ fn restricted_workspace_responder(
     restricted_workspace_responder_with_budget(catalog, reference, inner, mode, None)
 }
 
+// Only a reviewed provider route that guarantees included-allowance-only
+// consumption may be admitted. OAuth and a subscription label are not proof.
+// No route has established that guarantee yet; do not add a provider based
+// on a user assertion, stored token, or environment flag.
+const INCLUDED_ALLOWANCE_PROVIDERS: &[&str] = &[];
+
+fn included_allowance_provider(provider: &str) -> bool {
+    INCLUDED_ALLOWANCE_PROVIDERS.contains(&provider)
+}
+
 fn restricted_workspace_responder_with_budget(
     catalog: crate::catalog::Catalog,
     reference: &str,
@@ -190,6 +200,9 @@ fn restricted_workspace_responder_with_budget(
         .ok_or("Select an explicit provider/model")?;
     if provider.is_empty() || id.is_empty() {
         return Err("Select an explicit provider/model".into());
+    }
+    if !included_allowance_provider(provider) {
+        return Err("Included-allowance-only provider access is not verified".into());
     }
     let resolved = catalog
         .resolve_model_requiring(reference, AuthMechanism::OauthLogin)
@@ -1705,7 +1718,8 @@ fn council_models(catalog: &crate::catalog::Catalog) -> Vec<String> {
     let mut references = std::collections::BTreeSet::new();
     for provider in catalog.providers() {
         let overview = catalog.auth_overview(&provider.id);
-        if overview.active != Some(AuthMechanism::OauthLogin)
+        if !included_allowance_provider(&provider.id)
+            || overview.active != Some(AuthMechanism::OauthLogin)
             || crate::advisor::billing(&provider.id, AuthMechanism::OauthLogin, &[]).kind
                 != BillingKind::Subscription
         {
@@ -2960,7 +2974,8 @@ fn page_request_allowed(header: &str, port: u16) -> bool {
 /// subscription model. Two independently generated v4 UUIDs provide 244
 /// random bits; no timestamp-derived or deterministic fallback is used.
 fn subscription_login_allowed(provider: &str) -> bool {
-    crate::oauth::login_flow(provider).is_some()
+    included_allowance_provider(provider)
+        && crate::oauth::login_flow(provider).is_some()
         && crate::advisor::billing(provider, crate::catalog::AuthMechanism::OauthLogin, &[]).kind
             == crate::advisor::BillingKind::Subscription
 }
@@ -2971,7 +2986,7 @@ const model=document.getElementById("model"),choose=document.getElementById("cho
 async function request(body){const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body,credentials:"omit",redirect:"error",cache:"no-store"});if(!r.ok)throw Error("Setup request rejected");return r.json();}
 model.onchange=()=>{choose.disabled=!model.value;};
 choose.onclick=async()=>{choose.disabled=true;try{const data=await request(JSON.stringify({model:model.value,confirm:true}));const target=new URL(data.workspace);if(target.protocol!=="http:"||target.hostname!=="127.0.0.1"||!target.port||target.origin===location.origin||target.username||target.password||target.pathname!=="/"||target.search||!/^#[a-f0-9]{64}$/.test(target.hash)||target.hash.slice(1)===token)throw Error("Invalid workspace transition");location.replace(target.href);}catch{status.textContent="Selection rejected. Restart setup to retry.";choose.disabled=!model.value;}};
-if(/^[a-f0-9]{64}$/.test(token)){request("models").then(data=>{for(const value of data.models){const option=document.createElement("option");option.value=value;option.textContent=value;model.append(option);}status.textContent=data.models.length?"Select a model explicitly.":"No eligible subscription models.";}).catch(()=>{status.textContent="Setup unavailable.";});}else{status.textContent="Use the private setup URL printed in your terminal.";}
+if(/^[a-f0-9]{64}$/.test(token)){request("models").then(data=>{for(const value of data.models){const option=document.createElement("option");option.value=value;option.textContent=value;model.append(option);}status.textContent=data.models.length?"Select a model explicitly.":"No models with verified included-allowance-only access.";}).catch(()=>{status.textContent="Setup unavailable.";});}else{status.textContent="Use the private setup URL printed in your terminal.";}
 </script></html>"#;
 
 fn setup_selection(body: &str, models: &[String]) -> Option<String> {
@@ -3130,7 +3145,7 @@ fn workspace_setup(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let catalog = crate::catalog::Catalog::with_default_credentials()?;
             let models = council_models(&catalog);
             if models.is_empty() {
-                println!("No eligible signed-in models. Complete subscription login first.");
+                println!("No eligible models with verified included-allowance-only access.");
             } else {
                 println!("Eligible signed-in models (select explicitly):");
                 for model in models {
@@ -3349,6 +3364,37 @@ mod tests {
         ] {
             assert!(setup_selection(invalid, &models).is_none());
         }
+    }
+
+    #[test]
+    fn unverified_allowance_routes_fail_closed_before_dispatch() {
+        use std::sync::Arc;
+        let catalog = crate::catalog::Catalog::with_environment(None, Arc::new(|_| None)).unwrap();
+        let inner: crate::agent::AssistantResponder =
+            Arc::new(|_, _, _| panic!("Unverified allowance must not reach provider"));
+        for provider in ["openai", "openai-codex", "anthropic", "unknown", "fixture"] {
+            assert!(!included_allowance_provider(provider));
+            assert!(!subscription_login_allowed(provider));
+            for mode in [
+                WorkspaceMode::Chat,
+                WorkspaceMode::Plan,
+                WorkspaceMode::Audit,
+                WorkspaceMode::Build,
+                WorkspaceMode::Council,
+            ] {
+                let result = restricted_workspace_responder(
+                    catalog.clone(),
+                    &format!("{provider}/model"),
+                    inner.clone(),
+                    mode,
+                );
+                assert!(matches!(
+                    result,
+                    Err(ref message) if message == "Included-allowance-only provider access is not verified"
+                ));
+            }
+        }
+        assert!(council_models(&catalog).is_empty());
     }
 
     #[test]
