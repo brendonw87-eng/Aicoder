@@ -2779,8 +2779,23 @@ pub mod chatgpt_registration {
                 .build()
                 .map_err(|_| invalid("Cannot build ChatGPT JWKS transport"))?;
             let transport = super::ReqwestOAuthTransport::with_client(client);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| invalid("Invalid host clock"))?
+                .as_secs();
+            self.verify_with(returning, cancellation, &transport, now)
+        }
+
+        fn verify_with(
+            self,
+            returning: Option<&VerifiedIdentity>,
+            cancellation: &super::CancellationToken,
+            transport: &dyn super::OAuthTransport,
+            now: u64,
+        ) -> super::Result<VerifiedIdentity> {
+            cancellation.check()?;
             let response = super::OAuthTransport::execute(
-                &transport,
+                transport,
                 super::OAuthRequest {
                     method: reqwest::Method::GET,
                     url: Url::parse(JWKS).expect("constant JWKS endpoint"),
@@ -2795,10 +2810,6 @@ pub mod chatgpt_registration {
             if response.status != 200 {
                 return Err(invalid("ChatGPT JWKS retrieval was unsuccessful"));
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| invalid("Invalid host clock"))?
-                .as_secs();
             verify_identity(
                 &self.tokens.id_token,
                 &response.body,
@@ -2939,6 +2950,195 @@ pub mod chatgpt_registration {
                 "corrupt"
             );
             std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // Public, offline-only RSA-2048 fixture; no live account or private key.
+        const SIGNED_IDENTITY: &str = r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSJ9.qU9gm02Beav2c_c5kISLW-kwSzg65mXRLMWp3qJL54-58HOlbCs9wiWiUQkx1gxCdxU49RwQu658IK4qkWCmh1ssGpXnW6MF6JHOz403TGXrW0OaFuj_Hb5haqCk544mT1wJDC__3pVNAmWANPPDLCgxs0hrfGmN0wkf92xR0FHPnIKhwhsp9qwElyCLRp0VO8M3OXrDLSEzQixREozku6d7h-cHkq1RqD52SW_zZiyOb0p6lO_JrV1_XlLMWzjSpfAD3sWgvC1qO5uPxUvrf63hbhcjXt5oqHr4lc32z0REUfvqkymCcb89usFAHE01VFjS-4xirPz-jAu7k5U7wA"#;
+        const FIXTURE_JWKS: &[u8] = br#"{"keys":[{"kid":"offline-fixture","kty":"RSA","alg":"RS256","use":"sig","key_ops":["verify"],"n":"r0peJGL9YybwbKCm-z23rMU985Hocn2mrO0hI3sQ0Zz3nHaX5V3jcWmAakzx4x5-Oz6XrOPWQPf1T4hbU7xpd6-nVh9XEkSTdUmTftMj-fitbIyotg2xAByzSaCCcteSsqmiYmiFFJ0hEg__gKU_U3bVc2eCakNdKWq0VZdQRJ1PAPoCrG-q3FKCN5ZMQtQFqfLMrpGS3dqBqmJ3lh-POyDw6BnFYVKbeE4lYdz5vDt46dPP8Ho4zraMI4aNwECcn-3Ofl78Ma20jRpxSIBHxWroNPAOU-H1uN_cM7thobdpBAsAGACczHFEYZNv9jSUTZKrgEeeqGD1xnDo81UwzQ","e":"AQAB"}]}"#;
+
+        #[test]
+        fn signed_identity_accepts_valid_and_rejects_signed_invalid_claims() {
+            let verified = verify_identity(
+                SIGNED_IDENTITY,
+                FIXTURE_JWKS,
+                "oaiapp_fixture",
+                "fixture-nonce",
+                100,
+                None,
+            )
+            .unwrap();
+            assert_eq!(verified.subject(), "fixture-subject");
+            assert_eq!(verified.client_id(), "oaiapp_fixture");
+            let invalid = [
+                (
+                    "issuer",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2ludmFsaWQuZXhhbXBsZSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSJ9.BHvFxSLgvLa4rW4S7DxgbvCrz4D1NVUK1tQZX8N1v_SM2WnDFlTGVVxcmLaRkQARA5RLXTWWVnCN0nLOur6RAuWf0Qnsyzn6qs_DIFvlYutnrQJWOs-5PVfmXhbLfqEDJrSB-jg4z4cuIlhK5MNL4GH1EKNBr-bn9OzvmtwNUOk6PGdijwod3r6aUdtEG-go5FHMXyocQqh7iZKG2CqN0dFSDmzFHm6Z5IDLzMTKAWjkODRI6ITJLuJHYguEcCCz_XNO0CIQq4-9mOMhh2aRePIw6hxUmrhZEQumKbOilz-DT1q27osKr5pixDi6TihlFZpmI3YFg4x6lqNOGHuu_w"#,
+                ),
+                (
+                    "audience",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9vdGhlciIsImV4cCI6MjAwLCJpYXQiOjkwLCJub25jZSI6ImZpeHR1cmUtbm9uY2UifQ.q2XHhvx8-QRIGlGa463W4GuHYVcEp9JspHLjjT66kluwcqyi6gMUV1qdeVVJkNQtd96VhdGJ1Ip0Q42gPD_JzkgwjBy49ucAUc0I3NNGFlLtKNqBu4kQwu6nmv5-YKL0LYeuJgT_fuAzJWA7eZuEvG7XFdMGngh4gA_lG2jYtSipFVCJRaifXn1dhKOfCOK0Dhg4Cc9o0h4EQ3_b0O_SskGXl2BXvjSK-sE_ioaf-EE5XDG5z32YiOFBeCeBqYmvvRCLayp6e5nr3Z-x92DNMPMvlqoK-JvMqcGZ882pD2A_2DWazSN2_H0hYps4sm5Pr4E4dG6lpLDvT61UiE3E_w"#,
+                ),
+                (
+                    "nonce",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoib3RoZXIifQ.h7pCR-0eRsQyZ4PVTbvS955B-EaDgfnnD7Y5l5PbcIyyvZ87EgQyOi1FJgu4uMzXl8xzTMSrOphcf2wqzk9xjyU56QuFWLiixUn0GxZh3dAhPl6vuGBcPM-WI8R_XIXB9uR2Wgtsnd4O5Qm6oC83Dz1rPgDbSSWV4pSOyhLbsOseIIPaK9zlJXzEfFhZeFH3YVNUVGe194hXlpNiwlW5EWQGyLIGZ4OaCJ8olmuUg_mM_xwVU8HKXkxXqgsBXcj7GfDIxGdJ4F2lelzzcp237slzSa4QfgtdzucFqXC2fWfgpxZZNQDBkpjxdfrJxKLUt-K2pNU3vMxq0kv-v0y2xw"#,
+                ),
+                (
+                    "expiry",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoxMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSJ9.hg8RzF6vkYmA8gXXnqRDDUYrnMRKqAm-jmiRxP86iacySAzMdWh4SQxfxj5fI9gKEB-cq83LschKc15R6Ka7FkHrFvDj6s8cTqUpC8BmzqjCKf_M-6U6QDb5hOOXtEqvcfG42QQs0WdyC2i7hBaXxo0HQdtkiF01oFOXuxDQ2gEesIIOj11XAg4QXrqITDVys1G1szOty6FYc88aK0x-ftIy5XsUcLk7KhEEJ2G3smYqOYqyvVdoBsHbAbyVire3gXHCNO7ns7HZz533TAruAuSlcuvcSR5Ie15xVRsx4hKkrJNNrygiWxOQZekJs75TPq7mzytGnw7Ra10Or11Cng"#,
+                ),
+                (
+                    "future iat",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6MTYxLCJub25jZSI6ImZpeHR1cmUtbm9uY2UifQ.cJRkgbqpTA-46svIf9W6UkOa84Hh_oGt8qCt0ZK0ESswDSaLcVkVoJxxiDbUdlixn7JQIF4fLiXk_ZK83alRF9IYtEOD_ieT9QXKo3fX-3cGSRQ_G0cZGpEqA32fHf-UrGVufW27MCKJagDCOk8QLUK6FYJmoWoKOhmAZUvrocMTDGkK0pQ7INumZO43EbITeg8wj0_kJmOISX154g7_sSjpt9lcKpT6UF1u1i26JF6JDFtYJ_L0WmeB3bSEYr-vXiCaYADc0GcNOg1p0hx1x22HpP3Enm_Hk922Mkx19pwpux4jRNqEOCXRGYW2-XweY3ccEGD1XLNn3AFO_RlLgw"#,
+                ),
+                (
+                    "future nbf",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSIsIm5iZiI6MTAxfQ.Gd3Cntk-9QnfHLOGKM7qk3bTasECNFAZ9-ASChKiWQExZDDl7P_sNl5p5SJN7jF4dyKCjyq02h2RSVAnkmSnYNLAMXuZ3CXgXlvXeQAfoUTomizLlKTeNBs6Fb7PY47hDfCR-yohueeWs0ARR4Kyeesv22OeYcF9G-AQKyI7tpMPs7ke8NkKGJi05HxQuBmDvqO7tc8A1RrexnAmIoKib8lXQIDuA1LlQmcvnXhI_mzya0_5pD93RMSfr12SQkrNoFdPTMQLhKuA8n0hbKruH9uG5Igwqe0eGZ0ruU2TYT2eCe4gLmxN_7Czi1a81eWAX1bZpIP60h6t-kXaOl47sg"#,
+                ),
+                (
+                    "subject",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6IiIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSJ9.nzFrU4dYnZw6QoSu8dUNLpdELQFopqeHLvPBgIM63Dyhf1Dz2mSaKBHLuoth2aAod-eNQa8YnxenUgLcBu2eR4v1dWqn6_feg84DP2tYnn2Lh7HAdTOx1T82RAlK3Q-FXBKkQusoFzBX0vxlbcYLPDzqEONBoQVOEYGtdFWpvhaxq_Etnd26bj_Kp5nVixGw1HCf3k8pIy6HKp2wqj4G8sp62-L-x8Y-nZ0yKm2E3S6VDE-mJqBSSy3vpr68Ec_5V_p9p21zwEaue1GQg44p2xwooyNx505bbvyG_vmiPeVM6T1SU0T7Z4u4A4WE3HC389DX8YBM_D4mfDDMa0y4DQ"#,
+                ),
+                (
+                    "azp",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSIsImF6cCI6Im9haWFwcF9vdGhlciJ9.eWqPj90TSl1Q5xXSdmixBvvpg4VbIpntUmmcc4mBxOvLvjDehqw71g_kJQhfwj8IpXE8KXWUnAZGrNP6cyTt1RRo-WKYeUFPA7HnWID-FnvVqRcRR45VDKECkgkuD2DBmR2AN4_lOI2W_XYITa7Tj01PGqt6Xsi5Mq5PqCl2tgSQ6lzoV_babydWeI1YBQaYdW6Uto-plKpBlLp8QrL0V4L2_6pKWDedJLuQNdAgSy8CRWVUgeQDXqcggGMI-wkA_TPMBTodorBkzNVuTaKFSV9rCcl9aBJObO1SHmig7-fXFKS0FlqBeIwTEAW7k6SpvZmpVw-7XWq8p8wwx9hsXA"#,
+                ),
+                (
+                    "multiple audience",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6WyJvYWlhcHBfZml4dHVyZSIsIm90aGVyIl0sImV4cCI6MjAwLCJpYXQiOjkwLCJub25jZSI6ImZpeHR1cmUtbm9uY2UifQ.X3GGXwvM074QVJIjwQ1qlsM1JOn47aHD5Z2EtN3TqQNNqBvXSc8FEr8Zij4CjRYOKxwAdJLDjCrAtOjx6xarrPK524um8sU1kv2G9oCosrEwdA8n72WF2qsJchQBOe_4XSwfSpWgqV8yJQMvNRgvQHwpKpFKoMhCOLM5YlhQJM6QqszumOC474AYiA2PqvYXBr0RQLhkV3P8P99cKY-VuLmHiydn2HCMXU8gQHV3rJ7AZvHz_tTgr94xs4F-Vl1Pe34MW247kHv8xgHe0zm5wRj0SHNOz4TrGI04PQREiNdYSEHpmsOn6nxtu0i7Dp5-kl5NigX66K5nL5qKxs95yg"#,
+                ),
+            ];
+            for (label, token) in invalid {
+                assert!(
+                    verify_identity(
+                        token,
+                        FIXTURE_JWKS,
+                        "oaiapp_fixture",
+                        "fixture-nonce",
+                        100,
+                        None,
+                    )
+                    .is_err(),
+                    "{label}"
+                );
+            }
+            assert!(
+                verify_identity(
+                    SIGNED_IDENTITY,
+                    FIXTURE_JWKS,
+                    "oaiapp_fixture",
+                    "fixture-nonce",
+                    100,
+                    Some(&verified),
+                )
+                .is_ok()
+            );
+            let other = VerifiedIdentity {
+                subject: "other-subject".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            assert!(
+                verify_identity(
+                    SIGNED_IDENTITY,
+                    FIXTURE_JWKS,
+                    "oaiapp_fixture",
+                    "fixture-nonce",
+                    100,
+                    Some(&other),
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn signed_identity_rejects_tampering_and_ambiguous_keys() {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            let parts: Vec<_> = SIGNED_IDENTITY.split('.').collect();
+            let mut signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+            signature[0] ^= 1;
+            let bad_signature = format!(
+                "{}.{}.{}",
+                parts[0],
+                parts[1],
+                URL_SAFE_NO_PAD.encode(signature)
+            );
+            let mut claims: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+            claims["sub"] = serde_json::json!("tampered-subject");
+            let bad_payload = format!(
+                "{}.{}.{}",
+                parts[0],
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap()),
+                parts[2]
+            );
+            let mut keys: serde_json::Value = serde_json::from_slice(FIXTURE_JWKS).unwrap();
+            let duplicate = keys["keys"][0].clone();
+            keys["keys"].as_array_mut().unwrap().push(duplicate);
+            let duplicate_keys = serde_json::to_vec(&keys).unwrap();
+            for (token, jwks) in [
+                (bad_signature.as_str(), FIXTURE_JWKS),
+                (bad_payload.as_str(), FIXTURE_JWKS),
+                (SIGNED_IDENTITY, duplicate_keys.as_slice()),
+            ] {
+                assert!(
+                    verify_identity(token, jwks, "oaiapp_fixture", "fixture-nonce", 100, None)
+                        .is_err()
+                );
+            }
+        }
+
+        struct SignedMockTransport;
+
+        impl super::super::OAuthTransport for SignedMockTransport {
+            fn execute(
+                &self,
+                request: super::super::OAuthRequest,
+                cancellation: &super::super::CancellationToken,
+            ) -> super::super::Result<super::super::OAuthResponse> {
+                cancellation.check()?;
+                let body = if request.url().as_str() == TOKEN {
+                    assert_eq!(request.method(), reqwest::Method::POST);
+                    let form: BTreeMap<_, _> = url::form_urlencoded::parse(request.body())
+                        .into_owned()
+                        .collect();
+                    assert_eq!(form["client_id"], "oaiapp_fixture");
+                    assert_eq!(form["code"], "fixture-code");
+                    assert_eq!(form["redirect_uri"], "http://127.0.0.1:12345/auth/callback");
+                    assert!(!form["code_verifier"].is_empty());
+                    assert!(!form.contains_key("client_secret"));
+                    serde_json::to_vec(&serde_json::json!({
+                        "id_token": SIGNED_IDENTITY,
+                        "access_token": "offline-access-fixture",
+                        "refresh_token": "offline-refresh-fixture",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "scope": SCOPES
+                    }))
+                    .unwrap()
+                } else {
+                    assert_eq!(request.url().as_str(), JWKS);
+                    assert_eq!(request.method(), reqwest::Method::GET);
+                    assert!(request.body().is_empty());
+                    assert!(!request.headers().contains_key("authorization"));
+                    FIXTURE_JWKS.to_vec()
+                };
+                Ok(super::super::OAuthResponse { status: 200, body })
+            }
+        }
+
+        #[test]
+        fn mock_registration_exchange_and_signed_identity_verification() {
+            let mut attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            // Fixed nonce only for this pre-signed offline fixture.
+            attempt.nonce = "fixture-nonce".into();
+            let response = callback(&attempt, Some("oaiapp_fixture"));
+            let pending = attempt.accept(&response).unwrap();
+            let cancellation = super::super::CancellationToken::new();
+            let authorization = exchange(pending, &SignedMockTransport, &cancellation).unwrap();
+            let identity = authorization
+                .verify_with(None, &cancellation, &SignedMockTransport, 100)
+                .unwrap();
+            assert_eq!(identity.subject(), "fixture-subject");
+            assert_eq!(identity.client_id(), "oaiapp_fixture");
         }
 
         #[test]

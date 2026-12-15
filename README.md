@@ -174,3 +174,7 @@ client audience, expiration, issued-at, nonce and subject. Returning identities
 must match the previously verified subject and client ID. Verification currently
 discards tokens rather than activating credentials. Signed identity is not proof
 of subscription billing eligibility; model execution remains disabled.
+
+Offline regression fixtures exercise valid RS256 signatures, signed invalid claims,
+tampered tokens, duplicate signing keys and mock registration/token/JWKS exchange.
+These tests use no real account, credential activation or inference.
