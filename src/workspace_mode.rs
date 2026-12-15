@@ -1830,8 +1830,7 @@ mod tests {
 
     #[test]
     fn native_build_preflight_requires_confirmation_and_cannot_replay() {
-        let root =
-            std::env::temp_dir().join(format!("aicoder-preflight-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("aicoder-preflight-{}", uuid::Uuid::new_v4()));
         let mut projects =
             crate::workspace_projects::ProjectStore::open(&root.join("registry")).unwrap();
         let project = projects.create("A", &root).unwrap();

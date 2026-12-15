@@ -577,6 +577,29 @@ mod tests {
     }
 
     #[test]
+    fn native_build_legacy_claims_remain_consumed() {
+        let root = std::env::temp_dir().join(format!("aicoder-legacy-{}", uuid::Uuid::new_v4()));
+        let mut projects =
+            crate::workspace_projects::ProjectStore::open(&root.join("registry")).unwrap();
+        let project = projects.create("A", &root).unwrap();
+        let plans = PlanStore::open(&root.join("plans")).unwrap();
+        let plan = plans.create(&project, "Build", "Scope").unwrap();
+        plans
+            .decide(&project, &plan.id, 1, Approval::Approved)
+            .unwrap();
+        let claims = root.join("plans").join(".native-build-claims");
+        fs::create_dir_all(&claims).unwrap();
+        fs::write(claims.join("legacy-run"), b"partial claim").unwrap();
+        assert!(
+            plans
+                .claim_native_build(&projects, &project, &plan.id, 2, "LEGACY-RUN")
+                .is_err()
+        );
+        drop(projects);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn execution_requires_current_approval_and_evidence() {
         let root = std::env::temp_dir().join(format!("aicoder-run-{}", uuid::Uuid::new_v4()));
         let store = PlanStore::open(&root).unwrap();
