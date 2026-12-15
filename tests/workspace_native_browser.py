@@ -107,6 +107,17 @@ class NativeBrowser(unittest.TestCase):
                         page.locator("#send").click()
                         expect(page.locator("#messages article").last).to_have_text("Aicoder: Native plan answer")
                         expect(page.locator("#send")).to_be_enabled()
+                        page.locator("#newAuditConversation").click()
+                        expect(page.locator("#switchStatus")).to_contain_text("(audit)")
+                        page.locator("#prompt").fill("Audit the workspace")
+                        page.locator("#send").click()
+                        expect(page.locator("#messages article").last).to_have_text("Aicoder: Native audit answer")
+                        expect(page.locator("#send")).to_be_enabled()
+                        page.locator("#newConversation").click()
+                        expect(page.locator("#switchStatus")).to_contain_text("(chat)")
+                        page.get_by_role("button", name=re.compile("Workspace audit —")).click()
+                        expect(page.locator("#switchStatus")).to_contain_text("(audit)")
+                        expect(page.locator("#messages")).to_contain_text("Audit the workspace")
                         self.assertEqual(errors,[])
                         def post(payload):
                             req = urllib.request.Request(

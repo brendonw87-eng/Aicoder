@@ -18,6 +18,7 @@ pub enum ConversationMode {
     #[default]
     Chat,
     Plan,
+    Audit,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -392,6 +393,15 @@ mod tests {
             .link_conversation_mode(&a, "plan", "Plan", ConversationMode::Plan)
             .unwrap();
         assert!(store.link_conversation(&a, "plan", "Chat").is_err());
+        store
+            .link_conversation_mode(&a, "audit", "Audit", ConversationMode::Audit)
+            .unwrap();
+        assert!(
+            store
+                .link_conversation_mode(&a, "audit", "Plan", ConversationMode::Plan)
+                .is_err()
+        );
+        assert!(store.conversation_mode(&b, "audit").is_err());
         assert!(store.conversation_mode(&b, "plan").is_err());
         drop(store);
         let mut store = ProjectStore::open(&root).unwrap();
@@ -399,6 +409,12 @@ mod tests {
             store.conversation_mode(&a, "plan").unwrap(),
             ConversationMode::Plan
         );
+        assert_eq!(
+            store.conversation_mode(&a, "audit").unwrap(),
+            ConversationMode::Audit
+        );
+        store.unlink_conversation(&a, "audit").unwrap();
+        assert!(store.link_conversation(&b, "audit", "Chat").is_err());
         store.unlink_conversation(&a, "plan").unwrap();
         assert!(store.link_conversation(&a, "plan", "Chat").is_err());
         assert!(store.link_conversation(&b, "plan", "Chat").is_err());
