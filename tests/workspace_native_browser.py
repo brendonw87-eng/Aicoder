@@ -86,10 +86,24 @@ class NativeBrowser(unittest.TestCase):
                         self.assertNotEqual(page.url, origin+"/")
                         self.assertNotIn("#", page.url)
                         workspace_origin = page.url.rstrip("/")
+                        # Use a valid history request so denial cannot be caused by
+                        # an invalid chat payload. Check the actual workspace contract.
+                        def history_request(supplied):
+                            req = urllib.request.Request(
+                                workspace_origin + "/history", data=b"{}",
+                                headers={"Origin": workspace_origin,
+                                         "X-Aicoder-Token": supplied,
+                                         "Content-Type": "text/plain;charset=UTF-8"},
+                                method="POST")
+                            with urllib.request.urlopen(req, timeout=5) as response:
+                                return json.load(response)
+                        self.assertIn("messages", history_request("ab"*32))
                         with self.assertRaises(urllib.error.HTTPError) as rejected:
-                            post("models", token, workspace_origin, workspace_origin)
-                        self.assertEqual(rejected.exception.code, 403)
-                        rejected.exception.close()
+                            history_request(token)
+                        self.assertEqual(rejected.exception.code, 400)
+                        with rejected.exception as response:
+                            self.assertEqual(json.load(response),
+                                             {"error":"Invalid or unauthorized request"})
                         page.locator("#prompt").fill("Setup transition question")
                         page.locator("#send").click()
                         expect(page.locator("#messages article").last).to_have_text("Aicoder: Native fixture answer")
