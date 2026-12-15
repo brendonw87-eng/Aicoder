@@ -581,7 +581,14 @@ fn serve_local_chat_with_factory(
         WorkspaceMode,
     ) -> Result<ChatSession, String>,
 ) -> std::io::Result<()> {
-    serve_local_chat_with_ready(session, token, project_id, open_session, |_, _| Ok(()))
+    serve_local_chat_with_ready(
+        session,
+        token,
+        project_id,
+        open_session,
+        None,
+        |_, _| Ok(()),
+    )
 }
 
 fn serve_local_chat_with_ready(
@@ -596,6 +603,7 @@ fn serve_local_chat_with_ready(
         Option<String>,
         WorkspaceMode,
     ) -> Result<ChatSession, String>,
+    ssh_forward_duration: Option<std::time::Duration>,
     ready: impl FnOnce(u16, &str) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use std::io::{BufReader, Read, Write};
@@ -652,6 +660,21 @@ fn serve_local_chat_with_ready(
         None::<(String, crate::agent::CancellationToken)>,
     ));
     let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, String, bool)>(1);
+    let expires = ssh_forward_duration.map(|duration| std::time::Instant::now() + duration);
+    if let Some(duration) = ssh_forward_duration {
+        println!(
+            "SSH forwarding explicitly requested: authorization expires in {} minutes.",
+            duration.as_secs() / 60
+        );
+        println!("Use an independently authenticated SSH server with verified host keys.");
+        println!(
+            "On the client: ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -L 127.0.0.1:{port}:127.0.0.1:{port} user@host"
+        );
+        println!("Use the same private localhost workspace URL on the client.");
+        println!(
+            "Do not expose the HTTP port. Revoke SSH device access and close its tunnel; stop Aicoder to revoke the workspace token immediately."
+        );
+    }
     ready(port, &token)?;
     std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -686,6 +709,7 @@ fn serve_local_chat_with_ready(
                         if header.len() >= 8192 { return Ok(None); }
                     }
                     let Ok(header) = std::str::from_utf8(&header) else { return Ok(None) };
+                    if !workspace_lease_allows(expires, std::time::Instant::now()) { return Ok(None); }
                     if page_request_allowed(header, port) {
                         let page = LIVE_CHAT_PAGE;
                         write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nConnection: close\r\n\r\n{}", page.len(), page)?;
@@ -700,6 +724,7 @@ fn serve_local_chat_with_ready(
                         reader.read_exact(chunk)?;
                     }
                     let Ok(body) = String::from_utf8(body) else { return Ok(None) };
+                    if !workspace_lease_allows(expires, std::time::Instant::now()) { return Ok(None); }
                     if route == "history" || route == "projects" || route == "switch" { return Ok(Some((route.into(), body, String::new()))); }
                     let Some((turn, prompt)) = body.split_once('\n') else { return Ok(None) };
                     if turn.len() != 32 || !turn.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(None); }
@@ -2934,6 +2959,7 @@ fn graphical_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
                 token,
                 None,
                 ChatSession::open_mode,
+                None,
                 |port, token| {
                     drop(setup_listener);
                     setup_transition_response(&mut stream, port, token)
@@ -3070,6 +3096,23 @@ fn workspace_setup(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn ssh_forward_duration(value: &str) -> Result<std::time::Duration, &'static str> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("SSH forwarding lease must be 1 to 60 minutes");
+    }
+    let minutes: u64 = value
+        .parse()
+        .map_err(|_| "SSH forwarding lease must be 1 to 60 minutes")?;
+    if !(1..=60).contains(&minutes) {
+        return Err("SSH forwarding lease must be 1 to 60 minutes");
+    }
+    Ok(std::time::Duration::from_secs(minutes * 60))
+}
+
+fn workspace_lease_allows(expires: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    expires.is_none_or(|deadline| now < deadline)
+}
+
 pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
         return workspace_setup(&[]);
@@ -3081,10 +3124,11 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
         return graphical_workspace_setup();
     }
     if args.len() < 2 || args[0] != "--subscription-model" {
-        return Err("Usage: goshcoder workspace setup | goshcoder workspace --subscription-model provider/model [--project project-id] [--resume-session session-id]".into());
+        return Err("Usage: goshcoder workspace setup | goshcoder workspace --subscription-model provider/model [--project project-id] [--resume-session session-id] [--ssh-forward-minutes 1..60]".into());
     }
     let mut project = None;
     let mut resume = None;
+    let mut ssh_duration = None;
     for pair in args[2..].chunks(2) {
         if pair.len() != 2 || pair[1].is_empty() {
             return Err("Invalid workspace argument".into());
@@ -3092,6 +3136,9 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
         match pair[0].as_str() {
             "--project" if project.is_none() => project = Some(pair[1].clone()),
             "--resume-session" if resume.is_none() => resume = Some(pair[1].clone()),
+            "--ssh-forward-minutes" if ssh_duration.is_none() => {
+                ssh_duration = Some(ssh_forward_duration(&pair[1])?);
+            }
             _ => return Err("Unknown or duplicate workspace argument".into()),
         }
     }
@@ -3121,13 +3168,52 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    serve_local_chat(session, token, project)?;
+    if ssh_duration.is_some() {
+        serve_local_chat_with_ready(
+            session,
+            token,
+            project,
+            ChatSession::open_mode,
+            ssh_duration,
+            |_, _| Ok(()),
+        )?;
+    } else {
+        serve_local_chat(session, token, project)?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_forwarding_lease_is_bounded_and_expires_without_changing_local_default() {
+        use std::time::{Duration, Instant};
+        for invalid in [
+            "",
+            "0",
+            "61",
+            "-1",
+            "+1",
+            "1.5",
+            " 1",
+            "999999999999999999999",
+        ] {
+            assert!(ssh_forward_duration(invalid).is_err());
+        }
+        assert_eq!(ssh_forward_duration("1"), Ok(Duration::from_secs(60)));
+        assert_eq!(ssh_forward_duration("60"), Ok(Duration::from_secs(3600)));
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(60);
+        assert!(workspace_lease_allows(None, deadline));
+        assert!(workspace_lease_allows(Some(deadline), start));
+        assert!(!workspace_lease_allows(Some(deadline), deadline));
+        assert!(!workspace_lease_allows(
+            Some(deadline),
+            deadline + Duration::from_secs(1)
+        ));
+    }
 
     #[test]
     fn graphical_setup_requires_explicit_eligible_selection() {
@@ -4476,6 +4562,7 @@ mod native_browser_fixture {
                     "ab".repeat(32),
                     None,
                     fixture_session,
+                    None,
                     |port, token| {
                         drop(setup_listener);
                         setup_transition_response(&mut stream, port, token)
