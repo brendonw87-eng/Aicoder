@@ -2821,6 +2821,139 @@ pub mod chatgpt_registration {
         }
     }
 
+    /// Dormant account binding, not an active credential or billing grant.
+    /// No access, refresh or ID token is persisted by this stage.
+    #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct AccountBinding {
+        version: u32,
+        host_id: String,
+        subject: String,
+        client_id: String,
+    }
+
+    impl AccountBinding {
+        pub fn from_verified(
+            directory: &std::path::Path,
+            identity: &VerifiedIdentity,
+        ) -> super::Result<Self> {
+            let host_id = load_or_create_host_id(directory)
+                .map_err(|_| invalid("Cannot establish ChatGPT host identity"))?;
+            Ok(Self {
+                version: 1,
+                host_id,
+                subject: identity.subject.clone(),
+                client_id: identity.client_id.clone(),
+            })
+        }
+
+        /// A persisted binding is never sufficient to activate credentials.
+        pub fn matches_verified(&self, identity: &VerifiedIdentity) -> bool {
+            self.version == 1
+                && self.subject == identity.subject
+                && self.client_id == identity.client_id
+        }
+
+        /// Requires a trusted owner-controlled private application directory.
+        /// Existing bindings are immutable: replacement requires an explicit
+        /// account reset flow, which is not implemented here.
+        #[cfg(unix)]
+        pub fn persist(&self, directory: &std::path::Path) -> super::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            check_binding_directory(directory)?;
+            if load_or_create_host_id(directory).ok().as_deref() != Some(&self.host_id) {
+                return Err(invalid("ChatGPT account host mismatch"));
+            }
+            let path = directory.join("chatgpt-account-binding.json");
+            let bytes = serde_json::to_vec(self)
+                .map_err(|_| invalid("Cannot encode ChatGPT account binding"))?;
+            let temporary = directory.join(format!(".chatgpt-binding-{}", uuid::Uuid::new_v4()));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)
+                .map_err(|_| invalid("Cannot create private ChatGPT binding"))?;
+            let result = (|| {
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                drop(file);
+                // Atomic publication without replacing an existing identity.
+                std::fs::hard_link(&temporary, &path)?;
+                std::fs::remove_file(&temporary)?;
+                std::fs::File::open(directory)?.sync_all()
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(invalid("Cannot publish ChatGPT account binding"));
+            }
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        pub fn persist(&self, _directory: &std::path::Path) -> super::Result<()> {
+            Err(invalid(
+                "Protected ChatGPT account storage is unavailable on this platform",
+            ))
+        }
+
+        #[cfg(unix)]
+        pub fn load(directory: &std::path::Path) -> super::Result<Self> {
+            use std::io::Read;
+            use std::os::unix::fs::MetadataExt;
+            check_binding_directory(directory)?;
+            let path = directory.join("chatgpt-account-binding.json");
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|_| invalid("Cannot inspect ChatGPT account binding"))?;
+            if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1 {
+                return Err(invalid("Insecure ChatGPT account binding"));
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path)
+                .map_err(|_| invalid("Cannot open ChatGPT account binding"))?
+                .take(8193)
+                .read_to_end(&mut bytes)
+                .map_err(|_| invalid("Cannot read ChatGPT account binding"))?;
+            if bytes.len() > 8192 {
+                return Err(invalid("Oversized ChatGPT account binding"));
+            }
+            let binding: Self = serde_json::from_slice(&bytes)
+                .map_err(|_| invalid("Invalid ChatGPT account binding"))?;
+            if binding.version != 1
+                || !valid_client(&binding.client_id)
+                || binding.subject.is_empty()
+                || binding.subject.len() > 512
+                || binding
+                    .subject
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+                || load_or_create_host_id(directory).ok().as_deref() != Some(&binding.host_id)
+            {
+                return Err(invalid("Invalid ChatGPT account identity binding"));
+            }
+            Ok(binding)
+        }
+
+        #[cfg(not(unix))]
+        pub fn load(_directory: &std::path::Path) -> super::Result<Self> {
+            Err(invalid(
+                "Protected ChatGPT account storage is unavailable on this platform",
+            ))
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_binding_directory(directory: &std::path::Path) -> super::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(directory)
+            .map_err(|_| invalid("Cannot inspect ChatGPT account directory"))?;
+        if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+            return Err(invalid("ChatGPT account directory must be private"));
+        }
+        Ok(())
+    }
+
     fn valid_client(value: &str) -> bool {
         value.starts_with("oaiapp_")
             && value.len() > 7
@@ -3139,6 +3272,81 @@ pub mod chatgpt_registration {
                 .unwrap();
             assert_eq!(identity.subject(), "fixture-subject");
             assert_eq!(identity.client_id(), "oaiapp_fixture");
+        }
+
+        #[test]
+        fn dormant_binding_matches_only_verified_identity() {
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-binding-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let identity = verify_identity(
+                SIGNED_IDENTITY,
+                FIXTURE_JWKS,
+                "oaiapp_fixture",
+                "fixture-nonce",
+                100,
+                None,
+            )
+            .unwrap();
+            let binding = AccountBinding::from_verified(&directory, &identity).unwrap();
+            assert!(binding.matches_verified(&identity));
+            let other = VerifiedIdentity {
+                subject: "another-subject".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            assert!(!binding.matches_verified(&other));
+            let other = VerifiedIdentity {
+                subject: identity.subject.clone(),
+                client_id: "oaiapp_other".into(),
+            };
+            assert!(!binding.matches_verified(&other));
+            #[cfg(not(unix))]
+            {
+                assert!(binding.persist(&directory).is_err());
+                assert!(AccountBinding::load(&directory).is_err());
+                assert!(!directory.join("chatgpt-account-binding.json").exists());
+            }
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn private_binding_roundtrip_rejects_overwrite_and_insecure_storage() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-binding-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let identity = verify_identity(
+                SIGNED_IDENTITY,
+                FIXTURE_JWKS,
+                "oaiapp_fixture",
+                "fixture-nonce",
+                100,
+                None,
+            )
+            .unwrap();
+            let binding = AccountBinding::from_verified(&directory, &identity).unwrap();
+            binding.persist(&directory).unwrap();
+            let loaded = AccountBinding::load(&directory).unwrap();
+            assert!(loaded == binding);
+            let path = directory.join("chatgpt-account-binding.json");
+            let original = std::fs::read(&path).unwrap();
+            assert!(binding.persist(&directory).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            let json: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            assert!(json.get("access_token").is_none());
+            assert!(json.get("refresh_token").is_none());
+            assert!(json.get("id_token").is_none());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(AccountBinding::load(&directory).is_err());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(directory.join("chatgpt-host-id"), "corrupt").unwrap();
+            assert!(AccountBinding::load(&directory).is_err());
+            std::fs::remove_file(&path).unwrap();
+            symlink(directory.join("chatgpt-host-id"), &path).unwrap();
+            assert!(AccountBinding::load(&directory).is_err());
+            std::fs::remove_dir_all(directory).unwrap();
         }
 
         #[test]

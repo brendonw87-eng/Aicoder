@@ -178,3 +178,12 @@ of subscription billing eligibility; model execution remains disabled.
 Offline regression fixtures exercise valid RS256 signatures, signed invalid claims,
 tampered tokens, duplicate signing keys and mock registration/token/JWKS exchange.
 These tests use no real account, credential activation or inference.
+
+### Dormant account binding (Stage 4 foundation)
+
+The isolated account-binding primitive retains only verified subject, issued client
+ID and local host identity. Unix persistence requires an owner-controlled private
+directory, creates a 0600 file, refuses replacement and rejects insecure files,
+symlinks, hard links and invalid host bindings on load. Non-Unix persistence fails
+closed until platform protection is implemented. No tokens are persisted or
+activated, and no catalog, refresh or model execution is wired by this stage.
