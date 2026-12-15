@@ -2583,6 +2583,138 @@ mod tests {
     }
 
     #[test]
+    fn audit_responder_enforces_budget_without_transcript_or_token_identity() {
+        use crate::agent::RequestOptions;
+        use crate::llm::{AssistantMessage, ContentBlock, ToolCall};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let model = crate::llm::Model::default();
+        let budget = Arc::new(Mutex::new(None));
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let inner: crate::agent::AssistantResponder = Arc::new(move |_, _, options| {
+            assert_eq!(options.max_tokens, Some(4096));
+            assert_eq!(
+                options.required_auth,
+                Some(crate::catalog::AuthMechanism::OauthLogin)
+            );
+            observed.fetch_add(1, Ordering::SeqCst);
+            Ok(AssistantMessage {
+                content: vec![ContentBlock::text("Evidence")],
+                stop_reason: crate::stream::STOP_STOP.into(),
+                ..Default::default()
+            })
+        });
+        let responder = pin_workspace_responder_with_budget(
+            model.clone(),
+            inner,
+            WorkspaceMode::Audit,
+            Some(budget.clone()),
+        );
+        let mut context = crate::llm::Context {
+            tools: restricted_plan_tools(std::path::Path::new("."))
+                .unwrap()
+                .iter()
+                .map(crate::agent::Tool::llm_tool)
+                .collect(),
+            ..Default::default()
+        };
+        assert!(responder(&model, &context, RequestOptions::default()).is_err());
+        {
+            let _turn = AuditTurnGuard::begin(&budget).unwrap();
+            for _ in 0..12 {
+                // Every invocation gets a fresh token and an empty transcript,
+                // modeling history replacement or compaction.
+                context.messages.clear();
+                responder(&model, &context, RequestOptions::default()).unwrap();
+            }
+            assert!(responder(&model, &context, RequestOptions::default()).is_err());
+            assert_eq!(count.load(Ordering::SeqCst), 12);
+        }
+        let _turn = AuditTurnGuard::begin(&budget).unwrap();
+        responder(&model, &context, RequestOptions::default()).unwrap();
+        let cancelled = RequestOptions::default();
+        cancelled.cancellation.cancel();
+        assert!(responder(&model, &context, cancelled).is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 13);
+        let excessive: crate::agent::AssistantResponder = Arc::new(|_, _, _| {
+            Ok(AssistantMessage {
+                content: (0..17)
+                    .map(|i| {
+                        ContentBlock::ToolCall(ToolCall {
+                            id: format!("over-{i}"),
+                            name: "read".into(),
+                            arguments: Default::default(),
+                            thought_signature: String::new(),
+                            namespace: String::new(),
+                        })
+                    })
+                    .collect(),
+                stop_reason: crate::stream::STOP_TOOL_USE.into(),
+                ..Default::default()
+            })
+        });
+        let responder = pin_workspace_responder_with_budget(
+            model.clone(),
+            excessive,
+            WorkspaceMode::Audit,
+            Some(budget.clone()),
+        );
+        assert!(responder(&model, &context, RequestOptions::default()).is_err());
+        assert_eq!(*budget.lock().unwrap(), Some((2, 0)));
+        let cancelling: crate::agent::AssistantResponder = Arc::new(|_, _, options| {
+            options.cancellation.cancel();
+            Ok(AssistantMessage {
+                content: vec![ContentBlock::ToolCall(ToolCall {
+                    id: "cancelled-read".into(),
+                    name: "read".into(),
+                    arguments: Default::default(),
+                    thought_signature: String::new(),
+                    namespace: String::new(),
+                })],
+                stop_reason: crate::stream::STOP_TOOL_USE.into(),
+                ..Default::default()
+            })
+        });
+        let responder = pin_workspace_responder_with_budget(
+            model.clone(),
+            cancelling,
+            WorkspaceMode::Audit,
+            Some(budget.clone()),
+        );
+        assert!(responder(&model, &context, RequestOptions::default()).is_err());
+        assert_eq!(*budget.lock().unwrap(), Some((3, 0)));
+    }
+
+    #[test]
+    fn audit_rejects_api_key_only_catalog() {
+        use std::sync::{Arc, Mutex};
+        let catalog = crate::catalog::Catalog::with_environment(
+            None,
+            Arc::new(|name| (name == "OPENAI_API_KEY").then(|| "fixture-only".to_owned())),
+        )
+        .unwrap();
+        let model = catalog
+            .provider("openai")
+            .and_then(|p| p.models().last().map(|m| m.id.clone()))
+            .unwrap();
+        let inner: crate::agent::AssistantResponder =
+            Arc::new(|_, _, _| panic!("API-key-only Audit must not reach provider"));
+        assert!(
+            restricted_workspace_responder_with_budget(
+                catalog,
+                &format!("openai/{model}"),
+                inner,
+                WorkspaceMode::Audit,
+                Some(Arc::new(Mutex::new(None))),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn restricted_plan_config_does_not_initialize_general_tools() {
         let config = plan_session_config(".".into(), "provider/model".into()).unwrap();
         assert!(!config.enable_tools);
