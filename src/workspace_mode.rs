@@ -714,7 +714,9 @@ fn serve_local_chat_with_factory(
                         let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
                         let action = parsed.as_ref().and_then(|v| v.get("action")).and_then(serde_json::Value::as_str);
                         let execution = parsed.as_ref().and_then(|v| v.get("execution_id")).and_then(serde_json::Value::as_str).unwrap_or("");
-                        if matches!(action, Some("plan_native_build_cancel" | "council_cancel")) {
+                        if action == Some("council_models") {
+                            serde_json::json!({"models": council_models(&build_catalog)})
+                        } else if matches!(action, Some("plan_native_build_cancel" | "council_cancel")) {
                             let key = format!("{}:{execution}", if action == Some("council_cancel") { "council" } else { "build" });
                             let accepted = build_active.lock().is_ok_and(|slot| {
                                 slot.as_ref().is_some_and(|(id, token)| {
@@ -1559,6 +1561,32 @@ fn build_mutation_path_allowed(path: &str) -> bool {
         && !path.contains(':')
 }
 
+// Discovery uses metadata only. Execution still rechecks the exact login and billing policy.
+fn council_models(catalog: &crate::catalog::Catalog) -> Vec<String> {
+    use crate::advisor::BillingKind;
+    use crate::catalog::AuthMechanism;
+
+    let mut references = std::collections::BTreeSet::new();
+    for provider in catalog.providers() {
+        let overview = catalog.auth_overview(&provider.id);
+        if overview.active != Some(AuthMechanism::OauthLogin)
+            || crate::advisor::billing(&provider.id, AuthMechanism::OauthLogin, &[]).kind
+                != BillingKind::Subscription
+        {
+            continue;
+        }
+        for model in provider.models() {
+            if !crate::agents::is_agent_api(&model.api) && model.provider == provider.id {
+                let reference = format!("{}/{}", provider.id, model.id);
+                if reference.len() <= 256 {
+                    references.insert(reference);
+                }
+            }
+        }
+    }
+    references.into_iter().take(512).collect()
+}
+
 // Council uses direct, pinned provider requests, never an additional Agent or
 // PreparedSession. The HTTP caller owns the shared session exclusion gate.
 fn native_council_request(
@@ -2158,7 +2186,7 @@ const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 <title>Aicoder local Chat</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 </style></head><body><h1>Aicoder</h1><small>Experimental local Chat • selected subscription model • tools disabled</small>
-<aside aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New Chat conversation</button><button type="button" id="newPlanConversation">New read-only Plan conversation</button><button type="button" id="newAuditConversation">New read-only Audit conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p><h3>Development plans</h3><div id="planList"></div><label for="planTitle">Plan title</label><input id="planTitle" maxlength="256"><label for="planDescription">Scope and approach</label><textarea id="planDescription"></textarea><div id="planMilestones"></div><button type="button" id="addMilestone">Add milestone</button><button type="button" id="newPlan">New draft</button><button type="button" id="savePlan">Save revision</button><button type="button" id="approvePlan">Approve saved revision</button><button type="button" id="rejectPlan">Reject saved revision</button><button type="button" id="planHistory">History</button><button type="button" id="discussPlan">Discuss saved plan</button><button type="button" id="draftWithAI">Draft with AI</button><label for="proposalJson">Paste AI proposal JSON for review</label><textarea id="proposalJson" maxlength="64000"></textarea><button type="button" id="reviewProposal">Review proposal</button><button type="button" id="applyProposal" disabled>Apply to editor (not saved)</button><pre id="proposalDiff"></pre><button type="button" id="exportHandover">Prepare approved handover</button><textarea id="handoverText" readonly hidden aria-label="Approved handover"></textarea><h4>Native model Build</h4><small>Runs the saved approved revision with the selected subscription model. Workspace files may change. No shell or external agents. Cancellation does not undo changes.</small><label for="buildPrompt">Build instructions</label><textarea id="buildPrompt" maxlength="16000" placeholder="Execute the approved plan"></textarea><button type="button" id="startBuild" disabled>Run approved Build</button><button type="button" id="cancelBuild" disabled>Cancel Build</button><p id="buildStatus" role="status"></p><h4>External execution records</h4><small>Operator-reported only. These controls do not start an agent.</small><div id="executionList"></div><button type="button" id="prepareExecution">Prepare execution record</button><button type="button" id="reloadExecutions">Reload records</button><p id="executionStatus" role="status"></p><label for="executionEvidence">Evidence / progress note</label><textarea id="executionEvidence" maxlength="16000"></textarea><div id="executionActions"></div><pre id="executionHistory"></pre><div id="planRevisions"></div><p id="planStatus" role="status"></p><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section id="messages" aria-live="polite"></section>
+<aside aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New Chat conversation</button><button type="button" id="newPlanConversation">New read-only Plan conversation</button><button type="button" id="newAuditConversation">New read-only Audit conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p><h3>Development plans</h3><div id="planList"></div><label for="planTitle">Plan title</label><input id="planTitle" maxlength="256"><label for="planDescription">Scope and approach</label><textarea id="planDescription"></textarea><div id="planMilestones"></div><button type="button" id="addMilestone">Add milestone</button><button type="button" id="newPlan">New draft</button><button type="button" id="savePlan">Save revision</button><button type="button" id="approvePlan">Approve saved revision</button><button type="button" id="rejectPlan">Reject saved revision</button><button type="button" id="planHistory">History</button><button type="button" id="discussPlan">Discuss saved plan</button><button type="button" id="draftWithAI">Draft with AI</button><label for="proposalJson">Paste AI proposal JSON for review</label><textarea id="proposalJson" maxlength="64000"></textarea><button type="button" id="reviewProposal">Review proposal</button><button type="button" id="applyProposal" disabled>Apply to editor (not saved)</button><pre id="proposalDiff"></pre><button type="button" id="exportHandover">Prepare approved handover</button><textarea id="handoverText" readonly hidden aria-label="Approved handover"></textarea><h4>Native model Build</h4><small>Runs the saved approved revision with the selected subscription model. Workspace files may change. No shell or external agents. Cancellation does not undo changes.</small><label for="buildPrompt">Build instructions</label><textarea id="buildPrompt" maxlength="16000" placeholder="Execute the approved plan"></textarea><button type="button" id="startBuild" disabled>Run approved Build</button><button type="button" id="cancelBuild" disabled>Cancel Build</button><p id="buildStatus" role="status"></p><h4>External execution records</h4><small>Operator-reported only. These controls do not start an agent.</small><div id="executionList"></div><button type="button" id="prepareExecution">Prepare execution record</button><button type="button" id="reloadExecutions">Reload records</button><p id="executionStatus" role="status"></p><label for="executionEvidence">Evidence / progress note</label><textarea id="executionEvidence" maxlength="16000"></textarea><div id="executionActions"></div><pre id="executionHistory"></pre><div id="planRevisions"></div><p id="planStatus" role="status"></p><h3>Project memories</h3><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section></aside><p id="status" role="status"></p><section aria-label="Council planning"><h2>Multi-model Council</h2><small>Independent, read-only consultations. Enter two to four distinct eligible subscription model references (provider/model), one per line. No tools, file changes or paid fallback. Results are displayed here for review; they are not saved automatically.</small><button type="button" id="discoverCouncil">Discover configured models</button><label for="eligibleCouncil">Configured subscription models (login rechecked on dispatch)</label><select id="eligibleCouncil" multiple size="4"></select><button type="button" id="useCouncilModels">Use selected models</button><label for="councilModels">Council models</label><textarea id="councilModels" maxlength="1028" placeholder="provider/model (one per line)"></textarea><label for="councilPrompt">Planning question</label><textarea id="councilPrompt" maxlength="16384"></textarea><button type="button" id="startCouncil" disabled>Consult Council</button><button type="button" id="cancelCouncil" disabled>Cancel Council</button><p id="councilStatus" role="status"></p><section id="councilMessages" aria-live="polite"></section></section><section id="messages" aria-live="polite"></section>
 <form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop generation</button></form>
 <script>
 "use strict";
@@ -2211,7 +2239,7 @@ async function restoreHistory(){
 let memoryProject=null,memoryEpoch=0;
 let selectedPlan=null,planEpoch=0,planBusy=false;
 let buildRun=null;
-function buildControls(){el("startBuild").disabled=!valid||!!buildRun||selectedPlan?.approval!=="Approved"||!memoryProject;el("cancelBuild").disabled=!buildRun;}
+function buildControls(){el("startBuild").disabled=!valid||!!buildRun||selectedPlan?.approval!=="Approved"||!memoryProject;el("cancelBuild").disabled=!buildRun||buildRun.kind==="council";}
 function savedPlanMatchesEditor(p){return p.title===el("planTitle").value&&p.description===el("planDescription").value&&JSON.stringify(p.milestones)===JSON.stringify(milestones());}
 async function startBuild(){
  const p=selectedPlan,id=memoryProject;
@@ -2221,16 +2249,80 @@ async function startBuild(){
  if(new TextEncoder().encode(prompt).length>16384){el("buildStatus").textContent="Build instructions exceed byte limit.";return;}
  if(!confirm("Run native Build for "+p.title+" (approved revision "+p.revision+")? The selected subscription model receives plan context and tool results and can modify workspace files. Cancellation is not rollback."))return;
  const execution=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
- const run={id:execution,project:id,plan:p.id,revision:p.revision};buildRun=run;buildControls();el("send").disabled=true;
+ const run={id:execution,project:id,plan:p.id,revision:p.revision};buildRun=run;buildControls();councilControls();el("send").disabled=true;
  el("buildStatus").textContent="Build running • revision "+run.revision+" • "+execution;
  try{const data=await planRequest("plan_native_build_model",id,{plan_id:run.plan,revision:run.revision,execution_id:execution,confirm:true,prompt});
  if(!["completed","stopped","cancelled"].includes(data.status)||!Number.isInteger(data.tool_calls)||!Number.isInteger(data.model_requests))throw Error("Invalid Build response");
  if(buildRun===run)el("buildStatus").textContent="Build "+data.status+" • revision "+run.revision+" • "+data.tool_calls+" tool calls • "+data.model_requests+" model requests • "+execution;
  }catch{if(buildRun===run)el("buildStatus").textContent="Build rejected or response unavailable. Inspect workspace and evidence before starting a new execution. "+execution;}
- finally{if(buildRun===run){buildRun=null;buildControls();el("send").disabled=switching||historyLoading||!conversationGeneration;}}
+ finally{if(buildRun===run){buildRun=null;buildControls();councilControls();el("send").disabled=switching||historyLoading||!conversationGeneration;}}
 }
 el("startBuild").onclick=startBuild;
-el("cancelBuild").onclick=async()=>{const run=buildRun;if(!run)return;try{const data=await planRequest("plan_native_build_cancel",run.project,{execution_id:run.id});if(buildRun===run)el("buildStatus").textContent=data.accepted?"Cancellation requested; awaiting settlement. "+run.id:"No matching active Build. "+run.id;}catch{if(buildRun===run)el("buildStatus").textContent="Cancellation request failed. "+run.id;}};
+el("cancelBuild").onclick=async()=>{const run=buildRun;if(!run||run.kind==="council")return;try{const data=await planRequest("plan_native_build_cancel",run.project,{execution_id:run.id});if(buildRun===run)el("buildStatus").textContent=data.accepted?"Cancellation requested; awaiting settlement. "+run.id:"No matching active Build. "+run.id;}catch{if(buildRun===run)el("buildStatus").textContent="Cancellation request failed. "+run.id;}};
+function councilControls(){
+ const busy=!!buildRun;
+ el("startCouncil").disabled=!valid||busy;
+ el("cancelCouncil").disabled=buildRun?.kind!=="council";
+ el("councilModels").disabled=busy;el("councilPrompt").disabled=busy;
+ el("discoverCouncil").disabled=!valid||busy;el("eligibleCouncil").disabled=busy;el("useCouncilModels").disabled=!valid||busy;
+}
+async function discoverCouncil(){
+ if(!valid||buildRun||controller||switching||historyLoading)return;
+ const status=el("councilStatus"),select=el("eligibleCouncil");
+ select.replaceChildren();el("discoverCouncil").disabled=true;
+ status.textContent="Checking configured subscription models…";
+ try{
+  const response=await post("/projects",JSON.stringify({action:"council_models"})),data=await response.json();
+  if(!response.ok||!Array.isArray(data.models)||data.models.length>512||data.models.some(m=>typeof m!=="string"||!/^([^/\s]+)\/(\S+)$/.test(m)||new TextEncoder().encode(m).length>256))throw Error("Invalid model list");
+  if(buildRun)return;
+  for(const reference of new Set(data.models)){const option=document.createElement("option");option.value=reference;option.textContent=reference;select.append(option);}
+  status.textContent=data.models.length?"Select two to four configured models. Login and billing are checked again before consultation.":"No configured eligible subscription models found.";
+ }catch{if(!buildRun)status.textContent="Model discovery unavailable.";}
+ finally{councilControls();}
+}
+el("discoverCouncil").onclick=discoverCouncil;
+el("useCouncilModels").onclick=()=>{
+ if(!valid||buildRun)return;
+ const models=Array.from(el("eligibleCouncil").selectedOptions,option=>option.value);
+ if(models.length<2||models.length>4){el("councilStatus").textContent="Select two to four models.";return;}
+ el("councilModels").value=models.join("\n");
+};
+function councilMessage(role,text){
+ const a=document.createElement("article");a.textContent=role+": "+text;el("councilMessages").append(a);
+}
+async function startCouncil(){
+ if(!valid||buildRun||controller||switching||historyLoading||planBusy||executionBusy)return;
+ const models=el("councilModels").value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+ const prompt=el("councilPrompt").value.trim(),status=el("councilStatus");
+ if(models.length<2||models.length>4||new Set(models).size!==models.length||models.some(m=>!/^([^/\s]+)\/(\S+)$/.test(m)||new TextEncoder().encode(m).length>256)){status.textContent="Enter two to four distinct provider/model references.";return;}
+ if(!prompt||new TextEncoder().encode(prompt).length>16384){status.textContent="Enter a planning question within 16384 UTF-8 bytes.";return;}
+ if(!confirm("Send this question to the selected subscription models? No tools or paid fallback are permitted."))return;
+ const execution=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+ const run={id:execution,kind:"council"};buildRun=run;councilControls();buildControls();el("send").disabled=true;
+ el("councilMessages").replaceChildren();councilMessage("You",prompt);
+ status.textContent="Council running • "+models.length+" independent consultations";
+ try{
+  const response=await post("/projects",JSON.stringify({action:"council_run",execution_id:execution,confirm:true,models,prompt}));
+  const data=await response.json();
+  if(!response.ok||data.error||data.execution_id!==execution||!["completed","partial","cancelled"].includes(data.status)||!Number.isInteger(data.model_requests)||data.model_requests<0||data.model_requests>models.length||!Array.isArray(data.findings)||data.findings.length>data.model_requests)throw Error("Invalid Council response");
+  const seen=new Set();
+  for(const finding of data.findings){
+   if(!finding||!models.includes(finding.model)||seen.has(finding.model)||!["completed","failed"].includes(finding.status)||finding.status==="completed"&&(typeof finding.text!=="string"||new TextEncoder().encode(finding.text).length>8192))throw Error("Invalid Council finding");
+   seen.add(finding.model);
+  }
+  if(data.status==="completed"&&(data.findings.length!==models.length||data.findings.some(f=>f.status!=="completed")))throw Error("Incomplete Council response");
+  if(buildRun!==run)return;
+  for(const finding of data.findings)councilMessage(finding.model,finding.status==="completed"?finding.text+(finding.truncated===true?" [truncated]":""):"Consultation failed.");
+  status.textContent="Council "+data.status+" • "+data.model_requests+" model requests. Results are not saved.";
+ }catch{if(buildRun===run)status.textContent="Council rejected or response unavailable. Check model eligibility and active execution before retrying.";}
+ finally{if(buildRun===run){buildRun=null;councilControls();buildControls();el("send").disabled=switching||historyLoading||!conversationGeneration;}}
+}
+el("startCouncil").onclick=startCouncil;
+el("cancelCouncil").onclick=async()=>{
+ const run=buildRun;if(run?.kind!=="council")return;
+ try{const r=await post("/projects",JSON.stringify({action:"council_cancel",execution_id:run.id}));const data=await r.json();if(buildRun===run)el("councilStatus").textContent=r.ok&&data.accepted===true?"Cancellation requested; awaiting settlement.":"No matching active Council.";}
+ catch{if(buildRun===run)el("councilStatus").textContent="Council cancellation request failed.";}
+};
 function planInput(value){const i=document.createElement("input");i.value=value;i.maxLength=256;return i;}
 function addMilestone(m={title:"",tasks:[]}){
  const section=document.createElement("section"),title=planInput(m.title),tasks=document.createElement("div"),add=document.createElement("button"),remove=document.createElement("button");
@@ -2457,6 +2549,7 @@ async function projects(action="list",fields={}){
 }
 el("createProject").addEventListener("click",()=>{const name=el("projectName").value.trim();if(name)projects("create",{name});});
 async function initializeWorkspace(){await restoreHistory();await projects();}
+councilControls();
 void initializeWorkspace();
 el("form").addEventListener("submit",async e=>{
  e.preventDefault();if(!valid||buildRun||switching||!conversationGeneration||el("send").disabled)return;

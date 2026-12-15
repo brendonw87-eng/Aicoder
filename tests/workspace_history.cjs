@@ -93,3 +93,46 @@ test('active Build blocks conversation switching',async()=>{
  h.ctx.buildRun={id:'active-build'};
  await h.run('new');assert.equal(h.elements.prompt.value,'private draft');
 });
+
+function councilHarness(handler,allow=true){
+ const rows=[],requests=[];
+ const elements={startCouncil:{},cancelCouncil:{},discoverCouncil:{},eligibleCouncil:{replaceChildren(){},append(){}},useCouncilModels:{},councilModels:{value:'one/model\ntwo/model'},councilPrompt:{value:'Plan next step'},councilStatus:{},councilMessages:{replaceChildren(){rows.length=0;},append(a){rows.push(a.textContent);}},send:{}};
+ const ctx={valid:true,buildRun:null,controller:null,switching:false,historyLoading:false,planBusy:false,executionBusy:false,conversationGeneration:'generation',TextEncoder,crypto:require('node:crypto').webcrypto,el:id=>elements[id],document:{createElement:()=>({textContent:''})},confirm:()=>allow,buildControls(){},post:async(route,body)=>{const req=JSON.parse(body);requests.push(req);return {ok:true,json:async()=>handler(req)};}};
+ const start=source.indexOf('function councilControls()'),end=source.indexOf('function planInput(value)',start);
+ assert.ok(start>=0&&end>start);
+ vm.runInNewContext(source.slice(start,end),ctx);
+ return {ctx,elements,rows,requests,start:()=>elements.startCouncil.onclick(),cancel:()=>elements.cancelCouncil.onclick()};
+}
+test('Council attributes model findings as literal text and releases busy gate',async()=>{
+ const h=councilHarness(req=>({execution_id:req.execution_id,status:'completed',model_requests:2,findings:[{model:'one/model',status:'completed',text:'<script>unsafe</script>'},{model:'two/model',status:'completed',text:'Review'}]}));
+ await h.start();
+ assert.equal(h.requests.length,1);assert.equal(h.requests[0].confirm,true);
+ assert.match(h.requests[0].execution_id,/^[a-f0-9]{32}$/);
+ assert.deepEqual(h.rows,['You: Plan next step','one/model: <script>unsafe</script>','two/model: Review']);
+ assert.equal(h.ctx.buildRun,null);assert.equal(h.elements.send.disabled,false);
+ assert.match(h.elements.councilStatus.textContent,/completed/);
+});
+test('Council rejects duplicate models and declined confirmation without dispatch',async()=>{
+ const h=councilHarness(()=>assert.fail('unexpected dispatch'));
+ h.elements.councilModels.value='one/model\none/model';await h.start();assert.equal(h.requests.length,0);
+ const denied=councilHarness(()=>assert.fail('unexpected dispatch'),false);await denied.start();assert.equal(denied.requests.length,0);
+});
+test('Council rejects mismatched attribution without displaying partial findings',async()=>{
+ const h=councilHarness(req=>({execution_id:req.execution_id,status:'completed',model_requests:2,findings:[{model:'one/model',status:'completed',text:'First'},{model:'unknown/model',status:'completed',text:'Wrong'}]}));
+ await h.start();assert.deepEqual(h.rows,['You: Plan next step']);assert.match(h.elements.councilStatus.textContent,/rejected/);
+});
+test('Council cancellation targets active identity and blocks overlapping consultation',async()=>{
+ let settle;const h=councilHarness(req=>req.action==='council_cancel'?{accepted:true}:new Promise(resolve=>{settle=()=>resolve({execution_id:req.execution_id,status:'cancelled',model_requests:1,findings:[]});}));
+ const running=h.start();await Promise.resolve();await Promise.resolve();
+ assert.equal(h.elements.send.disabled,true);assert.equal(h.elements.cancelCouncil.disabled,false);
+ await h.start();assert.equal(h.requests.length,1);
+ await h.cancel();assert.equal(h.requests[1].execution_id,h.requests[0].execution_id);assert.equal(h.requests[1].action,'council_cancel');
+ assert.match(h.elements.councilStatus.textContent,/Cancellation requested/);
+ settle();await running;assert.equal(h.ctx.buildRun,null);assert.match(h.elements.councilStatus.textContent,/cancelled/);
+});
+
+test('Council discovery uses metadata request and does not dispatch inference',async()=>{
+ const h=councilHarness(req=>{assert.equal(req.action,'council_models');return {models:['one/model','two/model']};});
+ await h.elements.discoverCouncil.onclick();assert.equal(h.requests.length,1);assert.match(h.elements.councilStatus.textContent,/Select two to four configured models/);
+ h.elements.eligibleCouncil.selectedOptions=[{value:'one/model'},{value:'two/model'}];h.elements.useCouncilModels.onclick();assert.equal(h.elements.councilModels.value,'one/model\ntwo/model');
+});
