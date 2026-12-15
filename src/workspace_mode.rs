@@ -1169,11 +1169,11 @@ fn native_build_dispatch(
     )?;
     let workspace = crate::tools::Workspace::new(permit.workdir())
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    if workspace.root() != permit.workdir() {
+    if workspace.root() != crate::tools::canonicalize(permit.workdir())? {
         return Err(std::io::Error::other("Workspace identity changed"));
     }
     // Never authorize writes in a workspace containing application state.
-    let state = state_dir.canonicalize()?;
+    let state = crate::tools::canonicalize(state_dir)?;
     if state.starts_with(workspace.root()) || workspace.root().starts_with(&state) {
         return Err(std::io::Error::other(
             "Application state overlaps workspace",
@@ -1204,7 +1204,7 @@ fn native_build_dispatch(
     for (index, (name, mut args)) in validated.into_iter().enumerate() {
         let sequence = index + 1;
         permit.validate(projects, plans)?;
-        if permit.workdir().canonicalize()? != workspace.root() {
+        if crate::tools::canonicalize(permit.workdir())? != workspace.root() {
             return Err(std::io::Error::other("Workspace identity changed"));
         }
         if cancellation.is_cancelled() {
