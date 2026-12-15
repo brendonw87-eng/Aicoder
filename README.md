@@ -187,3 +187,17 @@ directory, creates a 0600 file, refuses replacement and rejects insecure files,
 symlinks, hard links and invalid host bindings on load. Non-Unix persistence fails
 closed until platform protection is implemented. No tokens are persisted or
 activated, and no catalog, refresh or model execution is wired by this stage.
+
+### Isolated OS protection primitives
+
+Windows uses current-user DPAPI with identity-derived entropy and no UI or
+machine scope. Linux uses a fixed /usr/bin/secret-tool Secret Service adapter,
+passing synthetic or future secret material via stdin rather than command
+arguments. Backend failures do not fall back to plaintext. The adapters remain
+disconnected from live credentials and inference. Native platform testing,
+record lifecycle, deletion, rotation and protected activation remain required.
+
+Native Windows synthetic DPAPI round-trip and wrong-entropy rejection are
+covered by a Windows-only regression. Linux Secret Service round-trip and
+cleanup require an explicitly provisioned disposable unlocked test keyring;
+the test is ignored by default and is not native acceptance evidence until run.

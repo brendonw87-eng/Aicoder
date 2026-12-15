@@ -2954,6 +2954,299 @@ pub mod chatgpt_registration {
         Ok(())
     }
 
+    /// Isolated OS protection primitive. Not wired to credentials or inference.
+    /// A successful operation does not establish subscription entitlement.
+    pub mod protected_storage {
+        use super::{AccountBinding, VerifiedIdentity, invalid};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use sha2::{Digest, Sha256};
+
+        const MAX_SECRET: usize = 131072;
+
+        // Never use identity strings as executable arguments or file paths.
+        fn binding_key(
+            binding: &AccountBinding,
+            identity: &VerifiedIdentity,
+        ) -> super::super::Result<String> {
+            if !binding.matches_verified(identity) {
+                return Err(invalid("Protected storage identity mismatch"));
+            }
+            let encoded = serde_json::to_vec(binding)
+                .map_err(|_| invalid("Cannot encode protected storage binding"))?;
+            Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(encoded)))
+        }
+
+        /// OS adapters must not fall back to plaintext or environment keys.
+        pub trait Backend {
+            fn seal(&self, key: &str, secret: &[u8]) -> super::super::Result<Vec<u8>>;
+            fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>>;
+        }
+
+        pub fn seal(
+            backend: &dyn Backend,
+            binding: &AccountBinding,
+            identity: &VerifiedIdentity,
+            secret: &[u8],
+        ) -> super::super::Result<Vec<u8>> {
+            if secret.is_empty() || secret.len() > MAX_SECRET {
+                return Err(invalid("Invalid protected secret size"));
+            }
+            let key = binding_key(binding, identity)?;
+            let record = backend.seal(&key, secret)?;
+            if record.is_empty() || record.len() > MAX_SECRET * 4 {
+                return Err(invalid("Invalid protected storage record"));
+            }
+            Ok(record)
+        }
+
+        pub fn open(
+            backend: &dyn Backend,
+            binding: &AccountBinding,
+            identity: &VerifiedIdentity,
+            record: &[u8],
+        ) -> super::super::Result<Vec<u8>> {
+            if record.is_empty() || record.len() > MAX_SECRET * 4 {
+                return Err(invalid("Invalid protected storage record"));
+            }
+            let key = binding_key(binding, identity)?;
+            let secret = backend.open(&key, record)?;
+            if secret.is_empty() || secret.len() > MAX_SECRET {
+                return Err(invalid("Invalid protected secret size"));
+            }
+            Ok(secret)
+        }
+
+        #[cfg(windows)]
+        pub struct WindowsDpapi;
+
+        #[cfg(windows)]
+        impl Backend for WindowsDpapi {
+            fn seal(&self, key: &str, secret: &[u8]) -> super::super::Result<Vec<u8>> {
+                dpapi(key, secret, false)
+            }
+
+            fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>> {
+                dpapi(key, record, true)
+            }
+        }
+
+        // Native current-user DPAPI; no machine scope, UI, subprocess or key file.
+        #[cfg(windows)]
+        fn dpapi(key: &str, data: &[u8], decrypt: bool) -> super::super::Result<Vec<u8>> {
+            use std::{ffi::c_void, ptr};
+            #[repr(C)]
+            struct Blob {
+                size: u32,
+                data: *mut u8,
+            }
+            #[link(name = "crypt32")]
+            unsafe extern "system" {
+                fn CryptProtectData(
+                    input: *const Blob,
+                    description: *const u16,
+                    entropy: *const Blob,
+                    reserved: *mut c_void,
+                    prompt: *mut c_void,
+                    flags: u32,
+                    output: *mut Blob,
+                ) -> i32;
+                fn CryptUnprotectData(
+                    input: *const Blob,
+                    description: *mut *mut u16,
+                    entropy: *const Blob,
+                    reserved: *mut c_void,
+                    prompt: *mut c_void,
+                    flags: u32,
+                    output: *mut Blob,
+                ) -> i32;
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn LocalFree(memory: *mut c_void) -> *mut c_void;
+            }
+            let input = Blob {
+                size: data.len() as u32,
+                data: data.as_ptr().cast_mut(),
+            };
+            let entropy = Blob {
+                size: key.len() as u32,
+                data: key.as_ptr().cast_mut(),
+            };
+            let mut output = Blob {
+                size: 0,
+                data: ptr::null_mut(),
+            };
+            // SAFETY: buffers remain live throughout synchronous DPAPI call;
+            // returned allocation belongs to LocalFree.
+            let result = unsafe {
+                if decrypt {
+                    CryptUnprotectData(
+                        &input,
+                        ptr::null_mut(),
+                        &entropy,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        1,
+                        &mut output,
+                    )
+                } else {
+                    CryptProtectData(
+                        &input,
+                        ptr::null(),
+                        &entropy,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        1,
+                        &mut output,
+                    )
+                }
+            };
+            if result == 0 || output.data.is_null() {
+                return Err(invalid("Windows DPAPI operation failed"));
+            }
+            let bytes = if output.size as usize <= MAX_SECRET * 4 {
+                // SAFETY: DPAPI owns a valid buffer of the returned length.
+                Some(unsafe {
+                    std::slice::from_raw_parts(output.data, output.size as usize).to_vec()
+                })
+            } else {
+                None
+            };
+            // SAFETY: release the allocation exactly once using its allocator.
+            unsafe {
+                LocalFree(output.data.cast());
+            }
+            bytes.ok_or_else(|| invalid("Oversized DPAPI response"))
+        }
+
+        /// Linux Secret Service adapter using the installed libsecret helper.
+        /// The opaque reference is not a secret; actual bytes live in the keyring.
+        #[cfg(target_os = "linux")]
+        pub struct LinuxSecretService;
+
+        #[cfg(target_os = "linux")]
+        impl Backend for LinuxSecretService {
+            fn seal(&self, key: &str, secret: &[u8]) -> super::super::Result<Vec<u8>> {
+                let reference = uuid::Uuid::new_v4().to_string();
+                let encoded = URL_SAFE_NO_PAD.encode(secret);
+                secret_tool("store", key, &reference, Some(encoded.as_bytes()))?;
+                Ok(reference.into_bytes())
+            }
+
+            fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>> {
+                let reference = std::str::from_utf8(record)
+                    .map_err(|_| invalid("Invalid Secret Service reference"))?;
+                let id = uuid::Uuid::parse_str(reference)
+                    .map_err(|_| invalid("Invalid Secret Service reference"))?;
+                if id.is_nil() || id.to_string() != reference {
+                    return Err(invalid("Invalid Secret Service reference"));
+                }
+                let output = secret_tool("lookup", key, reference, None)?;
+                let encoded = std::str::from_utf8(&output)
+                    .map_err(|_| invalid("Invalid Secret Service response"))?;
+                URL_SAFE_NO_PAD
+                    .decode(encoded.trim_end_matches(['\r', '\n']))
+                    .map_err(|_| invalid("Invalid Secret Service response"))
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn secret_tool(
+            operation: &str,
+            key: &str,
+            reference: &str,
+            input: Option<&[u8]>,
+        ) -> super::super::Result<Vec<u8>> {
+            use std::{
+                io::{Read, Write},
+                process::{Command, Stdio},
+                thread,
+                time::{Duration, Instant},
+            };
+            // Fixed executable path; no shell, no secret in argv or environment.
+            let mut command = Command::new("/usr/bin/secret-tool");
+            command.arg(operation);
+            if operation == "store" {
+                command.arg("--label=Aicoder dormant credential");
+            }
+            let mut child = command
+                .args([
+                    "application",
+                    "aicoder",
+                    "binding",
+                    key,
+                    "record",
+                    reference,
+                ])
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| invalid("Secret Service helper unavailable"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| invalid("Secret Service output unavailable"))?;
+            let reader = thread::spawn(move || {
+                let mut bytes = Vec::new();
+                stdout
+                    .take((MAX_SECRET * 4 + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            });
+            let writer = input.map(|bytes| {
+                let bytes = bytes.to_vec();
+                let stdin = child.stdin.take();
+                thread::spawn(move || {
+                    stdin
+                        .ok_or_else(|| std::io::Error::other("missing stdin"))?
+                        .write_all(&bytes)
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(invalid("Secret Service operation timed out or failed"));
+                    }
+                }
+            };
+            if !status.success() {
+                return Err(invalid("Secret Service operation failed"));
+            }
+            while !reader.is_finished() || writer.as_ref().is_some_and(|w| !w.is_finished()) {
+                if Instant::now() >= deadline {
+                    return Err(invalid("Secret Service pipe timed out"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(writer) = writer {
+                writer
+                    .join()
+                    .map_err(|_| invalid("Secret Service input failed"))?
+                    .map_err(|_| invalid("Secret Service input failed"))?;
+            }
+            let output = reader
+                .join()
+                .map_err(|_| invalid("Secret Service output failed"))?
+                .map_err(|_| invalid("Secret Service output failed"))?;
+            if output.len() > MAX_SECRET * 4 {
+                return Err(invalid("Oversized Secret Service response"));
+            }
+            Ok(output)
+        }
+    }
+
     fn valid_client(value: &str) -> bool {
         value.starts_with("oaiapp_")
             && value.len() > 7
@@ -3272,6 +3565,93 @@ pub mod chatgpt_registration {
                 .unwrap();
             assert_eq!(identity.subject(), "fixture-subject");
             assert_eq!(identity.client_id(), "oaiapp_fixture");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn native_dpapi_synthetic_roundtrip_rejects_wrong_entropy() {
+            use protected_storage::{Backend, WindowsDpapi};
+            let backend = WindowsDpapi;
+            let secret = b"aicoder synthetic fixture only";
+            let record = backend.seal("fixture-a", secret).unwrap();
+            assert_ne!(record.as_slice(), secret);
+            assert_eq!(backend.open("fixture-a", &record).unwrap(), secret);
+            assert!(backend.open("fixture-b", &record).is_err());
+            let mut corrupt = record;
+            corrupt.truncate(1);
+            assert!(backend.open("fixture-a", &corrupt).is_err());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires an isolated unlocked Secret Service test keyring"]
+        fn native_secret_service_synthetic_roundtrip() {
+            use protected_storage::{Backend, LinuxSecretService};
+            let backend = LinuxSecretService;
+            let key = format!("aicoder-test-{}", uuid::Uuid::new_v4());
+            let secret = b"aicoder synthetic fixture only";
+            let record = backend.seal(&key, secret).unwrap();
+            let result = backend.open(&key, &record);
+            let wrong = backend.open("wrong-fixture", &record);
+            let reference = std::str::from_utf8(&record).unwrap();
+            let cleanup = std::process::Command::new("/usr/bin/secret-tool")
+                .args([
+                    "clear",
+                    "application",
+                    "aicoder",
+                    "binding",
+                    &key,
+                    "record",
+                    reference,
+                ])
+                .status()
+                .unwrap();
+            assert!(cleanup.success());
+            assert_eq!(result.unwrap(), secret);
+            assert!(wrong.is_err());
+            assert!(backend.open(&key, &record).is_err());
+        }
+
+        #[test]
+        fn protected_storage_rejects_wrong_identity_and_backend_failure() {
+            use protected_storage::{Backend, open, seal};
+            struct FixtureBackend;
+            impl Backend for FixtureBackend {
+                fn seal(&self, key: &str, _: &[u8]) -> super::super::Result<Vec<u8>> {
+                    Ok(key.as_bytes().to_vec())
+                }
+
+                fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>> {
+                    if key.as_bytes() != record {
+                        return Err(invalid("Fixture binding mismatch"));
+                    }
+                    Ok(b"synthetic-secret".to_vec())
+                }
+            }
+            let identity = VerifiedIdentity {
+                subject: "fixture-subject".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            let binding = AccountBinding {
+                version: 1,
+                host_id: HOST.into(),
+                subject: identity.subject.clone(),
+                client_id: identity.client_id.clone(),
+            };
+            let record = seal(&FixtureBackend, &binding, &identity, b"synthetic-secret").unwrap();
+            assert_eq!(
+                open(&FixtureBackend, &binding, &identity, &record).unwrap(),
+                b"synthetic-secret"
+            );
+            let mut wrong = identity.clone();
+            wrong.subject = "another-subject".into();
+            assert!(open(&FixtureBackend, &binding, &wrong, &record).is_err());
+            let mut other_host = binding.clone();
+            other_host.host_id = "urn:uuid:another-host".into();
+            assert!(open(&FixtureBackend, &other_host, &identity, &record).is_err());
+            assert!(open(&FixtureBackend, &binding, &identity, b"corrupt").is_err());
+            assert!(seal(&FixtureBackend, &binding, &identity, b"").is_err());
+            assert!(seal(&FixtureBackend, &binding, &identity, &vec![0; 131073]).is_err());
         }
 
         #[test]
