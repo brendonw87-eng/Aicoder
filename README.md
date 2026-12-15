@@ -239,3 +239,14 @@ Mobile workspace: collapse the Projects sidebar using the header Projects button
 on narrow screens. The desktop sidebar remains visible. Touch-sized navigation,
 16px input text and safe-area composer spacing improve phone usability. The native
 browser suite checks a 390px viewport; this is not physical iPhone acceptance.
+
+### Project registry restart recovery
+
+The registry uses an exclusive OS file lock held for the entire store lifetime.
+The persistent `registry.lock` file is not deleted on shutdown; the OS releases
+ownership on process exit. Never delete the lock file while Aicoder is running.
+An old directory named `registry.lock` is rejected (it may have a live legacy
+owner). Only after stopping every old Aicoder process and confirming no registry
+owner remains, remove that empty legacy directory, then launch the new version.
+Do not delete project snapshots. Native crash/restart and concurrent-owner tests
+remain required independently of the isolated validator.

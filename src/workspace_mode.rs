@@ -617,9 +617,6 @@ fn serve_local_chat_with_ready(
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
-    println!(
-        "Open this private workspace URL in your local browser: http://127.0.0.1:{port}/#{token}"
-    );
     let project_root = crate::config::agent_dir().join("workspace-projects");
     let projects = std::sync::Arc::new(std::sync::Mutex::new(
         crate::workspace_projects::ProjectStore::open(&project_root)?,
@@ -711,6 +708,9 @@ fn serve_local_chat_with_ready(
             "Do not expose the HTTP port. Press Enter in this host terminal to revoke this entire lease permanently."
         );
     }
+    println!(
+        "Open this private workspace URL in your local browser: http://127.0.0.1:{port}/#{token}"
+    );
     ready(port, &token)?;
     std::thread::scope(|scope| {
         scope.spawn(move || {

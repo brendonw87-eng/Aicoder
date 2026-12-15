@@ -46,14 +46,8 @@ pub struct ProjectStore {
     root: PathBuf,
     generation: u64,
     registry: Registry,
-    _lock: RegistryLock,
-}
-
-struct RegistryLock(PathBuf);
-impl Drop for RegistryLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
-    }
+    // Keep this handle alive for the entire registry ownership lifetime.
+    _lock: fs::File,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -69,12 +63,19 @@ fn validate_label(value: &str) -> io::Result<()> {
 
 impl ProjectStore {
     /// root must be a trusted, user-owned application-data directory.
-    /// A stale lock after a crash requires explicit operator recovery.
+    /// The OS releases the exclusive file lock on process exit, including a crash.
+    /// Never unlink the lock file: all contenders must lock the same inode/file.
+    /// A legacy lock directory is deliberately rejected; it may have a live owner.
     pub fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
         let lock = root.join("registry.lock");
-        fs::create_dir(&lock)?;
-        let guard = RegistryLock(lock);
+        let guard = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)?;
+        guard.try_lock().map_err(io::Error::other)?;
         let mut latest = None;
         for entry in fs::read_dir(root)? {
             let entry = entry?;
@@ -611,6 +612,22 @@ mod tests {
             .unwrap();
         assert!(store.retrieve_memory(&a, "unicode", 60).unwrap().len() <= 60);
         drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn registry_lock_file_retains_exclusion_and_legacy_directory_fails_closed() {
+        let root = std::env::temp_dir().join(format!("aicoder-lock-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("registry.lock")).unwrap();
+        assert!(ProjectStore::open(&root).is_err());
+        fs::remove_dir(root.join("registry.lock")).unwrap();
+        let first = ProjectStore::open(&root).unwrap();
+        assert!(ProjectStore::open(&root).is_err());
+        drop(first);
+        assert!(root.join("registry.lock").is_file());
+        let second = ProjectStore::open(&root).unwrap();
+        assert!(ProjectStore::open(&root).is_err());
+        drop(second);
         fs::remove_dir_all(root).unwrap();
     }
 

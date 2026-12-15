@@ -424,6 +424,7 @@ class NativeBrowser(unittest.TestCase):
                         expect(page.locator("#councilMessages article")).to_have_count(0)
                         page.get_by_role("button", name=re.compile("Native project")).click()
                         expect(page.locator("#memoryStatus")).to_have_text("Loaded")
+                        print("Native memory save/search/retrieval, Council consultation/refinement/synthesis and project isolation verified before restart", flush=True)
                         page.locator("#newPlanConversation").click()
                         expect(page.locator("#chatView")).to_be_visible()
                         expect(page.locator("#switchStatus")).to_contain_text("(plan)")
@@ -609,6 +610,16 @@ class NativeBrowser(unittest.TestCase):
                         self.assertEqual(output.read_text(), "world")
                         self.assertEqual(errors, [])
                         print("Graphical Build unsaved edits, cancellation, busy controls and stale approval verified", flush=True)
+                        # A second live process must not acquire the same registry.
+                        contender = subprocess.run(
+                            [binary, "workspace_mode::native_browser_fixture::serve_native_browser_fixture",
+                             "--exact", "--ignored", "--nocapture"],
+                            env=env, cwd=root, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, timeout=15)
+                        self.assertNotEqual(contender.returncode, 0)
+                        self.assertNotIn("Open this private workspace URL", contender.stdout)
+                        self.assertTrue((Path(state) / "workspace-projects" / "registry.lock").is_file())
+                        print("Concurrent native registry owner rejected without publishing a URL", flush=True)
                         # Terminate the entire native process, not just its page.
                         # Restart against the same persisted project registry.
                         page.close()
