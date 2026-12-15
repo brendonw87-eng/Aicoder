@@ -250,3 +250,10 @@ owner). Only after stopping every old Aicoder process and confirming no registry
 owner remains, remove that empty legacy directory, then launch the new version.
 Do not delete project snapshots. Native crash/restart and concurrent-owner tests
 remain required independently of the isolated validator.
+
+First-release acceptance requires a physical iPhone test over an independently
+authenticated SSH connection with verified host keys and client loopback port
+forwarding. Use a distinct device URL, verify expiry/revocation and reconnect;
+never expose the workspace HTTP port or share the owner token. Provider acceptance
+requires an eligible account and documented authorized subscription access;
+OAuth alone does not establish billing eligibility. Do not enable paid fallback.

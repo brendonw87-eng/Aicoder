@@ -3822,9 +3822,13 @@ mod tests {
         let said = prepared.mcp_reconnect(Some("fake")).expect("reconnect");
         assert!(said.starts_with("Starting fake again."), "{said}");
         assert!(prepared.mcp_reconnect(Some("ghost")).is_err());
-        eventually("the server is started a second time", || {
+        eventually("the server is started a second time and ready", || {
             received(&log, "initialize").len() == 2
+                && prepared
+                    .mcp_overview()
+                    .contains("  fake (user): ready, 11 tools")
         });
+        assert_eq!(received(&log, "tools/list").len(), 2);
 
         // The session's end is the servers' end.
         prepared.runtime.close().expect("close session");
