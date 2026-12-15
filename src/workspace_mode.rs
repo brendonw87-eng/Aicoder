@@ -220,7 +220,29 @@ fn pin_workspace_responder(
             return Err("Workspace request violates the selected model or tool policy".into());
         }
         options.required_auth = Some(AuthMechanism::OauthLogin);
+        let remaining = if mode == WorkspaceMode::Audit {
+            if options.cancellation.is_cancelled() {
+                return Err("Audit cancelled".into());
+            }
+            let remaining = audit_remaining_budget(&context.messages)?;
+            options.max_tokens = Some(options.max_tokens.unwrap_or(4096).min(4096));
+            remaining
+        } else {
+            usize::MAX
+        };
+        let cancellation = options.cancellation.clone();
         let response = inner(model, context, options)?;
+        if mode == WorkspaceMode::Audit
+            && (cancellation.is_cancelled()
+                || response
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, crate::llm::ContentBlock::ToolCall(_)))
+                    .count()
+                    > remaining)
+        {
+            return Err("Audit cancelled or tool budget exceeded".into());
+        }
         if mode == WorkspaceMode::Audit
             && response.content.iter().any(|block| {
                 matches!(block, crate::llm::ContentBlock::ToolCall(call)
@@ -232,6 +254,34 @@ fn pin_workspace_responder(
         }
         Ok(response)
     })
+}
+
+// Count only the current user turn. Earlier persisted conversation history
+// must not consume a new turn's allowance.
+fn audit_remaining_budget(messages: &[crate::llm::Message]) -> Result<usize, String> {
+    use crate::llm::{ContentBlock, Message};
+    let start = messages
+        .iter()
+        .rposition(|message| matches!(message, Message::User(_)))
+        .ok_or("Audit user turn required")?;
+    let mut rounds = 0usize;
+    let mut calls = 0usize;
+    for message in &messages[start + 1..] {
+        if let Message::Assistant(answer) = message {
+            rounds += 1;
+            calls = calls.saturating_add(
+                answer
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::ToolCall(_)))
+                    .count(),
+            );
+        }
+    }
+    if rounds >= 12 || calls > 16 {
+        return Err("Audit request budget exhausted".into());
+    }
+    Ok(16 - calls)
 }
 
 /// Construct only the four native filesystem readers. Do not use Workspace::planning:
@@ -3098,13 +3148,11 @@ mod native_browser_fixture {
                 _ => unreachable!(),
             }
             let answer = crate::llm::AssistantMessage {
-                content: vec![crate::llm::ContentBlock::text(
-                    match mode {
-                        WorkspaceMode::Plan => "Native plan answer",
-                        WorkspaceMode::Audit => "Native audit answer",
-                        _ => "Native fixture answer",
-                    },
-                )],
+                content: vec![crate::llm::ContentBlock::text(match mode {
+                    WorkspaceMode::Plan => "Native plan answer",
+                    WorkspaceMode::Audit => "Native audit answer",
+                    _ => "Native fixture answer",
+                })],
                 api: "test".into(),
                 provider: "test".into(),
                 model: "test-model".into(),
