@@ -173,6 +173,16 @@ fn restricted_workspace_responder(
     inner: crate::agent::AssistantResponder,
     mode: WorkspaceMode,
 ) -> Result<crate::agent::AssistantResponder, String> {
+    restricted_workspace_responder_with_budget(catalog, reference, inner, mode, None)
+}
+
+fn restricted_workspace_responder_with_budget(
+    catalog: crate::catalog::Catalog,
+    reference: &str,
+    inner: crate::agent::AssistantResponder,
+    mode: WorkspaceMode,
+    budget: Option<AuditBudget>,
+) -> Result<crate::agent::AssistantResponder, String> {
     use crate::advisor::BillingKind;
     use crate::catalog::AuthMechanism;
     let (provider, id) = reference
@@ -190,7 +200,16 @@ fn restricted_workspace_responder(
     {
         return Err("Provider billing or containment is not approved for this workspace".into());
     }
-    Ok(pin_workspace_responder(resolved.model, inner, mode))
+    if budget.is_some() {
+        Ok(pin_workspace_responder_with_budget(
+            resolved.model,
+            inner,
+            mode,
+            budget,
+        ))
+    } else {
+        Ok(pin_workspace_responder(resolved.model, inner, mode))
+    }
 }
 
 // This boundary is shared by production and the isolated mock-provider test.
@@ -199,6 +218,17 @@ fn pin_workspace_responder(
     expected: crate::llm::Model,
     inner: crate::agent::AssistantResponder,
     mode: WorkspaceMode,
+) -> crate::agent::AssistantResponder {
+    pin_workspace_responder_with_budget(expected, inner, mode, None)
+}
+
+type AuditBudget = std::sync::Arc<std::sync::Mutex<Option<(usize, usize)>>>;
+
+fn pin_workspace_responder_with_budget(
+    expected: crate::llm::Model,
+    inner: crate::agent::AssistantResponder,
+    mode: WorkspaceMode,
+    budget: Option<AuditBudget>,
 ) -> crate::agent::AssistantResponder {
     use crate::catalog::AuthMechanism;
     std::sync::Arc::new(move |model, context, mut options| {
@@ -224,7 +254,14 @@ fn pin_workspace_responder(
             if options.cancellation.is_cancelled() {
                 return Err("Audit cancelled".into());
             }
-            let remaining = audit_remaining_budget(&context.messages)?;
+            let budget = budget.as_ref().ok_or("Audit budget unavailable")?;
+            let mut guard = budget.lock().map_err(|_| "Audit budget unavailable")?;
+            let (rounds, calls) = guard.as_mut().ok_or("Audit turn not authorized")?;
+            if *rounds >= 12 || *calls > 16 {
+                return Err("Audit request budget exhausted".into());
+            }
+            *rounds += 1;
+            let remaining = 16 - *calls;
             options.max_tokens = Some(options.max_tokens.unwrap_or(4096).min(4096));
             remaining
         } else {
@@ -252,36 +289,47 @@ fn pin_workspace_responder(
         {
             return Err("Audit requested a forbidden tool".into());
         }
+        if mode == WorkspaceMode::Audit {
+            let mut guard = budget
+                .as_ref()
+                .ok_or("Audit budget unavailable")?
+                .lock()
+                .map_err(|_| "Audit budget unavailable")?;
+            let (_, calls) = guard.as_mut().ok_or("Audit turn not authorized")?;
+            let requested = response
+                .content
+                .iter()
+                .filter(|block| matches!(block, crate::llm::ContentBlock::ToolCall(_)))
+                .count();
+            if requested > 16usize.saturating_sub(*calls) {
+                return Err("Audit tool budget exhausted".into());
+            }
+            *calls += requested;
+        }
         Ok(response)
     })
 }
 
-// Count only the current user turn. Earlier persisted conversation history
-// must not consume a new turn's allowance.
-fn audit_remaining_budget(messages: &[crate::llm::Message]) -> Result<usize, String> {
-    use crate::llm::{ContentBlock, Message};
-    let start = messages
-        .iter()
-        .rposition(|message| matches!(message, Message::User(_)))
-        .ok_or("Audit user turn required")?;
-    let mut rounds = 0usize;
-    let mut calls = 0usize;
-    for message in &messages[start + 1..] {
-        if let Message::Assistant(answer) = message {
-            rounds += 1;
-            calls = calls.saturating_add(
-                answer
-                    .content
-                    .iter()
-                    .filter(|block| matches!(block, ContentBlock::ToolCall(_)))
-                    .count(),
-            );
+// Owner-scoped turn authorization is independent of transcript compaction.
+struct AuditTurnGuard(AuditBudget);
+
+impl AuditTurnGuard {
+    fn begin(budget: &AuditBudget) -> Result<Self, String> {
+        let mut guard = budget.lock().map_err(|_| "Audit budget unavailable")?;
+        if guard.is_some() {
+            return Err("Audit turn already active".into());
+        }
+        *guard = Some((0, 0));
+        Ok(Self(budget.clone()))
+    }
+}
+
+impl Drop for AuditTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
         }
     }
-    if rounds >= 12 || calls > 16 {
-        return Err("Audit request budget exhausted".into());
-    }
-    Ok(16 - calls)
 }
 
 /// Construct only the four native filesystem readers. Do not use Workspace::planning:
@@ -381,6 +429,7 @@ fn run_restricted_turn(
 pub struct ChatSession {
     prepared: crate::runtime::PreparedSession,
     mode: WorkspaceMode,
+    audit_budget: Option<AuditBudget>,
 }
 
 impl ChatSession {
@@ -416,6 +465,8 @@ impl ChatSession {
             crate::providers::ProviderConfig::default(),
         )
         .map_err(|_| "Provider initialization failed".to_owned())?;
+        let audit_budget = (mode == WorkspaceMode::Audit)
+            .then(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
         let (mut config, responder, tools) = match mode {
             WorkspaceMode::Chat => (
                 chat_session_config(workdir, reference.to_owned())?,
@@ -429,7 +480,13 @@ impl ChatSession {
             ),
             WorkspaceMode::Audit => (
                 audit_session_config(workdir.clone(), reference.to_owned())?,
-                restricted_workspace_responder(catalog.clone(), reference, inner, mode)?,
+                restricted_workspace_responder_with_budget(
+                    catalog.clone(),
+                    reference,
+                    inner,
+                    mode,
+                    audit_budget.clone(),
+                )?,
                 restricted_plan_tools(&workdir)?,
             ),
             _ => return Err("Unsupported workspace mode".into()),
@@ -454,7 +511,11 @@ impl ChatSession {
         {
             return Err("Unexpected tools or extensions in Chat session".into());
         }
-        Ok(Self { prepared, mode })
+        Ok(Self {
+            prepared,
+            mode,
+            audit_budget,
+        })
     }
 
     /// Exclusive borrow prevents overlapping submissions through this API.
@@ -463,6 +524,11 @@ impl ChatSession {
         prompt: &str,
         on_text: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<(), String> {
+        let _audit_turn = self
+            .audit_budget
+            .as_ref()
+            .map(AuditTurnGuard::begin)
+            .transpose()?;
         run_restricted_turn(self.mode, self.prepared.runtime.agent(), prompt, on_text)
     }
 }
@@ -2479,13 +2545,20 @@ mod tests {
                 ..Default::default()
             })
         });
+        let budget = Arc::new(std::sync::Mutex::new(None));
+        let _turn = AuditTurnGuard::begin(&budget).unwrap();
         let agent = Agent::new(AgentOptions {
             initial_state: InitialState {
                 model: model.clone(),
                 tools: restricted_plan_tools(&root).unwrap(),
                 ..InitialState::default()
             },
-            responder: Some(pin_workspace_responder(model, inner, WorkspaceMode::Audit)),
+            responder: Some(pin_workspace_responder_with_budget(
+                model,
+                inner,
+                WorkspaceMode::Audit,
+                Some(budget),
+            )),
             tool_execution: ToolExecutionMode::Sequential,
             ..AgentOptions::default()
         });
@@ -2493,6 +2566,20 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 2);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn audit_budget_owner_scope_cannot_overlap_or_reset() {
+        let budget = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let _turn = AuditTurnGuard::begin(&budget).unwrap();
+            *budget.lock().unwrap() = Some((12, 16));
+            assert!(AuditTurnGuard::begin(&budget).is_err());
+            assert_eq!(*budget.lock().unwrap(), Some((12, 16)));
+        }
+        assert_eq!(*budget.lock().unwrap(), None);
+        let _turn = AuditTurnGuard::begin(&budget).unwrap();
+        assert_eq!(*budget.lock().unwrap(), Some((0, 0)));
     }
 
     #[test]
@@ -3192,7 +3279,12 @@ mod native_browser_fixture {
             mode,
             &prepared.runtime.agent().state().tools
         ));
-        Ok(ChatSession { prepared, mode })
+        Ok(ChatSession {
+            prepared,
+            mode,
+            audit_budget: (mode == WorkspaceMode::Audit)
+                .then(|| Arc::new(std::sync::Mutex::new(None))),
+        })
     }
 
     #[test]
