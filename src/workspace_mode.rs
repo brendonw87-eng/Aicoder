@@ -2862,9 +2862,54 @@ fn page_request_allowed(header: &str, port: u16) -> bool {
 /// Start the experimental graphical workspace using an explicitly selected
 /// subscription model. Two independently generated v4 UUIDs provide 244
 /// random bits; no timestamp-derived or deterministic fallback is used.
+fn subscription_login_allowed(provider: &str) -> bool {
+    crate::oauth::login_flow(provider).is_some()
+        && crate::advisor::billing(provider, crate::catalog::AuthMechanism::OauthLogin, &[]).kind
+            == crate::advisor::BillingKind::Subscription
+}
+
+fn workspace_setup(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    match args {
+        [] => {
+            println!("Aicoder subscription-only setup");
+            println!("Sign in using: goshcoder workspace setup login <provider>");
+            for provider in crate::oauth::implemented_provider_ids() {
+                if subscription_login_allowed(provider) {
+                    println!("  {provider}");
+                }
+            }
+            let catalog = crate::catalog::Catalog::with_default_credentials()?;
+            let models = council_models(&catalog);
+            if models.is_empty() {
+                println!("No eligible signed-in models. Complete subscription login first.");
+            } else {
+                println!("Eligible signed-in models (select explicitly):");
+                for model in models {
+                    println!("  goshcoder workspace --subscription-model {model}");
+                }
+            }
+            println!("No API keys, external coding agents or metered fallback in this workspace.");
+            Ok(())
+        }
+        [command, provider] if command == "login" && subscription_login_allowed(provider) => {
+            crate::provider_cli::auth_command(&["login".to_owned(), provider.clone()])?;
+            workspace_setup(&[])
+        }
+        _ => Err(
+            "Use workspace setup or workspace setup login <eligible subscription provider>".into(),
+        ),
+    }
+}
+
 pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.is_empty() {
+        return workspace_setup(&[]);
+    }
+    if args[0] == "setup" {
+        return workspace_setup(&args[1..]);
+    }
     if args.len() < 2 || args[0] != "--subscription-model" {
-        return Err("Usage: goshcoder workspace --subscription-model provider/model [--project project-id] [--resume-session session-id]".into());
+        return Err("Usage: goshcoder workspace setup | goshcoder workspace --subscription-model provider/model [--project project-id] [--resume-session session-id]".into());
     }
     let mut project = None;
     let mut resume = None;
@@ -2911,6 +2956,17 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_setup_rejects_metered_and_unknown_login_before_dispatch() {
+        for provider in ["unknown-provider", "openrouter", "codex-cli", ""] {
+            assert!(!subscription_login_allowed(provider));
+            assert!(workspace_setup(&["login".into(), provider.into()]).is_err());
+        }
+        assert!(workspace_setup(&["set".into(), "openai".into()]).is_err());
+        assert!(workspace_setup(&["login".into()]).is_err());
+        assert!(workspace_setup(&["login".into(), "openai".into(), "extra".into()]).is_err());
+    }
 
     #[test]
     fn owned_turn_memory_is_fresh_and_fails_closed() {
