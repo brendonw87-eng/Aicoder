@@ -96,9 +96,9 @@ test('active Build blocks conversation switching',async()=>{
 
 function councilHarness(handler,allow=true){
  const rows=[],requests=[];
- const elements={loadCouncilHistory:{},restoreCouncil:{},councilHistory:{value:'saved',replaceChildren(){},append(){}},startCouncil:{},cancelCouncil:{},discoverCouncil:{},eligibleCouncil:{replaceChildren(){},append(){}},useCouncilModels:{},councilModels:{value:'one/model\ntwo/model'},councilPrompt:{value:'Plan next step'},councilStatus:{},councilMessages:{replaceChildren(){rows.length=0;},append(a){rows.push(a.textContent);}},send:{}};
- const ctx={valid:true,memoryProject:'project-a',buildRun:null,controller:null,switching:false,historyLoading:false,planBusy:false,executionBusy:false,conversationGeneration:'generation',TextEncoder,crypto:require('node:crypto').webcrypto,el:id=>elements[id],document:{createElement:()=>({textContent:''})},confirm:()=>allow,buildControls(){},planRequest:async(action,id,fields={})=>handler({action,id,...fields}),post:async(route,body)=>{const req=JSON.parse(body);requests.push(req);return {ok:true,json:async()=>handler(req)};}};
- const start=source.indexOf('function councilControls()'),end=source.indexOf('function planInput(value)',start);
+ const elements={reviewCouncilPlan:{},proposalJson:{value:'',focus(){}},reviewProposal:{onclick(){}},loadCouncilHistory:{},restoreCouncil:{},councilHistory:{value:'saved',replaceChildren(){},append(){}},followCouncil:{checked:false},synthesisCouncil:{value:''},startCouncil:{},cancelCouncil:{},discoverCouncil:{},eligibleCouncil:{replaceChildren(){},append(){}},useCouncilModels:{},councilModels:{value:'one/model\ntwo/model'},councilPrompt:{value:'Plan next step'},councilStatus:{},councilMessages:{replaceChildren(){rows.length=0;},append(a){rows.push(a.textContent);}},send:{}};
+ const ctx={parsePlanProposal:raw=>{const p=JSON.parse(raw);if(!p.title||!Array.isArray(p.milestones))throw Error('Invalid proposal');return p;},valid:true,memoryProject:'project-a',buildRun:null,controller:null,switching:false,historyLoading:false,planBusy:false,executionBusy:false,conversationGeneration:'generation',TextEncoder,crypto:require('node:crypto').webcrypto,el:id=>elements[id],document:{createElement:()=>({textContent:''})},confirm:()=>allow,buildControls(){},planRequest:async(action,id,fields={})=>handler({action,id,...fields}),post:async(route,body)=>{const req=JSON.parse(body);requests.push(req);return {ok:true,json:async()=>handler(req)};}};
+ const start=source.indexOf('let councilProposal=null;'),end=source.indexOf('function planInput(value)',start);
  assert.ok(start>=0&&end>start);
  vm.runInNewContext(source.slice(start,end),ctx);
  return {ctx,elements,rows,requests,start:()=>elements.startCouncil.onclick(),cancel:()=>elements.cancelCouncil.onclick()};
@@ -151,4 +151,21 @@ test('Council ignores history response after project changes',async()=>{
  h.ctx.memoryProject='project-b';
  finish({id:'project-a',record:{execution_id:'saved',prompt:'Private',result:{findings:[]}}});
  await pending;assert.deepEqual(h.rows,[]);
+});
+
+test('Council follow-up sends explicit parent identity, not client-supplied history',async()=>{
+ const h=councilHarness(req=>({execution_id:req.execution_id,status:'cancelled',model_requests:0,findings:[]}));
+ h.elements.followCouncil.checked=true;await h.start();assert.equal(h.requests[0].parent_execution_id,'saved');assert.equal(h.requests[0].id,'project-a');assert.equal(h.requests[0].prompt,'Plan next step');assert.equal(h.requests[0].history,undefined);
+});
+
+test('Council explicitly authorizes selected synthesis model and renders proposal',async()=>{
+ const h=councilHarness(req=>({execution_id:req.execution_id,status:'completed',model_requests:3,findings:[{model:'one/model',status:'completed',text:'First'},{model:'two/model',status:'completed',text:'Second'}],consolidated:{model:'one/model',text:'Combined plan'}}));
+ h.elements.synthesisCouncil.value='one/model';await h.start();assert.equal(h.requests[0].synthesis_model,'one/model');assert.match(h.rows.at(-1),/Combined plan/);
+});
+
+test('Council plan review stages proposal only and refuses cross-project reuse',async()=>{
+ const raw=JSON.stringify({title:'Plan',description:'Scope',milestones:[]});
+ const h=councilHarness(req=>({execution_id:req.execution_id,status:'completed',model_requests:3,findings:[{model:'one/model',status:'completed',text:'First'},{model:'two/model',status:'completed',text:'Second'}],consolidated:{model:'one/model',text:raw}}));
+ h.elements.synthesisCouncil.value='one/model';await h.start();assert.equal(h.elements.reviewCouncilPlan.disabled,false);let reviewed=0;h.elements.reviewProposal.onclick=()=>reviewed++;h.elements.reviewCouncilPlan.onclick();assert.equal(h.elements.proposalJson.value,raw);assert.equal(reviewed,1);assert.equal(h.requests.length,1);
+ h.ctx.memoryProject='project-b';h.elements.proposalJson.value='';h.elements.reviewCouncilPlan.onclick();assert.equal(h.elements.proposalJson.value,'');assert.equal(reviewed,1);
 });
