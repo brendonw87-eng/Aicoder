@@ -1325,7 +1325,11 @@ impl GovernedBuild {
             evidence("cancelled")?;
             return Err("Build cancelled".into());
         }
-        if serde_json::to_vec(&args).map_err(|_| "Invalid arguments")?.len() > 65536 {
+        if serde_json::to_vec(&args)
+            .map_err(|_| "Invalid arguments")?
+            .len()
+            > 65536
+        {
             return Err("Build arguments exceed limit".into());
         }
         if matches!(tool.name.as_str(), "write" | "edit") {
@@ -1349,7 +1353,11 @@ impl GovernedBuild {
             args,
             std::sync::Arc::new(|_| {}),
         );
-        evidence(if result.is_ok() { "succeeded" } else { "failed" })?;
+        evidence(if result.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        })?;
         let result = result.map_err(|_| "Build tool failed; inspect workspace state")?;
         let output = result
             .content
@@ -1371,9 +1379,9 @@ impl GovernedBuild {
 
 fn build_mutation_path_allowed(path: &str) -> bool {
     !path.is_empty()
-        && !path.split(['/', '\\']).any(|part| {
-            part.starts_with('.') || part.ends_with([' ', '.']) || part.contains('~')
-        })
+        && !path
+            .split(['/', '\\'])
+            .any(|part| part.starts_with('.') || part.ends_with([' ', '.']) || part.contains('~'))
         && !std::path::Path::new(path).is_absolute()
         && !path.contains(':')
 }
@@ -1419,7 +1427,10 @@ fn run_model_build(
 ) -> Result<serde_json::Value, String> {
     use crate::agent::{Agent, AgentOptions, InitialState, ToolExecutionMode};
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
     let field = |name: &str| request.get(name).and_then(Value::as_str).unwrap_or("");
     if request.get("confirm").and_then(Value::as_bool) != Some(true) {
         return Err("Explicit Build confirmation required".into());
@@ -1449,8 +1460,8 @@ fn run_model_build(
     let plan = plans
         .load(field("id"), field("plan_id"))
         .map_err(|_| "Approved plan unavailable")?;
-    let workspace = crate::tools::Workspace::new(permit.workdir())
-        .map_err(|_| "Workspace unavailable")?;
+    let workspace =
+        crate::tools::Workspace::new(permit.workdir()).map_err(|_| "Workspace unavailable")?;
     let state = crate::tools::canonicalize(state_dir).map_err(|_| "State unavailable")?;
     if state.starts_with(workspace.root()) || workspace.root().starts_with(&state) {
         return Err("Application state overlaps workspace".into());
@@ -1501,13 +1512,27 @@ fn run_model_build(
                 return Err("Build stopped".into());
             }
         }
-        if request_count.fetch_add(1, Ordering::SeqCst) >= 12
-            || !build_tool_set_allowed(context.tools.iter().map(|tool| tool.name.as_str()))
+        if !build_tool_set_allowed(context.tools.iter().map(|tool| tool.name.as_str()))
+            || request_count
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                    (count < 12).then_some(count + 1)
+                })
+                .is_err()
         {
             return Err("Build model budget or tool policy violated".into());
         }
         options.max_tokens = Some(options.max_tokens.unwrap_or(4096).min(4096));
         let answer = responder(model, context, options)?;
+        {
+            let run = gate.lock().map_err(|_| "Build execution unavailable")?;
+            let projects = run.projects.lock().map_err(|_| "Registry unavailable")?;
+            run.permit
+                .validate(&projects, &run.plans)
+                .map_err(|_| "Build authorization revoked")?;
+            if run.failed || run.cancellation.is_cancelled() {
+                return Err("Build stopped".into());
+            }
+        }
         let calls = answer.content.iter().filter_map(|block| match block {
             crate::llm::ContentBlock::ToolCall(call) => Some(call),
             _ => None,
@@ -1518,7 +1543,10 @@ fn run_model_build(
         if calls.len() > remaining
             || calls.iter().any(|call| {
                 !call.namespace.is_empty()
-                    || !matches!(call.name.as_str(), "read" | "ls" | "grep" | "find" | "write" | "edit")
+                    || !matches!(
+                        call.name.as_str(),
+                        "read" | "ls" | "grep" | "find" | "write" | "edit"
+                    )
             })
         {
             return Err("Model requested unauthorized tools or exceeded budget".into());
@@ -1549,7 +1577,9 @@ fn run_model_build(
     );
     let result = agent.prompt(prompt);
     let state = agent.state();
-    let run = execution.lock().map_err(|_| "Build execution unavailable")?;
+    let run = execution
+        .lock()
+        .map_err(|_| "Build execution unavailable")?;
     let completed = result.is_ok()
         && !run.failed
         && !cancellation.is_cancelled()
@@ -2336,7 +2366,10 @@ mod tests {
     #[test]
     fn model_build_executes_only_governed_calls() {
         use crate::llm::{AssistantMessage, ContentBlock, ToolCall};
-        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
         let root = std::env::temp_dir().join(format!("aicoder-model-{}", uuid::Uuid::new_v4()));
         let workdir = root.join("workspace");
         let state = root.join("state");
@@ -2349,7 +2382,12 @@ mod tests {
             crate::workspace_plans::PlanStore::open(&state.join("workspace-plans")).unwrap();
         let plan = plans.create(&project, "Build", "Scope").unwrap();
         plans
-            .decide(&project, &plan.id, 1, crate::workspace_plans::Approval::Approved)
+            .decide(
+                &project,
+                &plan.id,
+                1,
+                crate::workspace_plans::Approval::Approved,
+            )
             .unwrap();
         let mut request = serde_json::json!({
             "id":project,"plan_id":plan.id,"revision":2,
@@ -2360,14 +2398,22 @@ mod tests {
         let responder: crate::agent::AssistantResponder = Arc::new(move |_, _, _| {
             let step = counter.fetch_add(1, Ordering::SeqCst);
             let (name, arguments) = match step {
-                0 => ("write", serde_json::json!({"path":"output.txt","content":"hello"})),
-                1 => ("edit", serde_json::json!({"path":"output.txt","edits":[{"oldText":"hello","newText":"world"}]})),
+                0 => (
+                    "write",
+                    serde_json::json!({"path":"output.txt","content":"hello"}),
+                ),
+                1 => (
+                    "edit",
+                    serde_json::json!({"path":"output.txt","edits":[{"oldText":"hello","newText":"world"}]}),
+                ),
                 2 => ("read", serde_json::json!({"path":"output.txt"})),
-                _ => return Ok(AssistantMessage {
-                    content: vec![ContentBlock::text("Done")],
-                    stop_reason: crate::stream::STOP_STOP.into(),
-                    ..Default::default()
-                }),
+                _ => {
+                    return Ok(AssistantMessage {
+                        content: vec![ContentBlock::text("Done")],
+                        stop_reason: crate::stream::STOP_STOP.into(),
+                        ..Default::default()
+                    });
+                }
             };
             Ok(AssistantMessage {
                 content: vec![ContentBlock::ToolCall(ToolCall {
@@ -2383,12 +2429,21 @@ mod tests {
         });
         let token = crate::agent::CancellationToken::new();
         let result = run_model_build(
-            &projects, &state, &request, &token, crate::llm::Model::default(), responder,
-        ).unwrap();
+            &projects,
+            &state,
+            &request,
+            &token,
+            crate::llm::Model::default(),
+            responder,
+        )
+        .unwrap();
         assert_eq!(result["status"], "completed");
         assert_eq!(result["tool_calls"], 3);
         assert_eq!(count.load(Ordering::SeqCst), 4);
-        assert_eq!(std::fs::read_to_string(workdir.join("output.txt")).unwrap(), "world");
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("output.txt")).unwrap(),
+            "world"
+        );
         request["execution_id"] = serde_json::json!("model-denied");
         let denied: crate::agent::AssistantResponder = Arc::new(|_, _, _| {
             Ok(AssistantMessage {
@@ -2404,10 +2459,114 @@ mod tests {
             })
         });
         let result = run_model_build(
-            &projects, &state, &request, &token, crate::llm::Model::default(), denied,
-        ).unwrap();
+            &projects,
+            &state,
+            &request,
+            &token,
+            crate::llm::Model::default(),
+            denied,
+        )
+        .unwrap();
         assert_eq!(result["status"], "stopped");
         assert_eq!(result["tool_calls"], 0);
+
+        // A consumed execution ID is never reused, even with a new model.
+        let never: crate::agent::AssistantResponder =
+            Arc::new(|_, _, _| panic!("Replay must not reach the provider"));
+        assert!(
+            run_model_build(
+                &projects,
+                &state,
+                &request,
+                &token,
+                crate::llm::Model::default(),
+                never,
+            )
+            .is_err()
+        );
+
+        // A model response exceeding the entire tool budget is rejected as
+        // a batch, before even its first otherwise-valid mutation.
+        request["execution_id"] = serde_json::json!("model-budget");
+        let excessive: crate::agent::AssistantResponder = Arc::new(|_, _, _| {
+            let content = (0..17)
+                .map(|i| {
+                    ContentBlock::ToolCall(ToolCall {
+                        id: format!("over-{i}"),
+                        name: "write".into(),
+                        arguments: serde_json::from_value(serde_json::json!({
+                            "path":"output.txt","content":"unexpected"
+                        }))
+                        .unwrap(),
+                        thought_signature: String::new(),
+                        namespace: String::new(),
+                    })
+                })
+                .collect();
+            Ok(AssistantMessage {
+                content,
+                stop_reason: crate::stream::STOP_TOOL_USE.into(),
+                ..Default::default()
+            })
+        });
+        let result = run_model_build(
+            &projects,
+            &state,
+            &request,
+            &token,
+            crate::llm::Model::default(),
+            excessive,
+        )
+        .unwrap();
+        assert_eq!(result["status"], "stopped");
+        assert_eq!(result["tool_calls"], 0);
+
+        // Cancel while the provider is returning a mutation request.
+        request["execution_id"] = serde_json::json!("model-cancel");
+        let cancel = crate::agent::CancellationToken::new();
+        let target = cancel.clone();
+        let cancelled: crate::agent::AssistantResponder = Arc::new(move |_, _, _| {
+            target.cancel();
+            Ok(AssistantMessage {
+                content: vec![ContentBlock::ToolCall(ToolCall {
+                    id: "cancelled-write".into(),
+                    name: "write".into(),
+                    arguments: serde_json::from_value(serde_json::json!({
+                        "path":"output.txt","content":"unexpected"
+                    }))
+                    .unwrap(),
+                    thought_signature: String::new(),
+                    namespace: String::new(),
+                })],
+                stop_reason: crate::stream::STOP_TOOL_USE.into(),
+                ..Default::default()
+            })
+        });
+        let result = run_model_build(
+            &projects,
+            &state,
+            &request,
+            &cancel,
+            crate::llm::Model::default(),
+            cancelled,
+        )
+        .unwrap();
+        assert_eq!(result["status"], "cancelled");
+        assert_eq!(result["tool_calls"], 0);
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("output.txt")).unwrap(),
+            "world"
+        );
+        let evidence = state.join("workspace-plans/.native-build-claims/.v2");
+        for sequence in 1..=3 {
+            for phase in ["started", "succeeded"] {
+                assert!(
+                    evidence
+                        .join(format!("event-model-test-{sequence:04}-{phase}.json"))
+                        .is_file()
+                );
+            }
+        }
         drop(projects);
         std::fs::remove_dir_all(root).unwrap();
     }
