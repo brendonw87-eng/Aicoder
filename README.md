@@ -165,3 +165,12 @@ identity validation, protected account storage, refresh, UI integration,
 and allowance-only model admission remain mandatory before activation.
 No purchased-credit permission, API-key fallback or inference is enabled by
 this stage.
+
+### ChatGPT identity verification
+
+The isolated Stage 3 verifier retrieves keys only from the fixed OpenAI HTTPS
+JWKS endpoint, rejects redirects, verifies RS256 signatures and enforces issuer,
+client audience, expiration, issued-at, nonce and subject. Returning identities
+must match the previously verified subject and client ID. Verification currently
+discards tokens rather than activating credentials. Signed identity is not proof
+of subscription billing eligibility; model execution remains disabled.

@@ -2596,6 +2596,220 @@ pub mod chatgpt_registration {
         );
     }
 
+    pub const ISSUER: &str = "https://auth.openai.com";
+    pub const JWKS: &str = "https://auth.openai.com/.well-known/jwks.json";
+
+    #[derive(serde::Deserialize)]
+    struct IdentityHeader {
+        alg: String,
+        kid: String,
+        #[serde(default)]
+        crit: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Audience {
+        Single(String),
+        Multiple(Vec<String>),
+    }
+
+    #[derive(serde::Deserialize)]
+    struct IdentityClaims {
+        iss: String,
+        sub: String,
+        aud: Audience,
+        exp: u64,
+        iat: u64,
+        nonce: String,
+        azp: Option<String>,
+        nbf: Option<u64>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct KeySet {
+        keys: Vec<SigningKey>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SigningKey {
+        kid: Option<String>,
+        kty: String,
+        alg: Option<String>,
+        #[serde(rename = "use")]
+        usage: Option<String>,
+        key_ops: Option<Vec<String>>,
+        n: Option<String>,
+        e: Option<String>,
+    }
+
+    /// Verified identity alone is not a subscription billing entitlement.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct VerifiedIdentity {
+        subject: String,
+        client_id: String,
+    }
+
+    impl VerifiedIdentity {
+        pub fn subject(&self) -> &str {
+            &self.subject
+        }
+
+        pub fn client_id(&self) -> &str {
+            &self.client_id
+        }
+    }
+
+    fn verify_identity(
+        token: &str,
+        jwks: &[u8],
+        client_id: &str,
+        nonce: &str,
+        now: u64,
+        returning: Option<&VerifiedIdentity>,
+    ) -> super::Result<VerifiedIdentity> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use rsa::signature::Verifier;
+
+        let reject = || invalid("ChatGPT signed identity verification failed");
+        if token.len() > 131072
+            || jwks.len() >= super::MAX_TOKEN_RESPONSE_BYTES
+            || !valid_client(client_id)
+            || nonce.is_empty()
+        {
+            return Err(reject());
+        }
+        let mut parts = token.split('.');
+        let header = parts.next().ok_or_else(reject)?;
+        let payload = parts.next().ok_or_else(reject)?;
+        let signature = parts.next().ok_or_else(reject)?;
+        if parts.next().is_some() || signature.is_empty() {
+            return Err(reject());
+        }
+        let decode = |value: &str| URL_SAFE_NO_PAD.decode(value).map_err(|_| reject());
+        let metadata: IdentityHeader =
+            serde_json::from_slice(&decode(header)?).map_err(|_| reject())?;
+        if metadata.alg != "RS256" || metadata.kid.is_empty() || !metadata.crit.is_empty() {
+            return Err(reject());
+        }
+        let keys: KeySet = serde_json::from_slice(jwks).map_err(|_| reject())?;
+        let mut matching = keys
+            .keys
+            .iter()
+            .filter(|key| key.kid.as_deref() == Some(metadata.kid.as_str()));
+        let key = matching.next().ok_or_else(reject)?;
+        if matching.next().is_some()
+            || key.kty != "RSA"
+            || key.alg.as_deref().is_some_and(|alg| alg != "RS256")
+            || key.usage.as_deref().is_some_and(|usage| usage != "sig")
+            || key
+                .key_ops
+                .as_ref()
+                .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
+        {
+            return Err(reject());
+        }
+        let n = decode(key.n.as_deref().ok_or_else(reject)?)?;
+        let e = decode(key.e.as_deref().ok_or_else(reject)?)?;
+        if !(256..=512).contains(&n.len()) || e.is_empty() || e.len() > 4 {
+            return Err(reject());
+        }
+        // JWK integers are minimally encoded unsigned big-endian values.
+        if n[0] == 0 || e[0] == 0 || (n.len() == 256 && n[0] < 128) {
+            return Err(reject());
+        }
+        let modulus =
+            rsa::BoxedUint::from_be_slice(&n, (n.len() * 8) as u32).map_err(|_| reject())?;
+        let exponent = rsa::BoxedUint::from_be_slice(&e, 32).map_err(|_| reject())?;
+        let public = rsa::PublicKey::new(modulus, exponent).map_err(|_| reject())?;
+        let signature = rsa::pkcs1v15::Signature::try_from(decode(signature)?.as_slice())
+            .map_err(|_| reject())?;
+        let verifier = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public);
+        verifier
+            .verify(format!("{header}.{payload}").as_bytes(), &signature)
+            .map_err(|_| reject())?;
+
+        let claims: IdentityClaims =
+            serde_json::from_slice(&decode(payload)?).map_err(|_| reject())?;
+        let audience_ok = match claims.aud {
+            Audience::Single(audience) => audience == client_id,
+            Audience::Multiple(audiences) => audiences.len() == 1 && audiences[0] == client_id,
+        };
+        if claims.iss != ISSUER
+            || !audience_ok
+            || claims.azp.as_deref().is_some_and(|azp| azp != client_id)
+            || claims.exp <= now
+            || claims.iat > now.saturating_add(60)
+            || claims.iat >= claims.exp
+            || claims.nbf.is_some_and(|nbf| nbf > now)
+            || claims.nonce != nonce
+            || claims.sub.is_empty()
+            || claims.sub.len() > 512
+            || claims
+                .sub
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(reject());
+        }
+        let identity = VerifiedIdentity {
+            subject: claims.sub,
+            client_id: client_id.to_owned(),
+        };
+        if returning.is_some_and(|expected| expected != &identity) {
+            return Err(reject());
+        }
+        Ok(identity)
+    }
+
+    impl UnverifiedAuthorization {
+        /// Consumes the authorization and discards the tokens after identity
+        /// verification. Protected credential activation is a later stage.
+        pub fn verify(
+            self,
+            returning: Option<&VerifiedIdentity>,
+            cancellation: &super::CancellationToken,
+        ) -> super::Result<VerifiedIdentity> {
+            cancellation.check()?;
+            let client = reqwest::blocking::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .user_agent(super::OAUTH_USER_AGENT)
+                .build()
+                .map_err(|_| invalid("Cannot build ChatGPT JWKS transport"))?;
+            let transport = super::ReqwestOAuthTransport::with_client(client);
+            let response = super::OAuthTransport::execute(
+                &transport,
+                super::OAuthRequest {
+                    method: reqwest::Method::GET,
+                    url: Url::parse(JWKS).expect("constant JWKS endpoint"),
+                    headers: BTreeMap::from([("accept".into(), "application/json".into())]),
+                    body: Vec::new(),
+                    timeout: super::DEFAULT_TOKEN_REQUEST_TIMEOUT,
+                },
+                cancellation,
+            )
+            .map_err(|_| invalid("ChatGPT JWKS retrieval failed"))?;
+            cancellation.check()?;
+            if response.status != 200 {
+                return Err(invalid("ChatGPT JWKS retrieval was unsuccessful"));
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| invalid("Invalid host clock"))?
+                .as_secs();
+            verify_identity(
+                &self.tokens.id_token,
+                &response.body,
+                &self.issued_client_id,
+                &self.expected_nonce,
+                now,
+                returning,
+            )
+        }
+    }
+
     fn valid_client(value: &str) -> bool {
         value.starts_with("oaiapp_")
             && value.len() > 7
@@ -2725,6 +2939,37 @@ pub mod chatgpt_registration {
                 "corrupt"
             );
             std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[test]
+        fn unsigned_identity_and_missing_signing_key_are_rejected() {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","kid":"fixture"}"#);
+            let token = format!("{header}.e30.AA");
+            assert!(
+                verify_identity(
+                    &token,
+                    br#"{"keys":[]}"#,
+                    "oaiapp_fixture",
+                    "nonce",
+                    100,
+                    None,
+                )
+                .is_err()
+            );
+            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","kid":"fixture"}"#);
+            let token = format!("{header}.e30.AA");
+            assert!(
+                verify_identity(
+                    &token,
+                    br#"{"keys":[]}"#,
+                    "oaiapp_fixture",
+                    "nonce",
+                    100,
+                    None,
+                )
+                .is_err()
+            );
         }
 
         #[test]
