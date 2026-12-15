@@ -1453,7 +1453,8 @@ fn native_model_http_fixture(
         ..Default::default()
     };
     let state = crate::config::agent_dir();
-    let wait = request["execution_id"] == "http-model-cancel";
+    let wait = request["execution_id"] == "http-model-cancel"
+        || request["prompt"] == "Fixture cancellation rendezvous";
     let ready = state.join("model-cancel-ready");
     let counter = AtomicUsize::new(0);
     let inner: crate::agent::AssistantResponder = Arc::new(move |_, context, options| {
