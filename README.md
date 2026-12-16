@@ -6,7 +6,7 @@ Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCode
 
 The accepted recovery application commit `66829a14ac2890f08cea267840dc55db3d6ddfbb` passed isolated validator [49735504724](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49735504724) and independent Linux/Windows CI, Chromium and mock native graphical integrations. Its exact tree `b2e9ab6c4b6de2ba8e252a1faaa084d9a02d1ec6` matches the PR CI merge commit. The resulting Windows archive passed hosted native Windows installation, tamper refusal and four-mode setup with no credentials. Real provider, physical Windows installation and iPhone acceptance remain outstanding.
 
-The next recovery application `96c4ca1656b5135abd11f3f598e4a17396704c93` fixes the Free API graphical default and passed isolated validator [49746993598](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49746993598) plus independent native and Chromium browser workflows. Its Linux and Windows standard/hermetic tests, lint/audit, JavaScript and installer script checks passed; release archive creation was still under verification at this documentation checkpoint. The download instructions below remain pinned to the previously verified package until the new artifact is accepted. See the [owner acceptance runbook](docs/aicoder-acceptance-runbook.md) for physical Windows, iPhone and real-provider acceptance steps.
+The current recovery application `96c4ca1656b5135abd11f3f598e4a17396704c93` fixes the Free API graphical default and passed isolated validator [49746993598](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49746993598), independent [CI 49748189876](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748189876), [Chromium 49748189885](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748189885) and [native graphical 49748190133](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748190133). The CI application tree `a373c922f630e85081dbdbeb62604a6673dd5af2` matches the verified recovery tree. The downloadable archive below was independently digest-checked and its actual Linux amd64 executable passed credential-empty setup checks. See the [owner acceptance runbook](docs/aicoder-acceptance-runbook.md) for physical Windows, iPhone and real-provider acceptance steps.
 
 **A fast Rust terminal agent that turns your existing coding CLIs, subscriptions, and API keys into one governed engineering team.**
 
@@ -53,14 +53,14 @@ feature branch.
 **Exact source build (Windows/Linux)**
 
 Use Git and Rust stable, and check out an independently verified application
-commit. For example, commit `66829a14ac2890f08cea267840dc55db3d6ddfbb` passed
+commit. Commit `96c4ca1656b5135abd11f3f598e4a17396704c93` passed
 isolated validation, independent CI, browser and native integration checks.
-This earlier preview opens with Subscription selected; explicitly select Free API to use the zero-cost mode:
+The current preview opens with Free API (zero additional cost) selected:
 
 ```sh
 git clone https://github.com/brendonw87-eng/Aicoder.git
 cd Aicoder
-git checkout --detach 66829a14ac2890f08cea267840dc55db3d6ddfbb
+git checkout --detach 96c4ca1656b5135abd11f3f598e4a17396704c93
 cargo build --release --locked --bin goshcoder
 ```
 
@@ -70,18 +70,18 @@ Launch the resulting executable explicitly (avoid an older binary on PATH):
 - Linux: `./target/release/goshcoder workspace --graphical-setup`
 
 Alternatively, download the `goshcoder-Linux` artifact from the exact
-[successful PR CI run](https://github.com/brendonw87-eng/Aicoder/actions/runs/49738436615)
-for recovery application commit `66829a14ac2890f08cea267840dc55db3d6ddfbb`
-(artifact ID 16971661652), if still available. The package version suffix is
-`eaed0f8` because CI checked out the temporary PR merge commit
-`eaed0f8e687d232fa2a8ff111813c53dc9202a60`, whose Git tree is identical to the
+[successful PR CI run](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748189876)
+for recovery application commit `96c4ca1656b5135abd11f3f598e4a17396704c93`
+(artifact ID 16975532878), if still available. The package version is
+`2.3.6-dev+ba8360a` because CI checked out the temporary PR merge commit
+`ba8360a29a425f4ae60a4c9693356e653e906670`, whose Git tree is identical to the
 validated recovery application. The CI bundle contains three
 platform archives (Linux amd64/arm64 and Windows amd64); it does **not**
 include the generated release `checksums.txt`. Verify the downloaded outer
 ZIP against GitHub's artifact SHA-256 before extracting:
 
 ```text
-294c518b406708ed46e01772ba88b06f03389cff7fd92e9711a3e836832a4d4f
+a65d03b2926b7a03b6513fae5f39740f16be14232df1d7a12e19995dc3e7eae3
 ```
 
 Use `Get-FileHash -Algorithm SHA256 .\goshcoder-Linux.zip` on Windows
@@ -91,7 +91,10 @@ stop and use the pinned source build instead. Extract the outer ZIP,
 then extract the desired platform archive to a separate directory and
 run its executable explicitly. Do not treat locally calculated inner
 archive hashes as official release checksums. The current PR package passed
-Linux archive round-trip CI; the original Windows amd64 archive passed
+Linux archive round-trip CI and the actual Linux amd64 binary passed
+credential-empty Free API-default/setup checks. The current Windows amd64
+archive has a verified AMD64 executable header; it was not executed in this
+checkpoint. The predecessor Windows package (unchanged installer source) passed
 hosted native Windows PowerShell installation, tamper rejection and actual
 four-mode graphical setup in [isolated validation run 49738651885](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49738651885).
 Physical owner workstation installation remains unverified. These are

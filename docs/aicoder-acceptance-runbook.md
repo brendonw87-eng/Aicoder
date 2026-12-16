@@ -139,6 +139,15 @@ or Mixed usage requires separate explicit charge authorization; it is not
 authorized by this runbook. If the named free route is unavailable or returns a
 limit error, stop; do not rotate to an unapproved metered model.
 
+For later zero-cost acceptance, the inspected application catalog contains
+`openrouter/google/gemma-4-26b-a4b-it:free` and
+`openrouter/google/gemma-4-31b-it:free`, both with zero input, output and cache
+rates and the direct OpenRouter API endpoint. These are two distinct named
+model identities through the same gateway, not two verified providers or
+proof of live eligibility. Check the current provider catalog/terms and
+actual account admission again before authorizing either; do not activate a
+key or send a request as part of this documentation check.
+
 After separate approval, execute the shortest real acceptance path with an
 isolated project and minimal explicitly requested real turns:
 
