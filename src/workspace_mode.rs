@@ -186,10 +186,47 @@ fn included_allowance_provider(provider: &str) -> bool {
     INCLUDED_ALLOWANCE_PROVIDERS.contains(&provider)
 }
 
-// The host selects a billing mode before any workspace listener starts.
-// Keep the legacy subscription route as the default; a free API key is not
-// a subscription and cannot activate the subscription route.
-static FREE_API_WORKSPACE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+// Freeze the host's billing selection for the lifetime of the workspace.
+// Paid authorization is scoped to explicit model references and auth sources.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BillingMode {
+    FreeApi,
+    #[default]
+    Subscription,
+    PaidApi,
+    Mixed,
+}
+
+impl BillingMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "free-api" => Some(Self::FreeApi),
+            "subscription" => Some(Self::Subscription),
+            "paid-api" => Some(Self::PaidApi),
+            "mixed" => Some(Self::Mixed),
+            _ => None,
+        }
+    }
+
+    fn allows(self, route: Self) -> bool {
+        self == route || self == Self::Mixed
+    }
+}
+
+#[derive(Default)]
+struct BillingSelection {
+    mode: BillingMode,
+    paid: std::collections::BTreeMap<String, crate::catalog::AuthMechanism>,
+}
+
+static WORKSPACE_BILLING: std::sync::OnceLock<BillingSelection> = std::sync::OnceLock::new();
+
+fn workspace_billing() -> &'static BillingSelection {
+    static LEGACY: std::sync::OnceLock<BillingSelection> = std::sync::OnceLock::new();
+    WORKSPACE_BILLING
+        .get()
+        .unwrap_or_else(|| LEGACY.get_or_init(BillingSelection::default))
+}
 
 pub(crate) fn free_api_model(model: &crate::llm::Model) -> bool {
     let zero = |rates: &crate::llm::ModelCostRates| {
@@ -207,11 +244,10 @@ pub(crate) fn free_api_model(model: &crate::llm::Model) -> bool {
         && model.cost.tiers.iter().all(|tier| zero(&tier.rates))
 }
 
-fn workspace_model_auth(
+fn workspace_model_route(
     catalog: &crate::catalog::Catalog,
     reference: &str,
-    free_api: bool,
-) -> Result<crate::catalog::AuthMechanism, String> {
+) -> Result<(BillingMode, crate::catalog::AuthMechanism), String> {
     use crate::advisor::BillingKind;
     use crate::catalog::AuthMechanism;
     let (provider, id) = reference
@@ -220,23 +256,65 @@ fn workspace_model_auth(
     if provider.is_empty() || id.is_empty() {
         return Err("Select an explicit provider/model".into());
     }
-    if !free_api {
+    let model = catalog
+        .model(provider, id)
+        .ok_or("Unknown workspace model")?;
+    let overview = catalog.auth_overview(provider);
+    let auth = overview.active.ok_or("Workspace credential unavailable")?;
+    if model.provider != provider
+        || crate::agents::is_agent_api(&model.api)
+        || !model.base_url.starts_with("https://")
+        || matches!(
+            catalog.aperture_request_model(&model, ""),
+            std::borrow::Cow::Owned(_)
+        )
+    {
+        return Err("Only direct native model routes are eligible".into());
+    }
+    let kind = crate::advisor::billing(provider, auth, &overview.environment).kind;
+    if free_api_model(&model)
+        && matches!(auth, AuthMechanism::StoredKey | AuthMechanism::Environment)
+        && kind == BillingKind::ApiUsage
+    {
+        Ok((BillingMode::FreeApi, auth))
+    } else if kind == BillingKind::Subscription
+        && auth == AuthMechanism::OauthLogin
+        && included_allowance_provider(provider)
+    {
+        Ok((BillingMode::Subscription, auth))
+    } else if kind == BillingKind::ApiUsage
+        && matches!(
+            auth,
+            AuthMechanism::StoredKey | AuthMechanism::Environment | AuthMechanism::OauthLogin
+        )
+    {
+        Ok((BillingMode::PaidApi, auth))
+    } else {
+        Err("Provider billing or containment is not approved for this workspace".into())
+    }
+}
+
+fn workspace_model_auth(
+    catalog: &crate::catalog::Catalog,
+    reference: &str,
+    selection: &BillingSelection,
+) -> Result<crate::catalog::AuthMechanism, String> {
+    if selection.mode == BillingMode::Subscription {
+        let (provider, id) = reference
+            .split_once('/')
+            .ok_or("Select an explicit provider/model")?;
+        if provider.is_empty() || id.is_empty() {
+            return Err("Select an explicit provider/model".into());
+        }
         if !included_allowance_provider(provider) {
             return Err("Included-allowance-only provider access is not verified".into());
         }
-        return Ok(AuthMechanism::OauthLogin);
     }
-    let model = catalog
-        .model(provider, id)
-        .ok_or("Unknown free API model")?;
-    let overview = catalog.auth_overview(provider);
-    let auth = overview.active.ok_or("Free API credential unavailable")?;
-    if !free_api_model(&model)
-        || !matches!(auth, AuthMechanism::StoredKey | AuthMechanism::Environment)
-        || crate::advisor::billing(provider, auth, &overview.environment).kind
-            != BillingKind::ApiUsage
+    let (route, auth) = workspace_model_route(catalog, reference)?;
+    if !selection.mode.allows(route)
+        || (route == BillingMode::PaidApi && selection.paid.get(reference) != Some(&auth))
     {
-        return Err("Model or credential is not eligible for free API usage".into());
+        return Err("Selected billing policy does not authorize this model and credential".into());
     }
     Ok(auth)
 }
@@ -248,34 +326,36 @@ fn restricted_workspace_responder_with_budget(
     mode: WorkspaceMode,
     budget: Option<AuditBudget>,
 ) -> Result<crate::agent::AssistantResponder, String> {
-    let free_api = FREE_API_WORKSPACE.get().is_some();
-    let auth = workspace_model_auth(&catalog, reference, free_api)?;
+    let selection = workspace_billing();
+    let auth = workspace_model_auth(&catalog, reference, selection)?;
     let resolved = catalog
         .resolve_model_requiring(reference, auth)
         .map_err(|_| "Required workspace credential unavailable".to_owned())?;
-    if crate::agents::is_agent_api(&resolved.model.api)
-        || if free_api {
-            !free_api_model(&resolved.model)
-        } else {
-            crate::advisor::billing(&resolved.model.provider, auth, &[]).kind
-                != crate::advisor::BillingKind::Subscription
-        }
-    {
+    if crate::agents::is_agent_api(&resolved.model.api) {
         return Err("Provider billing or containment is not approved for this workspace".into());
     }
-    if free_api {
-        // Recheck the route and exact credential on every request, including
-        // repeated tool rounds. No paid model substitution is permitted.
-        let reference = reference.to_owned();
-        let guarded: crate::agent::AssistantResponder =
-            std::sync::Arc::new(move |model, context, options| {
-                if workspace_model_auth(&catalog, &reference, true)? != auth
-                    || !free_api_model(model)
-                {
-                    return Err("Free API route changed".into());
-                }
-                inner(model, context, options)
-            });
+    let reference = reference.to_owned();
+    let guarded: crate::agent::AssistantResponder =
+        std::sync::Arc::new(move |model, context, options| {
+            if workspace_model_auth(&catalog, &reference, selection)? != auth {
+                return Err("Workspace billing route changed".into());
+            }
+            inner(model, context, options)
+        });
+    if auth == crate::catalog::AuthMechanism::OauthLogin
+        && selection.mode == BillingMode::Subscription
+    {
+        if budget.is_some() {
+            Ok(pin_workspace_responder_with_budget(
+                resolved.model,
+                guarded,
+                mode,
+                budget,
+            ))
+        } else {
+            Ok(pin_workspace_responder(resolved.model, guarded, mode))
+        }
+    } else {
         Ok(pin_workspace_responder_with_auth(
             resolved.model,
             guarded,
@@ -283,15 +363,6 @@ fn restricted_workspace_responder_with_budget(
             budget,
             auth,
         ))
-    } else if budget.is_some() {
-        Ok(pin_workspace_responder_with_budget(
-            resolved.model,
-            inner,
-            mode,
-            budget,
-        ))
-    } else {
-        Ok(pin_workspace_responder(resolved.model, inner, mode))
     }
 }
 
@@ -569,7 +640,7 @@ impl ChatSession {
         project_memory: Option<String>,
         mode: WorkspaceMode,
     ) -> Result<Self, String> {
-        let inner = crate::providers::assistant_responder_from_catalog(
+        let inner = crate::providers::workspace_assistant_responder_from_catalog(
             std::sync::Arc::new(catalog.clone()),
             crate::providers::ProviderConfig::default(),
         )
@@ -1796,27 +1867,35 @@ fn build_mutation_path_allowed(path: &str) -> bool {
 }
 
 // Discovery uses metadata only. Execution still rechecks the exact login and billing policy.
-fn council_models(catalog: &crate::catalog::Catalog) -> Vec<String> {
-    let free_api = FREE_API_WORKSPACE.get().is_some();
-    let mut references = std::collections::BTreeSet::new();
+fn discovery_models(
+    catalog: &crate::catalog::Catalog,
+    mode: BillingMode,
+) -> Vec<(String, BillingMode)> {
+    let mut references = std::collections::BTreeMap::new();
     for provider in catalog.providers() {
-        if (free_api && provider.id != "openrouter")
-            || (!free_api && !included_allowance_provider(&provider.id))
-        {
-            continue;
-        }
         for model in provider.models() {
-            if !crate::agents::is_agent_api(&model.api) && model.provider == provider.id {
-                let reference = format!("{}/{}", provider.id, model.id);
-                if reference.len() <= 256
-                    && workspace_model_auth(catalog, &reference, free_api).is_ok()
-                {
-                    references.insert(reference);
-                }
+            let reference = format!("{}/{}", provider.id, model.id);
+            if reference.len() <= 256
+                && let Ok((route, _)) = workspace_model_route(catalog, &reference)
+                && mode.allows(route)
+            {
+                references.insert(reference, route);
             }
         }
     }
     references.into_iter().take(512).collect()
+}
+
+fn council_models(catalog: &crate::catalog::Catalog) -> Vec<String> {
+    let selection = workspace_billing();
+    discovery_models(catalog, selection.mode)
+        .into_iter()
+        .filter_map(|(reference, _)| {
+            workspace_model_auth(catalog, &reference, selection)
+                .ok()
+                .map(|_| reference)
+        })
+        .collect()
 }
 
 fn native_project_council_request(
@@ -1905,7 +1984,7 @@ fn native_council_request(
 ) -> Result<serde_json::Value, String> {
     let request: serde_json::Value =
         serde_json::from_str(body).map_err(|_| "Invalid Council request")?;
-    let inner = crate::providers::assistant_responder_from_catalog(
+    let inner = crate::providers::workspace_assistant_responder_from_catalog(
         std::sync::Arc::new(catalog.clone()),
         crate::providers::ProviderConfig::default(),
     )
@@ -1920,7 +1999,7 @@ fn native_council_request(
         let model = catalog
             .resolve_model_requiring(
                 reference,
-                workspace_model_auth(catalog, reference, FREE_API_WORKSPACE.get().is_some())?,
+                workspace_model_auth(catalog, reference, workspace_billing())?,
             )
             .map_err(|_| "Required workspace credential unavailable")?
             .model;
@@ -2134,7 +2213,7 @@ fn native_model_build_request(
     if std::env::var_os("AICODER_NATIVE_FIXTURE_ROOT").is_some() {
         return native_model_http_fixture(projects, &request, cancellation);
     }
-    let inner = crate::providers::assistant_responder_from_catalog(
+    let inner = crate::providers::workspace_assistant_responder_from_catalog(
         std::sync::Arc::new(catalog.clone()),
         crate::providers::ProviderConfig::default(),
     )
@@ -2144,7 +2223,7 @@ fn native_model_build_request(
     let model = catalog
         .resolve_model_requiring(
             reference,
-            workspace_model_auth(catalog, reference, FREE_API_WORKSPACE.get().is_some())?,
+            workspace_model_auth(catalog, reference, workspace_billing())?,
         )
         .map_err(|_| "Required workspace credential unavailable")?
         .model;
@@ -3067,13 +3146,18 @@ fn subscription_login_allowed(provider: &str) -> bool {
             == crate::advisor::BillingKind::Subscription
 }
 
-const SETUP_PAGE: &str = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Aicoder setup</title><style>body{font:16px system-ui;max-width:44rem;margin:3rem auto;padding:1rem}select,button{font:inherit;padding:.7rem;max-width:100%}label{display:block;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Welcome to Aicoder</h1><p>Choose an existing authenticated subscription model. No API keys or metered fallback.</p><p>If no eligible models appear, Aicoder is holding model access until included-allowance-only access is verified. For eligible personal ChatGPT accounts, review <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">ChatGPT usage settings</a>: keep app credit use off and set the registered app limit below 100% where available. These settings do not unlock Aicoder or activate credentials.</p><label for="model">Subscription model</label><select id="model"><option value="">Choose a model</option></select><button id="choose" disabled>Open workspace</button><p id="status" role="status"></p><script>
+const SETUP_PAGE: &str = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Aicoder setup</title><style>body{font:16px system-ui;max-width:44rem;margin:3rem auto;padding:1rem}select,button{font:inherit;padding:.7rem;max-width:100%}label{display:block;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Welcome to Aicoder</h1><p>Choose a billing mode and a configured model. Paid models require explicit approval; no silent fallback. Configure credentials through the existing GoshCoder authentication commands.</p><p>The Subscription mode remains restricted to verified included-allowance-only access. For eligible personal ChatGPT accounts, review <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">ChatGPT usage settings</a>: keep app credit use off and set the registered app limit below 100% where available. These settings do not unlock Aicoder or activate credentials.</p><label for="billingMode">Billing mode</label><select id="billingMode"><option value="subscription">Subscription</option><option value="free-api">Free API (zero cost)</option><option value="paid-api">Paid API</option><option value="mixed">Mixed</option></select><label for="model">Primary model</label><select id="model"><option value="">Choose a model</option></select><div id="paidControls" hidden><label for="paidModels">Additional paid models authorized for Council (optional)</label><select id="paidModels" multiple size="5"></select><label><input id="approvePaid" type="checkbox"> I authorize API usage charges for the selected paid models during this workspace session.</label></div><button id="choose" disabled>Open workspace</button><p id="status" role="status"></p><script>
 const token=location.hash.slice(1);history.replaceState(null,"",location.pathname);
-const model=document.getElementById("model"),choose=document.getElementById("choose"),status=document.getElementById("status");
+const model=document.getElementById("model"),choose=document.getElementById("choose"),status=document.getElementById("status"),billing=document.getElementById("billingMode"),paid=document.getElementById("paidModels"),approval=document.getElementById("approvePaid"),controls=document.getElementById("paidControls");
+let paidRefs=new Set(),generation=0,loading=false;
 async function request(body){const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body,credentials:"omit",redirect:"error",cache:"no-store"});if(!r.ok)throw Error("Setup request rejected");return r.json();}
-model.onchange=()=>{choose.disabled=!model.value;};
-choose.onclick=async()=>{choose.disabled=true;try{const data=await request(JSON.stringify({model:model.value,confirm:true}));const target=new URL(data.workspace);if(target.protocol!=="http:"||target.hostname!=="127.0.0.1"||!target.port||target.origin===location.origin||target.username||target.password||target.pathname!=="/"||target.search||!/^#[a-f0-9]{64}$/.test(target.hash)||target.hash.slice(1)===token)throw Error("Invalid workspace transition");location.replace(target.href);}catch{status.textContent="Selection rejected. Restart setup to retry.";choose.disabled=!model.value;}};
-if(/^[a-f0-9]{64}$/.test(token)){request("models").then(data=>{for(const value of data.models){const option=document.createElement("option");option.value=value;option.textContent=value;model.append(option);}status.textContent=data.models.length?"Select a model explicitly.":"No models with verified included-allowance-only access.";}).catch(()=>{status.textContent="Setup unavailable.";});}else{status.textContent="Use the private setup URL printed in your terminal.";}
+function selectedPaid(){const result=new Set(Array.from(paid.selectedOptions,o=>o.value));if(paidRefs.has(model.value))result.add(model.value);return Array.from(result);}
+function refreshChoose(){choose.disabled=loading||!model.value||(selectedPaid().length>0&&!approval.checked);}
+model.onchange=paid.onchange=()=>{approval.checked=false;refreshChoose();};approval.onchange=refreshChoose;
+async function loadModels(){const current=++generation;loading=true;choose.disabled=true;model.replaceChildren(new Option("Choose a model",""));paid.replaceChildren();approval.checked=false;paidRefs=new Set();controls.hidden=true;status.textContent="Checking configured models…";try{const data=await request("models:"+billing.value);if(current!==generation)return;paidRefs=new Set(data.paid||[]);for(const value of data.models){const option=new Option(value+(paidRefs.has(value)?" (paid API)":""),value);model.append(option);if(paidRefs.has(value))paid.append(new Option(value,value));}controls.hidden=paidRefs.size===0;status.textContent=data.models.length?"Select a model explicitly.":"No eligible configured models for this billing mode.";}catch{if(current===generation)status.textContent="Setup unavailable.";}finally{if(current===generation){loading=false;refreshChoose();}}}
+billing.onchange=loadModels;
+choose.onclick=async()=>{loading=true;refreshChoose();billing.disabled=true;model.disabled=true;paid.disabled=true;approval.disabled=true;try{const data=await request(JSON.stringify({mode:billing.value,model:model.value,confirm:true,paid:selectedPaid(),authorize_paid:approval.checked}));const target=new URL(data.workspace);if(target.protocol!=="http:"||target.hostname!=="127.0.0.1"||!target.port||target.origin===location.origin||target.username||target.password||target.pathname!=="/"||target.search||!/^#[a-f0-9]{64}$/.test(target.hash)||target.hash.slice(1)===token)throw Error("Invalid workspace transition");location.replace(target.href);}catch{status.textContent="Selection rejected. Restart setup to retry.";loading=false;billing.disabled=false;model.disabled=false;paid.disabled=false;approval.disabled=false;refreshChoose();}};
+if(/^[a-f0-9]{64}$/.test(token)){loadModels();}else{status.textContent="Use the private setup URL printed in your terminal.";}
 </script></html>"#;
 
 fn setup_selection(body: &str, models: &[String]) -> Option<String> {
@@ -3089,14 +3173,97 @@ fn setup_selection(body: &str, models: &[String]) -> Option<String> {
         .then(|| model.to_owned())
 }
 
+struct SetupBillingRequest {
+    mode: BillingMode,
+    reference: String,
+    paid: Vec<String>,
+}
+
+fn setup_billing_selection(
+    body: &str,
+    mode: BillingMode,
+    models: &[(String, BillingMode)],
+) -> Option<SetupBillingRequest> {
+    use serde_json::Value;
+    let value: Value = serde_json::from_str(body).ok()?;
+    let object = value.as_object()?;
+    if object.len() == 2 && mode == BillingMode::Subscription {
+        let references = models
+            .iter()
+            .filter(|(_, route)| *route == mode)
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        return Some(SetupBillingRequest {
+            mode,
+            reference: setup_selection(body, &references)?,
+            paid: vec![],
+        });
+    }
+    if object.len() != 5
+        || !value.get("confirm")?.as_bool()?
+        || BillingMode::parse(value.get("mode")?.as_str()?)? != mode
+    {
+        return None;
+    }
+    let reference = value.get("model")?.as_str()?;
+    let route = models.iter().find(|(name, _)| name == reference)?.1;
+    let paid = value.get("paid")?.as_array()?;
+    let authorize_paid = value.get("authorize_paid")?.as_bool()?;
+    if !mode.allows(route) || paid.len() > 8 || (!paid.is_empty() && !authorize_paid) {
+        return None;
+    }
+    let mut authorized = std::collections::BTreeSet::new();
+    for entry in paid {
+        let name = entry.as_str()?;
+        if !mode.allows(BillingMode::PaidApi)
+            || !models
+                .iter()
+                .any(|(model, class)| model == name && *class == BillingMode::PaidApi)
+            || !authorized.insert(name.to_owned())
+        {
+            return None;
+        }
+    }
+    if route == BillingMode::PaidApi && !authorized.contains(reference) {
+        return None;
+    }
+    Some(SetupBillingRequest {
+        mode,
+        reference: reference.to_owned(),
+        paid: authorized.into_iter().collect(),
+    })
+}
+
 fn graphical_workspace_setup() -> Result<(), Box<dyn std::error::Error>> {
     graphical_workspace_setup_with(
-        || {
+        |mode| {
             let catalog = crate::catalog::Catalog::with_default_credentials()?;
-            Ok(council_models(&catalog))
+            Ok(discovery_models(&catalog, mode))
         },
-        |reference, mut stream, setup_listener| {
+        |selection, mut stream, setup_listener| {
             let catalog = crate::catalog::Catalog::with_default_credentials()?;
+            let mut billing = BillingSelection {
+                mode: selection.mode,
+                ..Default::default()
+            };
+            for reference in selection.paid {
+                let (route, auth) = workspace_model_route(&catalog, &reference)?;
+                if route != BillingMode::PaidApi {
+                    return Err("Paid model route changed during setup".into());
+                }
+                billing.paid.insert(reference, auth);
+            }
+            workspace_model_auth(&catalog, &selection.reference, &billing)?;
+            if let Some(existing) = WORKSPACE_BILLING.get() {
+                if existing.mode != billing.mode || !billing.paid.is_empty() {
+                    return Err("Billing mode already selected".into());
+                }
+            } else {
+                WORKSPACE_BILLING
+                    .set(billing)
+                    .map_err(|_| "Billing mode already selected")?;
+            }
+            let reference = selection.reference;
             let session = ChatSession::open_mode(
                 &catalog,
                 std::env::current_dir()?,
@@ -3146,9 +3313,9 @@ fn setup_transition_response(
 }
 
 fn graphical_workspace_setup_with(
-    models: impl Fn() -> Result<Vec<String>, Box<dyn std::error::Error>>,
+    models: impl Fn(BillingMode) -> Result<Vec<(String, BillingMode)>, Box<dyn std::error::Error>>,
     launch: impl FnOnce(
-        String,
+        SetupBillingRequest,
         std::net::TcpStream,
         std::net::TcpListener,
     ) -> Result<(), Box<dyn std::error::Error>>,
@@ -3168,7 +3335,7 @@ fn graphical_workspace_setup_with(
         let mut stream = connection?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let result = (|| -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let result = (|| -> Result<Option<SetupBillingRequest>, Box<dyn std::error::Error>> {
             let mut reader = BufReader::new(&mut stream);
             let mut header = Vec::new();
             while !header.ends_with(b"\r\n\r\n") && header.len() < 16384 {
@@ -3182,11 +3349,11 @@ fn graphical_workspace_setup_with(
                 (
                     "200 OK",
                     "text/html; charset=utf-8",
-                    if FREE_API_WORKSPACE.get().is_some() {
-                        SETUP_PAGE
-                            .replace("Choose an existing authenticated subscription model. No API keys or metered fallback.", "Free API mode: choose a configured OpenRouter :free model. No paid fallback.")
-                            .replace("Subscription model", "Free API model")
-                            .replace("No models with verified included-allowance-only access.", "No eligible free API models. Configure an OpenRouter API key using the existing GoshCoder authentication command.")
+                    if WORKSPACE_BILLING
+                        .get()
+                        .is_some_and(|policy| policy.mode == BillingMode::FreeApi)
+                    {
+                        SETUP_PAGE.replace("<option value=\"subscription\">Subscription</option><option value=\"free-api\">Free API (zero cost)</option><option value=\"paid-api\">Paid API</option><option value=\"mixed\">Mixed</option>", "<option value=\"free-api\">Free API (zero cost)</option>")
                     } else {
                         SETUP_PAGE.to_owned()
                     },
@@ -3195,16 +3362,43 @@ fn graphical_workspace_setup_with(
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body)?;
                 let body = std::str::from_utf8(&body)?;
-                let models = models()?;
-                if body == "models" {
-                    (
-                        "200 OK",
-                        "application/json",
-                        serde_json::json!({"models": models}).to_string(),
-                    )
-                } else if let Some(reference) = setup_selection(body, &models) {
-                    selection = Some(reference);
-                    ("200 OK", "application/json", "{}".to_owned())
+                let listing = body == "models" || body.starts_with("models:");
+                let mode = if body == "models" {
+                    Some(workspace_billing().mode)
+                } else if let Some(mode) = body.strip_prefix("models:") {
+                    BillingMode::parse(mode)
+                } else {
+                    serde_json::from_str::<serde_json::Value>(body)
+                        .ok()
+                        .and_then(|value| match value.get("mode") {
+                            Some(mode) => BillingMode::parse(mode.as_str()?),
+                            None => Some(BillingMode::Subscription),
+                        })
+                };
+                if let Some(mode) = mode.filter(|mode| {
+                    WORKSPACE_BILLING
+                        .get()
+                        .is_none_or(|policy| policy.mode == *mode)
+                }) {
+                    let models = models(mode)?;
+                    if listing {
+                        let paid = models
+                            .iter()
+                            .filter(|(_, class)| *class == BillingMode::PaidApi)
+                            .map(|(name, _)| name)
+                            .collect::<Vec<_>>();
+                        let references = models.iter().map(|(name, _)| name).collect::<Vec<_>>();
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::json!({"models":references,"paid":paid}).to_string(),
+                        )
+                    } else if let Some(request) = setup_billing_selection(body, mode, &models) {
+                        selection = Some(request);
+                        ("200 OK", "application/json", "{}".to_owned())
+                    } else {
+                        ("400 Bad Request", "application/json", "{}".to_owned())
+                    }
                 } else {
                     ("400 Bad Request", "application/json", "{}".to_owned())
                 }
@@ -3342,8 +3536,11 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
         return workspace_setup(&args[1..]);
     }
     if args == ["--free-api-setup"] {
-        FREE_API_WORKSPACE
-            .set(())
+        WORKSPACE_BILLING
+            .set(BillingSelection {
+                mode: BillingMode::FreeApi,
+                ..Default::default()
+            })
             .map_err(|_| "Billing mode already selected")?;
         return graphical_workspace_setup();
     }
@@ -3351,8 +3548,11 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
         return graphical_workspace_setup();
     }
     if args.len() >= 2 && args[0] == "--free-api-model" {
-        FREE_API_WORKSPACE
-            .set(())
+        WORKSPACE_BILLING
+            .set(BillingSelection {
+                mode: BillingMode::FreeApi,
+                ..Default::default()
+            })
             .map_err(|_| "Billing mode already selected")?;
     }
     if args.len() < 2
@@ -3541,6 +3741,72 @@ mod tests {
         assert!(setup_selection(r#"{"model":"openai/model","confirm":true}"#, &[]).is_none());
         assert!(!subscription_login_allowed("openai"));
         assert!(workspace_setup(&["login".into(), "openai".into()]).is_err());
+    }
+
+    #[test]
+    fn paid_and_mixed_setup_require_exact_paid_model_approval() {
+        let models = vec![
+            ("provider/free".to_owned(), BillingMode::FreeApi),
+            ("provider/paid".to_owned(), BillingMode::PaidApi),
+        ];
+        let allowed = r#"{"mode":"mixed","model":"provider/paid","confirm":true,"paid":["provider/paid"],"authorize_paid":true}"#;
+        let selected = setup_billing_selection(allowed, BillingMode::Mixed, &models).unwrap();
+        assert_eq!(selected.reference, "provider/paid");
+        assert_eq!(selected.paid, vec!["provider/paid"]);
+        for invalid in [
+            r#"{"mode":"mixed","model":"provider/paid","confirm":true,"paid":[],"authorize_paid":true}"#,
+            r#"{"mode":"mixed","model":"provider/paid","confirm":true,"paid":["provider/paid"],"authorize_paid":false}"#,
+            r#"{"mode":"mixed","model":"provider/free","confirm":true,"paid":["provider/free"],"authorize_paid":true}"#,
+            r#"{"mode":"mixed","model":"provider/paid","confirm":true,"paid":["provider/unknown"],"authorize_paid":true}"#,
+        ] {
+            assert!(setup_billing_selection(invalid, BillingMode::Mixed, &models).is_none());
+        }
+        assert!(setup_billing_selection(allowed, BillingMode::FreeApi, &models).is_none());
+    }
+
+    #[test]
+    fn paid_api_dispatch_requires_explicit_model_and_auth() {
+        use crate::catalog::AuthMechanism;
+        let catalog = crate::catalog::Catalog::with_environment(
+            None,
+            std::sync::Arc::new(|name| {
+                (name == "OPENAI_API_KEY").then(|| "fixture-only".to_owned())
+            }),
+        )
+        .unwrap();
+        let model = catalog
+            .provider("openai")
+            .and_then(|provider| {
+                provider
+                    .models()
+                    .iter()
+                    .find(|model| model.base_url.starts_with("https://"))
+                    .map(|model| model.id.clone())
+            })
+            .unwrap();
+        let reference = format!("openai/{model}");
+        for mode in [
+            BillingMode::FreeApi,
+            BillingMode::PaidApi,
+            BillingMode::Mixed,
+        ] {
+            let mut selection = BillingSelection {
+                mode,
+                ..Default::default()
+            };
+            assert!(workspace_model_auth(&catalog, &reference, &selection).is_err());
+            selection
+                .paid
+                .insert(reference.clone(), AuthMechanism::StoredKey);
+            assert!(workspace_model_auth(&catalog, &reference, &selection).is_err());
+            selection
+                .paid
+                .insert(reference.clone(), AuthMechanism::Environment);
+            assert_eq!(
+                workspace_model_auth(&catalog, &reference, &selection).is_ok(),
+                mode != BillingMode::FreeApi
+            );
+        }
     }
 
     #[test]
@@ -4969,8 +5235,9 @@ mod native_browser_fixture {
         let workdir = root.parent().unwrap().join("workspace");
         std::fs::create_dir_all(&workdir).unwrap();
         graphical_workspace_setup_with(
-            || Ok(vec![reference.clone()]),
+            |mode| Ok(vec![(reference.clone(), mode)]),
             |selected, mut stream, setup_listener| {
+                let selected = selected.reference;
                 assert_eq!(selected, reference);
                 let session = fixture_session(
                     &catalog,
