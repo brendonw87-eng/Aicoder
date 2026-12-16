@@ -149,6 +149,62 @@ proof of live eligibility. Check the current provider catalog/terms and
 actual account admission again before authorizing either; do not activate a
 key or send a request as part of this documentation check.
 
+### Candidate route preflight (public documentation, 2026-12-16 AEST)
+
+The exact current provider pages list [Gemma 4 26B A4B (free)](https://openrouter.ai/google/gemma-4-26b-a4b-it:free)
+and [Gemma 4 31B (free)](https://openrouter.ai/google/gemma-4-31b-it:free) as
+free with function-calling support. Both currently identify Google AI Studio
+as the serving provider; this is model diversity, not vendor independence.
+OpenRouter's [pricing](https://openrouter.ai/pricing) and [limits](https://openrouter.ai/docs/api/reference/limits)
+describe a no-payment Free plan, 20 requests per minute and 50 per day
+without purchasing credits. Provider capacity/eligibility can change;
+these public observations are not account or inference acceptance.
+
+For the separate owner-authorized acceptance phase only, propose the following
+scope: **Free API only**, those two exact catalog references, the normal
+OpenRouter API key mechanism, a disposable project containing synthetic data,
+and zero monetary spend. No credit purchase, payment method, auto top-up,
+BYOK, paid model authorization, automatic model selection or fallback. Prefer
+an eligible account on the provider's Free plan with zero purchased credit
+and no billing method; do not create additional accounts to circumvent limits.
+If a safe account cannot be confirmed, stop without activating a credential.
+
+After explicit approval and only on the owner-controlled host:
+
+1. Inspect account plan, available credits, payment/auto top-up configuration
+   and Activity before use. Recheck both named model pages and function calling.
+2. Use the existing `OPENROUTER_API_KEY` environment credential in an isolated
+   process or the existing interactive `goshcoder auth set openrouter` command
+   against the disposable agent directory. Do not place a key in command-line
+   arguments, chat, screenshots, Git, or persistent global environment settings.
+   Keep other provider and gateway credentials absent. Revoke a dedicated test
+   key after acceptance and discard only the isolated state when no longer needed.
+3. The provider's authenticated read-only `GET /api/v1/key` is documented to
+   expose key spend (`usage`, `usage_daily`), free-tier metadata,
+   `free_model_daily_requests` (used/limit/remaining), and any BYOK spend.
+   After authorization, the owner can inspect these fields locally before and
+   after each acceptance stage alongside account Activity. Retain only the
+   numeric usage/quota fields and pass/fail status, not full responses,
+   account identifiers, credentials or prompts. The available quota is a
+   request ceiling, not a guarantee of capacity.
+4. Run the packaged executable's `workspace setup` and
+   `workspace --free-api-setup` within that isolated environment. Require
+   both exact named free models to appear; choose one explicitly. Do not
+   admit a different route merely because the desired model is missing.
+   For the approved phone stage only, the explicit launcher is
+   `goshcoder workspace --free-api-model openrouter/google/gemma-4-26b-a4b-it:free --ssh-forward-minutes 10`
+   (see section B; no public listener). Keep the host owner token private.
+5. Stage the real journey below (Chat, memory, Council, then Build) and check
+   actual request usage and cost between stages. Do not equate a conversational
+   turn with one provider request: Council and tool loops can consume several.
+   Stop if there is insufficient allowance for the next stage, a charge or
+   unverifiable spend, a credential/model mismatch, or a 402/429 rejection.
+   Do not top up or retry against another model/account to overcome a limit.
+
+No credential, account, or inference was accessed to prepare this preflight.
+It does not lift the subscription admission hold, satisfy provider acceptance,
+or alter application billing policy.
+
 After separate approval, execute the shortest real acceptance path with an
 isolated project and minimal explicitly requested real turns:
 
