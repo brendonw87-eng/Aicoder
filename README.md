@@ -2,7 +2,7 @@
 
 # Aicoder
 
-Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCoder) with a graphical workspace, persistent project memory and multi-model Council planning. The executable remains `goshcoder` for CLI and credential compatibility. **Development preview: no official Aicoder release is available yet.** Do not use upstream release binaries to test Aicoder functionality. Until a verified Aicoder release is published, use the exact development-branch CI artifacts or build the selected development commit from source. Run `goshcoder workspace setup` to discover subscription sign-in options, `goshcoder workspace setup login <provider>` to use existing OAuth authentication, and `goshcoder workspace --subscription-model provider/model` to launch with an explicitly selected eligible model. For graphical model selection, run `goshcoder workspace --graphical-setup` and open the private localhost URL printed in the terminal. No metered fallback is permitted in the workspace.
+Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCoder) with a graphical workspace, persistent project memory and multi-model Council planning. The executable remains `goshcoder` for CLI and credential compatibility. **Development preview: no official Aicoder release is available yet.** Do not use upstream release binaries to test Aicoder functionality. Until a verified Aicoder release is published, use the exact development-branch CI artifacts or build the selected development commit from source. Run `goshcoder workspace setup` to inspect eligibility or `goshcoder workspace --graphical-setup` to inspect the private localhost setup page. Production provider login and inference remain on hold until included-allowance-only access is verified. Setup does not activate credentials or permit metered fallback.
 
 Predecessor comprehensive CI 49478589853 and 49478596438 passed Linux/Windows regressions and release archive jobs; Linux installer round-trip and tampered archive rejection passed. Subscription setup validated by 49479243966/job 152318365286 (1366 Rust, 35 JS passes). Real subscription-provider acceptance is still required.
 
@@ -41,42 +41,50 @@ Most coding tools lock you into one vendor, run one model at a time, and rely on
 
 ---
 
-## Install
+## Install the development preview
 
-Installers verify SHA-256 checksums against the latest published GitHub release:
+There is no published Aicoder release yet. Do not pipe the inherited release
+installers into a shell or PowerShell for preview installation: when no release
+exists they may build the repository's default branch, which is not Aicoder's
+feature branch.
 
-**Linux & macOS**
-```sh
-curl -fsSL https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.sh | sh
-```
+**Exact source build (Windows/Linux)**
 
-**Windows (PowerShell)**
-```powershell
-irm https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.ps1 | iex
-```
-
-<details>
-<summary>Build the latest commit directly from <code>main</code> (requires <a href="https://rustup.rs">rustup</a>)</summary>
+Use Git and Rust stable, and check out an independently verified application
+commit. For example, commit `26539df404a19d473d32ec94168f5abb1f0e04f6` passed
+both comprehensive workflows, browser and native integration checks:
 
 ```sh
-# Linux / macOS
-curl -fsSL https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.sh | sh -s -- --from-source
+git clone https://github.com/brendonw87-eng/Aicoder.git
+cd Aicoder
+git checkout --detach 26539df404a19d473d32ec94168f5abb1f0e04f6
+cargo build --release --locked --bin goshcoder
 ```
 
-```powershell
-# Windows (PowerShell)
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/brendonw87-eng/Aicoder/feature/aicoder-workspace/install.ps1))) -FromSource
-```
+Launch the resulting executable explicitly (avoid an older binary on PATH):
 
-Source installs preserve `~/.goshcoder/agent/` and workspace sessions. Pre-built CI archives for every commit on `main` are also available under [GitHub Actions](https://github.com/brendonw87-eng/Aicoder/actions/workflows/ci.yml).
+- Windows PowerShell: `& .\target\release\goshcoder.exe workspace --graphical-setup`
+- Linux: `./target/release/goshcoder workspace --graphical-setup`
 
-</details>
+Alternatively, download the `goshcoder-Linux` artifact from the exact
+[successful push CI run](https://github.com/brendonw87-eng/Aicoder/actions/runs/49680962768)
+(artifact ID 16946626365), if still available. This bundle contains Linux and
+Windows archives and the matching `checksums.txt`. Extract the outer bundle,
+verify the selected platform archive's SHA-256 against that file, then extract
+the archive into a separate directory and launch its executable explicitly.
+Native Windows workstation installation remains unverified. These are
+development artifacts, not a production release.
+
+The graphical setup page can be opened without enabling inference. No production-eligible
+model appears under the current inference hold.
+Never use an API key, metered provider, or existing credential as a workaround.
+
 
 ---
 
-## Quick start
+## Upstream GoshCoder terminal reference
 
-Run `goshcoder` in any project directory:
+The following inherited CLI examples describe upstream functionality, not the Aicoder subscription-only workspace acceptance path. Do not use them for live inference during the production hold. For reference, upstream GoshCoder can be run in a project directory:
 
 ```sh
 goshcoder                              # open the terminal UI (guided provider picker on first run)
