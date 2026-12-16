@@ -6,6 +6,8 @@ Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCode
 
 The accepted recovery application commit `66829a14ac2890f08cea267840dc55db3d6ddfbb` passed isolated validator [49735504724](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49735504724) and independent Linux/Windows CI, Chromium and mock native graphical integrations. Its exact tree `b2e9ab6c4b6de2ba8e252a1faaa084d9a02d1ec6` matches the PR CI merge commit. The resulting Windows archive passed hosted native Windows installation, tamper refusal and four-mode setup with no credentials. Real provider, physical Windows installation and iPhone acceptance remain outstanding.
 
+The next recovery application `96c4ca1656b5135abd11f3f598e4a17396704c93` fixes the Free API graphical default and passed isolated validator [49746993598](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49746993598) plus independent native and Chromium browser workflows. Its Linux and Windows standard/hermetic tests, lint/audit, JavaScript and installer script checks passed; release archive creation was still under verification at this documentation checkpoint. The download instructions below remain pinned to the previously verified package until the new artifact is accepted. See the [owner acceptance runbook](docs/aicoder-acceptance-runbook.md) for physical Windows, iPhone and real-provider acceptance steps.
+
 **A fast Rust terminal agent that turns your existing coding CLIs, subscriptions, and API keys into one governed engineering team.**
 
 [![CI](https://github.com/brendonw87-eng/Aicoder/actions/workflows/ci.yml/badge.svg)](https://github.com/brendonw87-eng/Aicoder/actions/workflows/ci.yml)
@@ -165,9 +167,15 @@ Built on [pi](https://github.com/earendil-works/pi) by Mario Zechner and the pi 
 
 ## Aicoder graphical workspace: experimental remote access
 
-The workspace listens only on IPv4 localhost. For an explicitly time-limited
-remote session, start `goshcoder workspace --subscription-model provider/model --ssh-forward-minutes 30`.
-Use a separately configured SSH server and an SSH client with verified host keys
+The workspace listens only on IPv4 localhost. Once a specific provider/model
+route is eligible and separately authorized for real acceptance, the Free API
+CLI can start an explicitly time-limited remote session with
+`goshcoder workspace --free-api-model provider/exact-free-model --ssh-forward-minutes 30`.
+The model is a placeholder for an explicitly approved eligible model reference.
+The legacy `--subscription-model provider/model` launcher remains fail-closed
+until included-allowance-only admission is verified. Do not activate credentials
+or run inference during development. Use a separately configured SSH server
+and an SSH client with verified host keys
 to forward the exact localhost port shown in the host terminal. Do not expose
 the HTTP listener or share the original host workspace URL.
 
@@ -179,8 +187,10 @@ unrecognized commands also revoke it. All credentials expire with the lease.
 These are bearer credentials, not hardware-bound identities; protect the URLs
 and SSH account. Revocation blocks new admissions, not previously admitted
 operations. SSH server configuration, physical iPhone testing and individual
-device browser acceptance are separate requirements. The workspace continues
-to reject metered model authentication.
+device browser acceptance are separate requirements. These CLI launchers do
+not authorize paid model routes. Paid API and Mixed require explicit graphical
+per-model charge authorization; the preview has no documented equivalent
+remote paid launcher. There is no silent metered fallback.
 
 
 ## Experimental Sign in with ChatGPT integration
@@ -286,18 +296,21 @@ remain required independently of the isolated validator.
 First-release acceptance requires a physical iPhone test over an independently
 authenticated SSH connection with verified host keys and client loopback port
 forwarding. Use a distinct device URL, verify expiry/revocation and reconnect;
-never expose the workspace HTTP port or share the owner token. Provider acceptance
-requires an eligible account and documented authorized subscription access;
-OAuth alone does not establish billing eligibility. Do not enable paid fallback.
+never expose the workspace HTTP port or share the owner token. Real-provider
+acceptance requires an explicitly authorized eligible account, model, auth
+mechanism and billing route; OAuth alone does not establish included-allowance
+eligibility. Do not enable paid fallback.
 
-**Production inference hold:** no provider route currently proves included-plan-only
-consumption. Workspace discovery, login and model admission deny all unverified
-routes, including existing OAuth credentials. This is an intentional release
-blocker, not a working subscription integration. Offline mock-provider tests
-remain available only in test binaries. The official OpenAI sign-in guide allows
-plan allowance or available credits; do not activate credentials or dispatch
-until an authorized integration can enforce the owner’s no-additional-spend
-policy. See https://developers.openai.com/siwc/quickstart and
+**Development inference hold:** do not activate live credentials or dispatch
+inference during development. Subscription mode still has no verified
+included-plan-only contract; discovery, login and model admission deny
+unverified subscription routes, including existing OAuth credentials. Free API
+supports only eligible named zero-price routes; Paid API and Mixed require
+explicit paid-route and model authorization. None establishes real-provider
+acceptance by itself. Offline mock-provider tests remain available only in test
+binaries. The official OpenAI sign-in guide allows plan allowance or available
+credits; included-allowance admission requires documented enforcement of the
+owner’s no-additional-spend policy. See https://developers.openai.com/siwc/quickstart and
 https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt.
 
 
