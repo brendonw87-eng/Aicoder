@@ -331,7 +331,10 @@ ok "installed $target"
 suggest_path
 
 printf '\n%sNext steps%s\n' "$C_BOLD" "$C_OFF"
-printf '  %s1.%s authenticate:  %sgoshcoder auth set anthropic%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
-printf '     %s(or export ANTHROPIC_API_KEY; or run a coding agent you have: goshcoder -m claude-code/default)%s\n' "$C_DIM" "$C_OFF"
-printf '  %s2.%s check providers: %sgoshcoder providers%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
-printf '  %s3.%s start coding:    %sgoshcoder%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
+printf '  %s1.%s open graphical setup: %sgoshcoder workspace --graphical-setup%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
+printf '      Open the private localhost URL printed in the terminal.\n'
+printf '  %s2.%s review subscription setup: %sgoshcoder workspace setup%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
+printf '      Manage ChatGPT usage: https://chatgpt.com/settings/usage\n'
+printf '      For eligible personal plans, keep app credit use off and set the app limit below 100%%.\n'
+printf '  Production inference remains on hold pending verified included-allowance admission.\n'
+printf '  Setup does not activate credentials or authorize paid fallback.\n'

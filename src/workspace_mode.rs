@@ -3382,6 +3382,34 @@ mod tests {
     }
 
     #[test]
+    fn installer_guidance_preserves_subscription_only_setup() {
+        for installer in [
+            include_str!("../install.sh"),
+            include_str!("../install.ps1"),
+        ] {
+            let (_, guidance) = installer
+                .rsplit_once("Next steps")
+                .expect("installer next steps");
+            assert!(guidance.contains("goshcoder workspace --graphical-setup"));
+            assert!(guidance.contains("goshcoder workspace setup"));
+            assert!(guidance.contains("https://chatgpt.com/settings/usage"));
+            assert!(guidance.contains("keep app credit use off"));
+            assert!(guidance.contains("app limit below 100%"));
+            assert!(guidance.contains("Production inference remains on hold"));
+            assert!(guidance.contains("does not activate credentials or authorize paid fallback"));
+            for forbidden in [
+                "auth set",
+                "API_KEY",
+                "claude-code/",
+                "workspace setup login",
+                "start coding",
+            ] {
+                assert!(!guidance.contains(forbidden), "{forbidden}");
+            }
+        }
+    }
+
+    #[test]
     fn setup_usage_guidance_does_not_grant_model_admission() {
         assert!(SETUP_PAGE.contains("https://chatgpt.com/settings/usage"));
         assert!(SETUP_PAGE.contains(r#"target="_blank" rel="noopener noreferrer""#));

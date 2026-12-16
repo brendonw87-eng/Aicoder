@@ -324,10 +324,13 @@ try {
 
     Write-Host ''
     Write-Host 'Next steps' -ForegroundColor White
-    Write-Host '  1. authenticate:    goshcoder auth set anthropic'
-    Write-Host '     (or $env:ANTHROPIC_API_KEY = "..."; or run a coding agent you have: goshcoder -m claude-code/default)'
-    Write-Host '  2. check providers: goshcoder providers'
-    Write-Host '  3. start coding:    goshcoder'
+    Write-Host '  1. open graphical setup: goshcoder workspace --graphical-setup'
+    Write-Host '      Open the private localhost URL printed in the terminal.'
+    Write-Host '  2. review subscription setup: goshcoder workspace setup'
+    Write-Host '      Manage ChatGPT usage: https://chatgpt.com/settings/usage'
+    Write-Host '      For eligible personal plans, keep app credit use off and set the app limit below 100%.'
+    Write-Host '  Production inference remains on hold pending verified included-allowance admission.'
+    Write-Host '  Setup does not activate credentials or authorize paid fallback.'
 } finally {
     Remove-Item -Recurse -Force $workdir -ErrorAction SilentlyContinue
 }
