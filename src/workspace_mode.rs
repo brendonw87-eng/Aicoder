@@ -186,13 +186,32 @@ fn included_allowance_provider(provider: &str) -> bool {
     INCLUDED_ALLOWANCE_PROVIDERS.contains(&provider)
 }
 
-fn restricted_workspace_responder_with_budget(
-    catalog: crate::catalog::Catalog,
+// The host selects a billing mode before any workspace listener starts.
+// Keep the legacy subscription route as the default; a free API key is not
+// a subscription and cannot activate the subscription route.
+static FREE_API_WORKSPACE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+pub(crate) fn free_api_model(model: &crate::llm::Model) -> bool {
+    let zero = |rates: &crate::llm::ModelCostRates| {
+        rates.input == 0.0
+            && rates.output == 0.0
+            && rates.cache_read == 0.0
+            && rates.cache_write == 0.0
+    };
+    model.provider == "openrouter"
+        && model.id.ends_with(":free")
+        && model.id.contains('/')
+        && model.api == "openai-completions"
+        && model.base_url == "https://openrouter.ai/api/v1"
+        && zero(&model.cost.rates)
+        && model.cost.tiers.iter().all(|tier| zero(&tier.rates))
+}
+
+fn workspace_model_auth(
+    catalog: &crate::catalog::Catalog,
     reference: &str,
-    inner: crate::agent::AssistantResponder,
-    mode: WorkspaceMode,
-    budget: Option<AuditBudget>,
-) -> Result<crate::agent::AssistantResponder, String> {
+    free_api: bool,
+) -> Result<crate::catalog::AuthMechanism, String> {
     use crate::advisor::BillingKind;
     use crate::catalog::AuthMechanism;
     let (provider, id) = reference
@@ -201,19 +220,70 @@ fn restricted_workspace_responder_with_budget(
     if provider.is_empty() || id.is_empty() {
         return Err("Select an explicit provider/model".into());
     }
-    if !included_allowance_provider(provider) {
-        return Err("Included-allowance-only provider access is not verified".into());
+    if !free_api {
+        if !included_allowance_provider(provider) {
+            return Err("Included-allowance-only provider access is not verified".into());
+        }
+        return Ok(AuthMechanism::OauthLogin);
     }
+    let model = catalog
+        .model(provider, id)
+        .ok_or("Unknown free API model")?;
+    let overview = catalog.auth_overview(provider);
+    let auth = overview.active.ok_or("Free API credential unavailable")?;
+    if !free_api_model(&model)
+        || !matches!(auth, AuthMechanism::StoredKey | AuthMechanism::Environment)
+        || crate::advisor::billing(provider, auth, &overview.environment).kind
+            != BillingKind::ApiUsage
+    {
+        return Err("Model or credential is not eligible for free API usage".into());
+    }
+    Ok(auth)
+}
+
+fn restricted_workspace_responder_with_budget(
+    catalog: crate::catalog::Catalog,
+    reference: &str,
+    inner: crate::agent::AssistantResponder,
+    mode: WorkspaceMode,
+    budget: Option<AuditBudget>,
+) -> Result<crate::agent::AssistantResponder, String> {
+    let free_api = FREE_API_WORKSPACE.get().is_some();
+    let auth = workspace_model_auth(&catalog, reference, free_api)?;
     let resolved = catalog
-        .resolve_model_requiring(reference, AuthMechanism::OauthLogin)
-        .map_err(|_| "Required subscription login unavailable".to_owned())?;
+        .resolve_model_requiring(reference, auth)
+        .map_err(|_| "Required workspace credential unavailable".to_owned())?;
     if crate::agents::is_agent_api(&resolved.model.api)
-        || crate::advisor::billing(provider, AuthMechanism::OauthLogin, &[]).kind
-            != BillingKind::Subscription
+        || if free_api {
+            !free_api_model(&resolved.model)
+        } else {
+            crate::advisor::billing(&resolved.model.provider, auth, &[]).kind
+                != crate::advisor::BillingKind::Subscription
+        }
     {
         return Err("Provider billing or containment is not approved for this workspace".into());
     }
-    if budget.is_some() {
+    if free_api {
+        // Recheck the route and exact credential on every request, including
+        // repeated tool rounds. No paid model substitution is permitted.
+        let reference = reference.to_owned();
+        let guarded: crate::agent::AssistantResponder =
+            std::sync::Arc::new(move |model, context, options| {
+                if workspace_model_auth(&catalog, &reference, true)? != auth
+                    || !free_api_model(model)
+                {
+                    return Err("Free API route changed".into());
+                }
+                inner(model, context, options)
+            });
+        Ok(pin_workspace_responder_with_auth(
+            resolved.model,
+            guarded,
+            mode,
+            budget,
+            auth,
+        ))
+    } else if budget.is_some() {
         Ok(pin_workspace_responder_with_budget(
             resolved.model,
             inner,
@@ -243,7 +313,22 @@ fn pin_workspace_responder_with_budget(
     mode: WorkspaceMode,
     budget: Option<AuditBudget>,
 ) -> crate::agent::AssistantResponder {
-    use crate::catalog::AuthMechanism;
+    pin_workspace_responder_with_auth(
+        expected,
+        inner,
+        mode,
+        budget,
+        crate::catalog::AuthMechanism::OauthLogin,
+    )
+}
+
+fn pin_workspace_responder_with_auth(
+    expected: crate::llm::Model,
+    inner: crate::agent::AssistantResponder,
+    mode: WorkspaceMode,
+    budget: Option<AuditBudget>,
+    auth: crate::catalog::AuthMechanism,
+) -> crate::agent::AssistantResponder {
     std::sync::Arc::new(move |model, context, mut options| {
         if model.provider != expected.provider
             || model.id != expected.id
@@ -261,7 +346,7 @@ fn pin_workspace_responder_with_budget(
         {
             return Err("Workspace request violates the selected model or tool policy".into());
         }
-        options.required_auth = Some(AuthMechanism::OauthLogin);
+        options.required_auth = Some(auth);
         let remaining = if mode == WorkspaceMode::Audit {
             if options.cancellation.is_cancelled() {
                 return Err("Audit cancelled".into());
@@ -1712,23 +1797,20 @@ fn build_mutation_path_allowed(path: &str) -> bool {
 
 // Discovery uses metadata only. Execution still rechecks the exact login and billing policy.
 fn council_models(catalog: &crate::catalog::Catalog) -> Vec<String> {
-    use crate::advisor::BillingKind;
-    use crate::catalog::AuthMechanism;
-
+    let free_api = FREE_API_WORKSPACE.get().is_some();
     let mut references = std::collections::BTreeSet::new();
     for provider in catalog.providers() {
-        let overview = catalog.auth_overview(&provider.id);
-        if !included_allowance_provider(&provider.id)
-            || overview.active != Some(AuthMechanism::OauthLogin)
-            || crate::advisor::billing(&provider.id, AuthMechanism::OauthLogin, &[]).kind
-                != BillingKind::Subscription
+        if (free_api && provider.id != "openrouter")
+            || (!free_api && !included_allowance_provider(&provider.id))
         {
             continue;
         }
         for model in provider.models() {
             if !crate::agents::is_agent_api(&model.api) && model.provider == provider.id {
                 let reference = format!("{}/{}", provider.id, model.id);
-                if reference.len() <= 256 {
+                if reference.len() <= 256
+                    && workspace_model_auth(catalog, &reference, free_api).is_ok()
+                {
                     references.insert(reference);
                 }
             }
@@ -1836,8 +1918,11 @@ fn native_council_request(
             WorkspaceMode::Council,
         )?;
         let model = catalog
-            .resolve_model_requiring(reference, crate::catalog::AuthMechanism::OauthLogin)
-            .map_err(|_| "Required subscription login unavailable")?
+            .resolve_model_requiring(
+                reference,
+                workspace_model_auth(catalog, reference, FREE_API_WORKSPACE.get().is_some())?,
+            )
+            .map_err(|_| "Required workspace credential unavailable")?
             .model;
         Ok((model, responder))
     })
@@ -2043,7 +2128,6 @@ fn native_model_build_request(
     body: &str,
     cancellation: &crate::agent::CancellationToken,
 ) -> Result<serde_json::Value, String> {
-    use crate::catalog::AuthMechanism;
     let request: serde_json::Value =
         serde_json::from_str(body).map_err(|_| "Invalid Build request")?;
     #[cfg(test)]
@@ -2058,8 +2142,11 @@ fn native_model_build_request(
     let responder =
         restricted_workspace_responder(catalog.clone(), reference, inner, WorkspaceMode::Build)?;
     let model = catalog
-        .resolve_model_requiring(reference, AuthMechanism::OauthLogin)
-        .map_err(|_| "Required subscription login unavailable")?
+        .resolve_model_requiring(
+            reference,
+            workspace_model_auth(catalog, reference, FREE_API_WORKSPACE.get().is_some())?,
+        )
+        .map_err(|_| "Required workspace credential unavailable")?
         .model;
     run_model_build(
         projects,
@@ -2493,8 +2580,8 @@ const LIVE_CHAT_PAGE: &str = r#"<!doctype html>
 <title>Aicoder local Chat</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e6eaf2}body{max-width:850px;margin:auto;padding:24px}textarea,button{font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:12px}textarea{width:100%;box-sizing:border-box;min-height:90px}article{white-space:pre-wrap;overflow-wrap:anywhere;background:#202938;padding:14px;margin:12px 0;border-radius:10px}button{margin-top:8px}small{color:#aab5c8}
 
-[hidden]{display:none!important}*{box-sizing:border-box}body{max-width:none;padding:0;margin:0;background:#11151c}header.workspace-header{display:flex;align-items:center;gap:16px;padding:14px 22px;border-bottom:1px solid #303a49}header h1{margin:0;font-size:20px}.workspace-shell{display:grid;grid-template-columns:minmax(230px,280px) minmax(0,1fr);min-height:calc(100dvh - 72px)}.workspace-shell>aside{padding:18px;background:#171d27;border-right:1px solid #303a49;overflow-wrap:anywhere}.workspace-shell>main{min-width:0;padding:22px clamp(16px,4vw,64px);max-width:1100px;width:100%;margin:0 auto}.workspace-nav{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}.workspace-nav button{margin:0;padding:8px 16px}.workspace-nav button[aria-pressed="true"]{background:#384a62;border-color:#a8bdd8}.workspace-panel label{display:block;margin-top:14px;font-size:14px;color:#c3cde0}input:not([type=checkbox]),select{max-width:100%;font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:8px}#conversationList button[aria-current="true"]{background:#384a62;border-color:#a8bdd8}#projects button,#conversationList button{max-width:100%;overflow-wrap:anywhere;text-align:left}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid #b0c7e5;outline-offset:2px}pre{white-space:pre-wrap;overflow-wrap:anywhere}#messages{min-height:30vh}#form{position:sticky;bottom:0;background:#11151c;padding:8px 0 16px}#projectName{width:100%}#projectToggle{display:none}@media(max-width:700px){header.workspace-header{padding:12px 16px;flex-wrap:wrap}.workspace-shell{grid-template-columns:minmax(0,1fr)}.workspace-shell>aside{border-right:0;border-bottom:1px solid #303a49}.workspace-shell>main{padding:16px}.workspace-nav button{flex:1}.workspace-shell>aside #conversationList{max-height:240px;overflow:auto}#projectToggle{display:inline-block;min-height:44px;margin:0}.workspace-shell>aside[data-mobile-collapsed="true"]{display:none}.workspace-nav button{min-height:44px}input:not([type=checkbox]),select,textarea{font-size:16px}#form{padding-bottom:max(16px,env(safe-area-inset-bottom));position:static}}\n</style></head><body><header class="workspace-header"><h1>Aicoder</h1><button type="button" id="projectToggle" aria-controls="projectSidebar" aria-expanded="true">Projects</button><small>Local workspace • subscription-only model access</small></header><div class="workspace-shell">
-<aside id="projectSidebar" aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New Chat conversation</button><button type="button" id="newPlanConversation">New read-only Plan conversation</button><button type="button" id="newAuditConversation">New read-only Audit conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p></section></aside><main><nav class="workspace-nav" aria-label="Workspace views"><button type="button" id="viewChat" aria-controls="chatView" aria-pressed="true">Chat</button><button type="button" id="viewCouncil" aria-controls="councilView" aria-pressed="false">Council</button><button type="button" id="viewMemory" aria-controls="memoryView" aria-pressed="false">Memory</button><button type="button" id="viewPlan" aria-controls="planView" aria-pressed="false">Plan</button></nav><section id="planView" class="workspace-panel" aria-label="Development plans" hidden><h2>Development plans</h2><div id="planList"></div><label for="planTitle">Plan title</label><input id="planTitle" maxlength="256"><label for="planDescription">Scope and approach</label><textarea id="planDescription"></textarea><div id="planMilestones"></div><button type="button" id="addMilestone">Add milestone</button><button type="button" id="newPlan">New draft</button><button type="button" id="savePlan">Save revision</button><button type="button" id="approvePlan">Approve saved revision</button><button type="button" id="rejectPlan">Reject saved revision</button><button type="button" id="planHistory">History</button><button type="button" id="discussPlan">Discuss saved plan</button><button type="button" id="draftWithAI">Draft with AI</button><label for="proposalJson">Paste AI proposal JSON for review</label><textarea id="proposalJson" maxlength="64000"></textarea><button type="button" id="reviewProposal">Review proposal</button><button type="button" id="applyProposal" disabled>Apply to editor (not saved)</button><pre id="proposalDiff"></pre><button type="button" id="exportHandover">Prepare approved handover</button><textarea id="handoverText" readonly hidden aria-label="Approved handover"></textarea><h4>Native model Build</h4><small>Runs the saved approved revision with the selected subscription model. Workspace files may change. No shell or external agents. Cancellation does not undo changes.</small><label for="buildPrompt">Build instructions</label><textarea id="buildPrompt" maxlength="16000" placeholder="Execute the approved plan"></textarea><button type="button" id="startBuild" disabled>Run approved Build</button><button type="button" id="cancelBuild" disabled>Cancel Build</button><p id="buildStatus" role="status"></p><h4>External execution records</h4><small>Operator-reported only. These controls do not start an agent.</small><div id="executionList"></div><button type="button" id="prepareExecution">Prepare execution record</button><button type="button" id="reloadExecutions">Reload records</button><p id="executionStatus" role="status"></p><label for="executionEvidence">Evidence / progress note</label><textarea id="executionEvidence" maxlength="16000"></textarea><div id="executionActions"></div><pre id="executionHistory"></pre><div id="planRevisions"></div><p id="planStatus" role="status"></p></section><section id="memoryView" class="workspace-panel" aria-label="Project memory" hidden><h2>Project memory</h2><label for="memorySearch">Search project memory</label><input id="memorySearch" type="search" placeholder="Search names and content"><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section><p id="status" role="status"></p><section id="councilView" class="workspace-panel" aria-label="Council planning" hidden><h2>Multi-model Council</h2><small>Independent, read-only consultations. Enter two to four distinct eligible subscription model references (provider/model), one per line. No tools, file changes or paid fallback. Results are saved to the selected project history when storage succeeds.</small><button type="button" id="discoverCouncil">Discover configured models</button><label for="eligibleCouncil">Configured subscription models (login rechecked on dispatch)</label><select id="eligibleCouncil" multiple size="4"></select><button type="button" id="useCouncilModels">Use selected models</button><button type="button" id="loadCouncilHistory">Load project Council history</button><select id="councilHistory" aria-label="Previous Council consultations"></select><button type="button" id="restoreCouncil">Open consultation</button><label><input type="checkbox" id="followCouncil">Refine the selected saved consultation (shares its question and findings with selected models)</label><label for="councilModels">Council models</label><textarea id="councilModels" maxlength="1028" placeholder="provider/model (one per line)"></textarea><label for="synthesisCouncil">Optional synthesis model (one selected provider/model)</label><input id="synthesisCouncil" maxlength="256" list="synthesisOptions"><datalist id="synthesisOptions"></datalist><label for="councilPrompt">Planning question</label><textarea id="councilPrompt" maxlength="16384"></textarea><button type="button" id="startCouncil" disabled>Consult Council</button><button type="button" id="cancelCouncil" disabled>Cancel Council</button><p id="councilStatus" role="status"></p><section id="councilMessages" aria-live="polite"></section><button type="button" id="reviewCouncilPlan" disabled>Review consolidated proposal in plan editor</button></section><section id="chatView" class="workspace-panel" aria-label="Conversation"><section id="messages" aria-live="polite"></section>
+[hidden]{display:none!important}*{box-sizing:border-box}body{max-width:none;padding:0;margin:0;background:#11151c}header.workspace-header{display:flex;align-items:center;gap:16px;padding:14px 22px;border-bottom:1px solid #303a49}header h1{margin:0;font-size:20px}.workspace-shell{display:grid;grid-template-columns:minmax(230px,280px) minmax(0,1fr);min-height:calc(100dvh - 72px)}.workspace-shell>aside{padding:18px;background:#171d27;border-right:1px solid #303a49;overflow-wrap:anywhere}.workspace-shell>main{min-width:0;padding:22px clamp(16px,4vw,64px);max-width:1100px;width:100%;margin:0 auto}.workspace-nav{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}.workspace-nav button{margin:0;padding:8px 16px}.workspace-nav button[aria-pressed="true"]{background:#384a62;border-color:#a8bdd8}.workspace-panel label{display:block;margin-top:14px;font-size:14px;color:#c3cde0}input:not([type=checkbox]),select{max-width:100%;font:inherit;color:inherit;background:#252e3d;border:1px solid #536079;border-radius:8px;padding:8px}#conversationList button[aria-current="true"]{background:#384a62;border-color:#a8bdd8}#projects button,#conversationList button{max-width:100%;overflow-wrap:anywhere;text-align:left}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid #b0c7e5;outline-offset:2px}pre{white-space:pre-wrap;overflow-wrap:anywhere}#messages{min-height:30vh}#form{position:sticky;bottom:0;background:#11151c;padding:8px 0 16px}#projectName{width:100%}#projectToggle{display:none}@media(max-width:700px){header.workspace-header{padding:12px 16px;flex-wrap:wrap}.workspace-shell{grid-template-columns:minmax(0,1fr)}.workspace-shell>aside{border-right:0;border-bottom:1px solid #303a49}.workspace-shell>main{padding:16px}.workspace-nav button{flex:1}.workspace-shell>aside #conversationList{max-height:240px;overflow:auto}#projectToggle{display:inline-block;min-height:44px;margin:0}.workspace-shell>aside[data-mobile-collapsed="true"]{display:none}.workspace-nav button{min-height:44px}input:not([type=checkbox]),select,textarea{font-size:16px}#form{padding-bottom:max(16px,env(safe-area-inset-bottom));position:static}}\n</style></head><body><header class="workspace-header"><h1>Aicoder</h1><button type="button" id="projectToggle" aria-controls="projectSidebar" aria-expanded="true">Projects</button><small>Local workspace • selected billing mode</small></header><div class="workspace-shell">
+<aside id="projectSidebar" aria-label="Project registry"><h2>Projects</h2><small>Select a project, then open a conversation or create a new one.</small><div id="projects"></div><input id="projectName" maxlength="256" placeholder="New project name"><button type="button" id="createProject">Create</button><p id="projectStatus" role="status"></p><section id="memoryPanel" hidden><h3>Project conversations</h3><div id="conversationList"></div><button type="button" id="newConversation">New Chat conversation</button><button type="button" id="newPlanConversation">New read-only Plan conversation</button><button type="button" id="newAuditConversation">New read-only Audit conversation</button><button type="button" id="refreshContext">Refresh active context</button><p id="switchStatus" role="status"></p></section></aside><main><nav class="workspace-nav" aria-label="Workspace views"><button type="button" id="viewChat" aria-controls="chatView" aria-pressed="true">Chat</button><button type="button" id="viewCouncil" aria-controls="councilView" aria-pressed="false">Council</button><button type="button" id="viewMemory" aria-controls="memoryView" aria-pressed="false">Memory</button><button type="button" id="viewPlan" aria-controls="planView" aria-pressed="false">Plan</button></nav><section id="planView" class="workspace-panel" aria-label="Development plans" hidden><h2>Development plans</h2><div id="planList"></div><label for="planTitle">Plan title</label><input id="planTitle" maxlength="256"><label for="planDescription">Scope and approach</label><textarea id="planDescription"></textarea><div id="planMilestones"></div><button type="button" id="addMilestone">Add milestone</button><button type="button" id="newPlan">New draft</button><button type="button" id="savePlan">Save revision</button><button type="button" id="approvePlan">Approve saved revision</button><button type="button" id="rejectPlan">Reject saved revision</button><button type="button" id="planHistory">History</button><button type="button" id="discussPlan">Discuss saved plan</button><button type="button" id="draftWithAI">Draft with AI</button><label for="proposalJson">Paste AI proposal JSON for review</label><textarea id="proposalJson" maxlength="64000"></textarea><button type="button" id="reviewProposal">Review proposal</button><button type="button" id="applyProposal" disabled>Apply to editor (not saved)</button><pre id="proposalDiff"></pre><button type="button" id="exportHandover">Prepare approved handover</button><textarea id="handoverText" readonly hidden aria-label="Approved handover"></textarea><h4>Native model Build</h4><small>Runs the saved approved revision with the selected model. Workspace files may change. No shell or external agents. Cancellation does not undo changes.</small><label for="buildPrompt">Build instructions</label><textarea id="buildPrompt" maxlength="16000" placeholder="Execute the approved plan"></textarea><button type="button" id="startBuild" disabled>Run approved Build</button><button type="button" id="cancelBuild" disabled>Cancel Build</button><p id="buildStatus" role="status"></p><h4>External execution records</h4><small>Operator-reported only. These controls do not start an agent.</small><div id="executionList"></div><button type="button" id="prepareExecution">Prepare execution record</button><button type="button" id="reloadExecutions">Reload records</button><p id="executionStatus" role="status"></p><label for="executionEvidence">Evidence / progress note</label><textarea id="executionEvidence" maxlength="16000"></textarea><div id="executionActions"></div><pre id="executionHistory"></pre><div id="planRevisions"></div><p id="planStatus" role="status"></p></section><section id="memoryView" class="workspace-panel" aria-label="Project memory" hidden><h2>Project memory</h2><label for="memorySearch">Search project memory</label><input id="memorySearch" type="search" placeholder="Search names and content"><div id="memoryList"></div><label for="memoryKey">Memory name</label><input id="memoryKey" maxlength="256"><label for="memoryValue">Content</label><textarea id="memoryValue" maxlength="16000"></textarea><button type="button" id="saveMemory">Save memory</button><button type="button" id="purgeSnapshots">Remove obsolete snapshots</button><p id="memoryStatus" role="status"></p></section><p id="status" role="status"></p><section id="councilView" class="workspace-panel" aria-label="Council planning" hidden><h2>Multi-model Council</h2><small>Independent, read-only consultations. Enter two to four distinct eligible model references (provider/model), one per line. No tools, file changes or paid fallback. Results are saved to the selected project history when storage succeeds.</small><button type="button" id="discoverCouncil">Discover configured models</button><label for="eligibleCouncil">Configured models (login rechecked on dispatch)</label><select id="eligibleCouncil" multiple size="4"></select><button type="button" id="useCouncilModels">Use selected models</button><button type="button" id="loadCouncilHistory">Load project Council history</button><select id="councilHistory" aria-label="Previous Council consultations"></select><button type="button" id="restoreCouncil">Open consultation</button><label><input type="checkbox" id="followCouncil">Refine the selected saved consultation (shares its question and findings with selected models)</label><label for="councilModels">Council models</label><textarea id="councilModels" maxlength="1028" placeholder="provider/model (one per line)"></textarea><label for="synthesisCouncil">Optional synthesis model (one selected provider/model)</label><input id="synthesisCouncil" maxlength="256" list="synthesisOptions"><datalist id="synthesisOptions"></datalist><label for="councilPrompt">Planning question</label><textarea id="councilPrompt" maxlength="16384"></textarea><button type="button" id="startCouncil" disabled>Consult Council</button><button type="button" id="cancelCouncil" disabled>Cancel Council</button><p id="councilStatus" role="status"></p><section id="councilMessages" aria-live="polite"></section><button type="button" id="reviewCouncilPlan" disabled>Review consolidated proposal in plan editor</button></section><section id="chatView" class="workspace-panel" aria-label="Conversation"><section id="messages" aria-live="polite"></section>
 <form id="form"><label for="prompt">Message</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">Send</button><button type="button" id="stop" disabled>Stop generation</button></form></section></main></div>
 <script>
 "use strict";
@@ -2563,7 +2650,7 @@ async function startBuild(){
  if(!savedPlanMatchesEditor(p)){el("buildStatus").textContent="Save and approve editor changes before starting Build.";return;}
  const prompt=el("buildPrompt").value.trim()||"Execute the approved plan.";
  if(new TextEncoder().encode(prompt).length>16384){el("buildStatus").textContent="Build instructions exceed byte limit.";return;}
- if(!confirm("Run native Build for "+p.title+" (approved revision "+p.revision+")? The selected subscription model receives plan context and tool results and can modify workspace files. Cancellation is not rollback."))return;
+ if(!confirm("Run native Build for "+p.title+" (approved revision "+p.revision+")? The selected model receives plan context and tool results and can modify workspace files. Cancellation is not rollback."))return;
  const execution=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
  const run={id:execution,project:id,plan:p.id,revision:p.revision};buildRun=run;buildControls();councilControls();el("send").disabled=true;
  el("buildStatus").textContent="Build running • revision "+run.revision+" • "+execution;
@@ -2601,13 +2688,13 @@ async function discoverCouncil(){
  if(!valid||buildRun||controller||switching||historyLoading)return;
  const status=el("councilStatus"),select=el("eligibleCouncil");
  select.replaceChildren();el("discoverCouncil").disabled=true;
- status.textContent="Checking configured subscription models…";
+ status.textContent="Checking configured models…";
  try{
   const response=await post("/projects",JSON.stringify({action:"council_models"})),data=await response.json();
   if(!response.ok||!Array.isArray(data.models)||data.models.length>512||data.models.some(m=>typeof m!=="string"||!/^([^/\s]+)\/(\S+)$/.test(m)||new TextEncoder().encode(m).length>256))throw Error("Invalid model list");
   if(buildRun)return;
   for(const reference of new Set(data.models)){const option=document.createElement("option");option.value=reference;option.textContent=reference;select.append(option);}
-  status.textContent=data.models.length?"Select two to four configured models. Login and billing are checked again before consultation.":"No configured eligible subscription models found.";
+  status.textContent=data.models.length?"Select two to four configured models. Login and billing are checked again before consultation.":"No configured eligible models found.";
  }catch{if(!buildRun)status.textContent="Model discovery unavailable.";}
  finally{councilControls();}
 }
@@ -2659,8 +2746,8 @@ async function startCouncil(){
  if(el("followCouncil").checked&&!parent){status.textContent="Select a saved consultation to refine.";return;}
  if(models.length<2||models.length>4||new Set(models).size!==models.length||models.some(m=>!/^([^/\s]+)\/(\S+)$/.test(m)||new TextEncoder().encode(m).length>256)){status.textContent="Enter two to four distinct provider/model references.";return;}
  if(!prompt||new TextEncoder().encode(prompt).length>16384){status.textContent="Enter a planning question within 16384 UTF-8 bytes.";return;}
- if(synthesis&&!confirm("Authorize one additional subscription-only synthesis request to "+synthesis+"?"))return;
- if(!confirm(parent?"Send this question, relevant curated project memory and the selected saved consultation to the selected subscription models for refinement? No tools or paid fallback are permitted.":"Send this question and relevant curated project memory to the selected subscription models? No tools or paid fallback are permitted."))return;
+ if(synthesis&&!confirm("Authorize one additional synthesis request to "+synthesis+"?"))return;
+ if(!confirm(parent?"Send this question, relevant curated project memory and the selected saved consultation to the selected models for refinement? No tools or paid fallback are permitted.":"Send this question and relevant curated project memory to the selected models? No tools or paid fallback are permitted."))return;
  const execution=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
  const run={id:execution,kind:"council"};buildRun=run;councilControls();buildControls();el("send").disabled=true;
  clearCouncilProposal();el("councilMessages").replaceChildren();councilMessage("You",prompt);
@@ -3092,7 +3179,18 @@ fn graphical_workspace_setup_with(
             let header = std::str::from_utf8(&header)?;
             let mut selection = None;
             let (code, kind, body) = if page_request_allowed(header, port) {
-                ("200 OK", "text/html; charset=utf-8", SETUP_PAGE.to_owned())
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    if FREE_API_WORKSPACE.get().is_some() {
+                        SETUP_PAGE
+                            .replace("Choose an existing authenticated subscription model. No API keys or metered fallback.", "Free API mode: choose a configured OpenRouter :free model. No paid fallback.")
+                            .replace("Subscription model", "Free API model")
+                            .replace("No models with verified included-allowance-only access.", "No eligible free API models. Configure an OpenRouter API key using the existing GoshCoder authentication command.")
+                    } else {
+                        SETUP_PAGE.to_owned()
+                    },
+                )
             } else if let Some(length) = chat_request_length(header, port, &token) {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body)?;
@@ -3243,11 +3341,27 @@ pub fn launch_workspace(args: &[String]) -> Result<(), Box<dyn std::error::Error
     if args[0] == "setup" {
         return workspace_setup(&args[1..]);
     }
+    if args == ["--free-api-setup"] {
+        FREE_API_WORKSPACE
+            .set(())
+            .map_err(|_| "Billing mode already selected")?;
+        return graphical_workspace_setup();
+    }
     if args == ["--graphical-setup"] {
         return graphical_workspace_setup();
     }
-    if args.len() < 2 || args[0] != "--subscription-model" {
-        return Err("Usage: goshcoder workspace setup | goshcoder workspace --subscription-model provider/model [--project project-id] [--resume-session session-id] [--ssh-forward-minutes 1..60]".into());
+    if args.len() >= 2 && args[0] == "--free-api-model" {
+        FREE_API_WORKSPACE
+            .set(())
+            .map_err(|_| "Billing mode already selected")?;
+    }
+    if args.len() < 2
+        || !matches!(
+            args[0].as_str(),
+            "--subscription-model" | "--free-api-model"
+        )
+    {
+        return Err("Usage: goshcoder workspace setup | goshcoder workspace --free-api-setup | goshcoder workspace <--subscription-model|--free-api-model> provider/model [--project project-id] [--resume-session session-id] [--ssh-forward-minutes 1..60]".into());
     }
     let mut project = None;
     let mut resume = None;
@@ -3427,6 +3541,29 @@ mod tests {
         assert!(setup_selection(r#"{"model":"openai/model","confirm":true}"#, &[]).is_none());
         assert!(!subscription_login_allowed("openai"));
         assert!(workspace_setup(&["login".into(), "openai".into()]).is_err());
+    }
+
+    #[test]
+    fn free_api_requires_direct_named_free_model_and_zero_rates() {
+        let mut model = crate::llm::Model {
+            provider: "openrouter".into(),
+            id: "vendor/model:free".into(),
+            api: "openai-completions".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            ..Default::default()
+        };
+        assert!(free_api_model(&model));
+        model.cost.rates.output = 0.01;
+        assert!(!free_api_model(&model));
+        model.cost.rates.output = 0.0;
+        model.id = "vendor/model".into();
+        assert!(!free_api_model(&model));
+        model.id = "vendor/model:free".into();
+        model.base_url = "https://example.invalid".into();
+        assert!(!free_api_model(&model));
+        model.base_url = "https://openrouter.ai/api/v1".into();
+        model.provider = "unknown".into();
+        assert!(!free_api_model(&model));
     }
 
     #[test]

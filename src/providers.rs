@@ -1709,6 +1709,14 @@ impl ProviderResponderFactory {
             // recognizes it (cmd/goshcoder/aperture_session.go).
             let routed = catalog.aperture_request_model(model, &options.session_id);
             let gateway_routed = matches!(routed, Cow::Owned(_));
+            // Credential-pinned workspace free variants must never be
+            // rewritten to a gateway or to a changed catalog route.
+            if options.required_auth.is_some()
+                && crate::workspace_mode::free_api_model(model)
+                && (gateway_routed || !crate::workspace_mode::free_api_model(&resolved.model))
+            {
+                return Err("Free API route changed before transport".into());
+            }
             let result = transport
                 .respond_with_credentials(&routed, context, options, credentials)
                 .map_err(|error| error.to_string());
