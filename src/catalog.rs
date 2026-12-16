@@ -2052,6 +2052,7 @@ fn auth_parent(path: &Path) -> &Path {
 
 fn ensure_auth_parent(path: &Path) -> Result<&Path, CatalogError> {
     let parent = auth_parent(path);
+    #[cfg(unix)]
     let needs_creation = !parent.exists();
     fs::create_dir_all(parent).map_err(|source| CatalogError::Io {
         operation: "create the auth.json directory",

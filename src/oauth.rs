@@ -2148,3 +2148,2630 @@ mod tests {
         assert!(transport.requests().is_empty());
     }
 }
+
+/// First-stage public-client protocol for Sign in with ChatGPT.
+/// This module deliberately does not activate credentials or model execution.
+pub mod chatgpt_registration {
+    use super::{PkcePair, generate_pkce, random_state};
+    use std::collections::BTreeMap;
+    use url::Url;
+
+    pub const AUTHORIZE: &str = "https://auth.openai.com/api/accounts/authorize";
+    pub const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
+    pub const RESOURCE: &str = "https://api.openai.com/v1";
+    pub const SCOPES: &str =
+        "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+
+    // No Debug implementation: an attempt contains secret PKCE and state material.
+    pub struct RegistrationAttempt {
+        redirect: String,
+        host_id: String,
+        client_id: Option<String>,
+        state: String,
+        nonce: String,
+        pkce: PkcePair,
+    }
+
+    // An exchanged code is not an authenticated account.
+    pub struct PendingExchange {
+        pub issued_client_id: String,
+        pub form: BTreeMap<String, String>,
+        pub expected_nonce: String,
+    }
+
+    impl RegistrationAttempt {
+        pub fn new(
+            host_id: &str,
+            port: u16,
+            client_id: Option<&str>,
+        ) -> Result<Self, &'static str> {
+            let host_uuid = host_id
+                .strip_prefix("urn:uuid:")
+                .and_then(|value| uuid::Uuid::parse_str(value).ok());
+            if port == 0 || host_uuid.is_none_or(|value| value.is_nil()) {
+                return Err("Invalid host identity or callback port");
+            }
+            if client_id.is_some_and(|value| !valid_client(value)) {
+                return Err("Invalid issued client identity");
+            }
+            Ok(Self {
+                redirect: format!("http://127.0.0.1:{port}/auth/callback"),
+                host_id: host_id.to_owned(),
+                client_id: client_id.map(str::to_owned),
+                state: random_state(),
+                nonce: random_state(),
+                pkce: generate_pkce(),
+            })
+        }
+
+        pub fn authorization_url(&self) -> Url {
+            let mut url = Url::parse(AUTHORIZE).expect("constant authorization URL");
+            {
+                let mut query = url.query_pairs_mut();
+                query
+                    .append_pair(
+                        "client_id",
+                        self.client_id.as_deref().unwrap_or("dynamic_agent_client"),
+                    )
+                    .append_pair("ext_agent_host_id", &self.host_id)
+                    .append_pair("response_type", "code")
+                    .append_pair("redirect_uri", &self.redirect)
+                    .append_pair("scope", SCOPES)
+                    .append_pair("resource", RESOURCE)
+                    .append_pair("state", &self.state)
+                    .append_pair("nonce", &self.nonce)
+                    .append_pair("code_challenge_method", "S256")
+                    .append_pair("code_challenge", self.pkce.challenge());
+                if self.client_id.is_none() {
+                    query.append_pair("agent_name_hint", "Aicoder");
+                }
+            }
+            url
+        }
+
+        /// Consume an attempt exactly once; validate callback origin and state
+        /// before accepting its issued identity or authorization code.
+        pub fn accept(self, callback: &Url) -> Result<PendingExchange, &'static str> {
+            let mut target = callback.clone();
+            target.set_query(None);
+            if target.as_str() != self.redirect || callback.fragment().is_some() {
+                return Err("Unexpected callback URI");
+            }
+            let mut fields = BTreeMap::new();
+            for (key, value) in callback.query_pairs() {
+                if fields
+                    .insert(key.into_owned(), value.into_owned())
+                    .is_some()
+                {
+                    return Err("Duplicate callback parameter");
+                }
+            }
+            if fields.get("state") != Some(&self.state) {
+                return Err("Invalid authorization state");
+            }
+            if fields.contains_key("error") {
+                return Err("Authorization denied");
+            }
+            let issued = match (self.client_id, fields.get("client_id")) {
+                (Some(saved), Some(returned)) if saved != *returned => {
+                    return Err("Changed issued client identity");
+                }
+                (Some(saved), _) => saved,
+                (None, Some(returned)) if valid_client(returned) => returned.clone(),
+                _ => return Err("Missing issued client identity"),
+            };
+            let code = fields
+                .remove("code")
+                .filter(|value| !value.is_empty() && value.len() <= 8192)
+                .ok_or("Missing authorization code")?;
+            Ok(PendingExchange {
+                issued_client_id: issued.clone(),
+                form: BTreeMap::from([
+                    ("grant_type".into(), "authorization_code".into()),
+                    ("client_id".into(), issued),
+                    ("code".into(), code),
+                    ("code_verifier".into(), self.pkce.verifier().to_owned()),
+                    ("redirect_uri".into(), self.redirect),
+                    ("resource".into(), RESOURCE.into()),
+                ]),
+                expected_nonce: self.nonce,
+            })
+        }
+    }
+
+    /// Stable non-secret host identity. The caller supplies an existing private
+    /// application directory. Never replace a malformed or unreadable identity.
+    pub fn load_or_create_host_id(directory: &std::path::Path) -> std::io::Result<String> {
+        use std::io::{Read, Write};
+        let path = directory.join("chatgpt-host-id");
+        let read = || -> std::io::Result<String> {
+            if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
+                return Err(std::io::Error::other("Invalid ChatGPT host identity file"));
+            }
+            let mut value = String::new();
+            std::fs::File::open(&path)?
+                .take(128)
+                .read_to_string(&mut value)?;
+            let value = value.trim();
+            if !value
+                .strip_prefix("urn:uuid:")
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_some_and(|id| !id.is_nil())
+            {
+                return Err(std::io::Error::other(
+                    "Invalid persisted ChatGPT host identity",
+                ));
+            }
+            Ok(value.to_owned())
+        };
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let value = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                file.write_all(value.as_bytes())?;
+                file.sync_all()?;
+                Ok(value)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read(),
+            Err(error) => Err(error),
+        }
+    }
+
+    // An issued registration is not a verified account or a credential.
+    // Store only the host and client identifiers, never the code or tokens.
+    #[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct IssuedRegistration {
+        version: u32,
+        host_id: String,
+        client_id: String,
+    }
+
+    #[cfg(unix)]
+    fn load_registration(
+        directory: &std::path::Path,
+        host: &str,
+    ) -> super::Result<Option<IssuedRegistration>> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        check_binding_directory(directory)?;
+        let path = directory.join("chatgpt-issued-registration.json");
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(invalid("Cannot inspect ChatGPT registration")),
+        };
+        if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1 {
+            return Err(invalid("Insecure ChatGPT registration"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .map_err(|_| invalid("Cannot open ChatGPT registration"))?
+            .take(1025)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid("Cannot read ChatGPT registration"))?;
+        if bytes.len() > 1024 {
+            return Err(invalid("Oversized ChatGPT registration"));
+        }
+        let registration: IssuedRegistration =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid ChatGPT registration"))?;
+        if registration.version != 1
+            || registration.host_id != host
+            || !valid_client(&registration.client_id)
+        {
+            return Err(invalid("Invalid ChatGPT registration identity"));
+        }
+        Ok(Some(registration))
+    }
+
+    #[cfg(windows)]
+    fn check_registration_directory(directory: &std::path::Path) -> super::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(directory)
+            .map_err(|_| invalid("Cannot inspect Windows registration directory"))?;
+        if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid("Unsafe Windows registration directory"));
+        }
+        match std::fs::symlink_metadata(directory.join("chatgpt-host-id")) {
+            Ok(metadata) if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 => {
+                Err(invalid("Unsafe Windows host identity"))
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(invalid("Cannot inspect Windows host identity")),
+        }
+    }
+
+    // Current-user DPAPI protects this non-token checkpoint, with host-specific
+    // entropy distinct from the credential record backend.
+    #[cfg(windows)]
+    fn load_registration(
+        directory: &std::path::Path,
+        host: &str,
+    ) -> super::Result<Option<IssuedRegistration>> {
+        use protected_storage::{Backend, WindowsDpapi};
+        use std::io::Read;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        check_registration_directory(directory)?;
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x00200000)
+            .open(directory.join("chatgpt-issued-registration.dpapi"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(invalid("Cannot open Windows registration")),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|_| invalid("Cannot inspect Windows registration"))?;
+        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid("Unsafe Windows registration"));
+        }
+        let mut bytes = Vec::new();
+        file.take(8193)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid("Cannot read Windows registration"))?;
+        if bytes.is_empty() || bytes.len() > 8192 {
+            return Err(invalid("Invalid Windows registration size"));
+        }
+        let plaintext = WindowsDpapi.open(&format!("aicoder-registration-v1:{host}"), &bytes)?;
+        if plaintext.len() > 1024 {
+            return Err(invalid("Oversized Windows registration plaintext"));
+        }
+        let registration: IssuedRegistration = serde_json::from_slice(&plaintext)
+            .map_err(|_| invalid("Invalid Windows registration"))?;
+        if registration.version != 1
+            || registration.host_id != host
+            || !valid_client(&registration.client_id)
+        {
+            return Err(invalid("Invalid Windows registration identity"));
+        }
+        Ok(Some(registration))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn load_registration(
+        _directory: &std::path::Path,
+        _host: &str,
+    ) -> super::Result<Option<IssuedRegistration>> {
+        Err(invalid(
+            "Protected ChatGPT registration storage is unavailable on this platform",
+        ))
+    }
+
+    #[cfg(unix)]
+    fn persist_registration(
+        directory: &std::path::Path,
+        host: &str,
+        client: &str,
+    ) -> super::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if !valid_client(client) {
+            return Err(invalid("Invalid issued ChatGPT client identity"));
+        }
+        let registration = IssuedRegistration {
+            version: 1,
+            host_id: host.to_owned(),
+            client_id: client.to_owned(),
+        };
+        if let Some(saved) = load_registration(directory, host)? {
+            if saved != registration {
+                return Err(invalid("Changed issued ChatGPT registration identity"));
+            }
+            return std::fs::File::open(directory)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|_| invalid("Cannot sync ChatGPT registration directory"));
+        }
+        let path = directory.join("chatgpt-issued-registration.json");
+        let temporary = directory.join(format!(".chatgpt-registration-{}", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec(&registration)
+            .map_err(|_| invalid("Cannot encode ChatGPT registration"))?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|_| invalid("Cannot create private ChatGPT registration"))?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            // Never overwrite another concurrently published registration.
+            std::fs::hard_link(&temporary, &path)?;
+            std::fs::remove_file(&temporary)?;
+            std::fs::File::open(directory)?.sync_all()
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(invalid("Cannot publish ChatGPT registration"));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn persist_registration(
+        directory: &std::path::Path,
+        host: &str,
+        client: &str,
+    ) -> super::Result<()> {
+        use protected_storage::{Backend, WindowsDpapi};
+        use std::io::Write;
+        use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(old: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        if !valid_client(client) {
+            return Err(invalid("Invalid issued ChatGPT client identity"));
+        }
+        let registration = IssuedRegistration {
+            version: 1,
+            host_id: host.to_owned(),
+            client_id: client.to_owned(),
+        };
+        if let Some(saved) = load_registration(directory, host)? {
+            if saved != registration {
+                return Err(invalid("Changed issued ChatGPT registration identity"));
+            }
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&registration)
+            .map_err(|_| invalid("Cannot encode Windows registration"))?;
+        let sealed = WindowsDpapi.seal(&format!("aicoder-registration-v1:{host}"), &bytes)?;
+        if sealed.is_empty() || sealed.len() > 8192 {
+            return Err(invalid("Invalid sealed Windows registration size"));
+        }
+        let path = directory.join("chatgpt-issued-registration.dpapi");
+        let temporary = directory.join(format!(".chatgpt-registration-{}", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&temporary)
+            .map_err(|_| invalid("Cannot create Windows registration"))?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(&sealed)?;
+            file.sync_all()?;
+            drop(file);
+            let wide = |path: &std::path::Path| {
+                path.as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<_>>()
+            };
+            let old = wide(&temporary);
+            let new = wide(&path);
+            // SAFETY: live NUL-terminated paths; write-through without replacement
+            // or cross-volume copy. A competing registration cannot be overwritten.
+            if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 8) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(invalid("Cannot publish Windows registration"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn persist_registration(
+        _directory: &std::path::Path,
+        _host: &str,
+        _client: &str,
+    ) -> super::Result<()> {
+        Err(invalid(
+            "Protected ChatGPT registration storage is unavailable on this platform",
+        ))
+    }
+
+    fn registration_client(
+        directory: &std::path::Path,
+        host: &str,
+        requested: Option<&str>,
+    ) -> super::Result<Option<String>> {
+        let saved = load_registration(directory, host)?.map(|registration| registration.client_id);
+        // Existing dormant account bindings must also agree with registration.
+        let binding_path = directory.join("chatgpt-account-binding.json");
+        let bound = match std::fs::symlink_metadata(binding_path) {
+            Ok(_) => Some(AccountBinding::load(directory)?.client_id),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(invalid("Cannot inspect ChatGPT account binding")),
+        };
+        if saved
+            .as_ref()
+            .zip(bound.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err(invalid("Changed issued ChatGPT registration identity"));
+        }
+        let client = saved.or(bound);
+        if requested.is_some_and(|value| client.as_deref() != Some(value)) {
+            return Err(invalid("Unrecognized issued ChatGPT registration identity"));
+        }
+        Ok(client)
+    }
+
+    // No Debug or Serialize: unverified tokens must not be logged, stored,
+    // installed in the catalog, or used for model requests.
+    #[derive(serde::Deserialize)]
+    pub struct UnverifiedTokens {
+        id_token: String,
+        access_token: String,
+        refresh_token: String,
+        token_type: String,
+        expires_in: u64,
+        scope: String,
+    }
+
+    pub struct UnverifiedAuthorization {
+        pub issued_client_id: String,
+        pub expected_nonce: String,
+        pub tokens: UnverifiedTokens,
+    }
+
+    fn invalid(message: &'static str) -> super::OAuthError {
+        super::OAuthError::InvalidConfiguration(message.to_owned())
+    }
+
+    fn parse_tokens(response: super::OAuthResponse) -> super::Result<UnverifiedTokens> {
+        if response.status != 200 || response.body.len() >= super::MAX_TOKEN_RESPONSE_BYTES {
+            return Err(invalid("ChatGPT token exchange was unsuccessful"));
+        }
+        let tokens: UnverifiedTokens = serde_json::from_slice(&response.body)
+            .map_err(|_| invalid("Invalid ChatGPT token response"))?;
+        let valid = |token: &str| {
+            !token.is_empty() && token.len() <= 131072 && !token.chars().any(char::is_whitespace)
+        };
+        if !valid(&tokens.id_token)
+            || !valid(&tokens.access_token)
+            || !valid(&tokens.refresh_token)
+            || !tokens.token_type.eq_ignore_ascii_case("bearer")
+            || tokens.expires_in == 0
+            || !has_plan_permission(&tokens.scope)
+            || tokens.scope.split_ascii_whitespace().any(|scope| {
+                !SCOPES
+                    .split_ascii_whitespace()
+                    .any(|allowed| scope == allowed)
+            })
+        {
+            return Err(invalid("Incomplete or unauthorized ChatGPT token response"));
+        }
+        Ok(tokens)
+    }
+
+    fn exchange(
+        pending: PendingExchange,
+        transport: &dyn super::OAuthTransport,
+        cancellation: &super::CancellationToken,
+    ) -> super::Result<UnverifiedAuthorization> {
+        cancellation.check()?;
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&pending.form)
+            .finish();
+        let response = transport
+            .execute(
+                super::OAuthRequest {
+                    method: reqwest::Method::POST,
+                    url: Url::parse(TOKEN).expect("constant token endpoint"),
+                    headers: BTreeMap::from([
+                        (
+                            "content-type".into(),
+                            "application/x-www-form-urlencoded".into(),
+                        ),
+                        ("accept".into(), "application/json".into()),
+                    ]),
+                    body: body.into_bytes(),
+                    timeout: super::DEFAULT_TOKEN_REQUEST_TIMEOUT,
+                },
+                cancellation,
+            )
+            .map_err(|_| invalid("ChatGPT token transport failed"))?;
+        cancellation.check()?;
+        Ok(UnverifiedAuthorization {
+            issued_client_id: pending.issued_client_id,
+            expected_nonce: pending.expected_nonce,
+            tokens: parse_tokens(response)?,
+        })
+    }
+
+    /// Fixed HTTPS destination, no redirects or environment proxy, no API key.
+    /// The result is deliberately unverified and cannot authorize inference.
+    pub fn authorize(
+        directory: &std::path::Path,
+        client_id: Option<&str>,
+        cancellation: &super::CancellationToken,
+    ) -> super::Result<UnverifiedAuthorization> {
+        cancellation.check()?;
+        let client = reqwest::blocking::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent(super::OAUTH_USER_AGENT)
+            .build()
+            .map_err(|_| invalid("Cannot build ChatGPT HTTPS transport"))?;
+        let transport = super::ReqwestOAuthTransport::with_client(client);
+        authorize_with(
+            directory,
+            client_id,
+            &super::SystemBrowser,
+            &transport,
+            cancellation,
+        )
+    }
+
+    fn authorize_with(
+        directory: &std::path::Path,
+        client_id: Option<&str>,
+        browser: &dyn super::BrowserOpener,
+        transport: &dyn super::OAuthTransport,
+        cancellation: &super::CancellationToken,
+    ) -> super::Result<UnverifiedAuthorization> {
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::time::{Duration, Instant};
+        cancellation.check()?;
+        // Require protected storage before opening a browser or exchanging a code.
+        #[cfg(unix)]
+        check_binding_directory(directory)?;
+        #[cfg(windows)]
+        check_registration_directory(directory)?;
+        #[cfg(not(any(unix, windows)))]
+        let _ = load_registration(directory, "")?;
+        let host = load_or_create_host_id(directory)
+            .map_err(|_| invalid("Cannot load stable ChatGPT host identity"))?;
+        let saved_client = registration_client(directory, &host, client_id)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|_| invalid("Cannot bind ChatGPT loopback callback"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| invalid("Cannot configure ChatGPT callback"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| invalid("Cannot inspect ChatGPT callback"))?
+            .port();
+        let attempt =
+            RegistrationAttempt::new(&host, port, saved_client.as_deref()).map_err(invalid)?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        browser.open(&attempt.authorization_url())?;
+        loop {
+            cancellation.check()?;
+            if Instant::now() >= deadline {
+                return Err(invalid("ChatGPT authorization timed out"));
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let callback = receive_callback(&mut stream, port, deadline, cancellation)?;
+                    let Some(callback) = callback else {
+                        reply(&mut stream, false);
+                        continue;
+                    };
+                    // Ignore unrelated requests; valid-state denials end the attempt.
+                    let states: Vec<_> = callback
+                        .query_pairs()
+                        .filter(|(key, _)| key == "state")
+                        .map(|(_, value)| value.into_owned())
+                        .collect();
+                    if states.as_slice() != [attempt.state.as_str()] {
+                        reply(&mut stream, false);
+                        continue;
+                    }
+                    let pending = attempt
+                        .accept(&callback)
+                        .map_err(invalid)
+                        .and_then(|pending| {
+                            cancellation.check()?;
+                            persist_registration(directory, &host, &pending.issued_client_id)?;
+                            Ok(pending)
+                        });
+                    reply(&mut stream, pending.is_ok());
+                    drop(listener);
+                    return exchange(pending?, transport, cancellation);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return Err(invalid("ChatGPT callback listener failed")),
+            }
+        }
+    }
+
+    fn receive_callback(
+        stream: &mut std::net::TcpStream,
+        port: u16,
+        deadline: std::time::Instant,
+        cancellation: &super::CancellationToken,
+    ) -> super::Result<Option<Url>> {
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+        if stream.set_nonblocking(false).is_err()
+            || stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 1024];
+        while Instant::now() < deadline {
+            cancellation.check()?;
+            match stream.read(&mut buffer) {
+                Ok(0) => return Ok(None),
+                Ok(size) => {
+                    bytes.extend_from_slice(&buffer[..size]);
+                    if bytes.len() > 16384 {
+                        return Ok(None);
+                    }
+                    if bytes.ends_with(b"\r\n\r\n") {
+                        return Ok(parse_callback_headers(&bytes, port));
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn parse_callback_headers(bytes: &[u8], port: u16) -> Option<Url> {
+        let mut lines = std::str::from_utf8(bytes)
+            .ok()?
+            .strip_suffix("\r\n\r\n")?
+            .split("\r\n");
+        let mut request = lines.next()?.split(' ');
+        if request.next()? != "GET" {
+            return None;
+        }
+        let target = request.next()?;
+        if !target.starts_with("/auth/callback?")
+            || request.next()? != "HTTP/1.1"
+            || request.next().is_some()
+        {
+            return None;
+        }
+        let mut fields = BTreeMap::new();
+        for line in lines {
+            let (key, value) = line.split_once(':')?;
+            if key.is_empty()
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || value.bytes().any(|b| b < 32 || b == 127)
+                || fields
+                    .insert(key.to_ascii_lowercase(), value.trim())
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        let authority = format!("127.0.0.1:{port}");
+        if fields.get("host") != Some(&authority.as_str())
+            || fields.contains_key("transfer-encoding")
+            || fields
+                .get("content-length")
+                .is_some_and(|value| *value != "0")
+        {
+            return None;
+        }
+        Url::parse(&format!("http://{authority}{target}")).ok()
+    }
+
+    fn reply(stream: &mut std::net::TcpStream, accepted: bool) {
+        use std::io::Write;
+        let (status, body) = if accepted {
+            (
+                "200 OK",
+                "Authorization received. Account verification is still required.",
+            )
+        } else {
+            ("400 Bad Request", "Authorization callback rejected.")
+        };
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    pub const ISSUER: &str = "https://auth.openai.com";
+    pub const JWKS: &str = "https://auth.openai.com/.well-known/jwks.json";
+
+    #[derive(serde::Deserialize)]
+    struct IdentityHeader {
+        alg: String,
+        kid: String,
+        #[serde(default)]
+        crit: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Audience {
+        Single(String),
+        Multiple(Vec<String>),
+    }
+
+    #[derive(serde::Deserialize)]
+    struct IdentityClaims {
+        iss: String,
+        sub: String,
+        aud: Audience,
+        exp: u64,
+        iat: u64,
+        nonce: String,
+        azp: Option<String>,
+        nbf: Option<u64>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct KeySet {
+        keys: Vec<SigningKey>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SigningKey {
+        kid: Option<String>,
+        kty: String,
+        alg: Option<String>,
+        #[serde(rename = "use")]
+        usage: Option<String>,
+        key_ops: Option<Vec<String>>,
+        n: Option<String>,
+        e: Option<String>,
+    }
+
+    /// Verified identity alone is not a subscription billing entitlement.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct VerifiedIdentity {
+        subject: String,
+        client_id: String,
+    }
+
+    impl VerifiedIdentity {
+        pub fn subject(&self) -> &str {
+            &self.subject
+        }
+
+        pub fn client_id(&self) -> &str {
+            &self.client_id
+        }
+    }
+
+    fn verify_identity(
+        token: &str,
+        jwks: &[u8],
+        client_id: &str,
+        nonce: &str,
+        now: u64,
+        returning: Option<&VerifiedIdentity>,
+    ) -> super::Result<VerifiedIdentity> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use rsa::signature::Verifier;
+
+        let reject = || invalid("ChatGPT signed identity verification failed");
+        if token.len() > 131072
+            || jwks.len() >= super::MAX_TOKEN_RESPONSE_BYTES
+            || !valid_client(client_id)
+            || nonce.is_empty()
+        {
+            return Err(reject());
+        }
+        let mut parts = token.split('.');
+        let header = parts.next().ok_or_else(reject)?;
+        let payload = parts.next().ok_or_else(reject)?;
+        let signature = parts.next().ok_or_else(reject)?;
+        if parts.next().is_some() || signature.is_empty() {
+            return Err(reject());
+        }
+        let decode = |value: &str| URL_SAFE_NO_PAD.decode(value).map_err(|_| reject());
+        let metadata: IdentityHeader =
+            serde_json::from_slice(&decode(header)?).map_err(|_| reject())?;
+        if metadata.alg != "RS256" || metadata.kid.is_empty() || !metadata.crit.is_empty() {
+            return Err(reject());
+        }
+        let keys: KeySet = serde_json::from_slice(jwks).map_err(|_| reject())?;
+        let mut matching = keys
+            .keys
+            .iter()
+            .filter(|key| key.kid.as_deref() == Some(metadata.kid.as_str()));
+        let key = matching.next().ok_or_else(reject)?;
+        if matching.next().is_some()
+            || key.kty != "RSA"
+            || key.alg.as_deref().is_some_and(|alg| alg != "RS256")
+            || key.usage.as_deref().is_some_and(|usage| usage != "sig")
+            || key
+                .key_ops
+                .as_ref()
+                .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
+        {
+            return Err(reject());
+        }
+        let n = decode(key.n.as_deref().ok_or_else(reject)?)?;
+        let e = decode(key.e.as_deref().ok_or_else(reject)?)?;
+        if !(256..=512).contains(&n.len()) || e.is_empty() || e.len() > 4 {
+            return Err(reject());
+        }
+        // JWK integers are minimally encoded unsigned big-endian values.
+        if n[0] == 0 || e[0] == 0 || (n.len() == 256 && n[0] < 128) {
+            return Err(reject());
+        }
+        let modulus =
+            rsa::BoxedUint::from_be_slice(&n, (n.len() * 8) as u32).map_err(|_| reject())?;
+        let exponent = rsa::BoxedUint::from_be_slice(&e, 32).map_err(|_| reject())?;
+        let public = rsa::PublicKey::new(modulus, exponent).map_err(|_| reject())?;
+        let signature = rsa::pkcs1v15::Signature::try_from(decode(signature)?.as_slice())
+            .map_err(|_| reject())?;
+        let verifier = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public);
+        verifier
+            .verify(format!("{header}.{payload}").as_bytes(), &signature)
+            .map_err(|_| reject())?;
+
+        let claims: IdentityClaims =
+            serde_json::from_slice(&decode(payload)?).map_err(|_| reject())?;
+        let audience_ok = match claims.aud {
+            Audience::Single(audience) => audience == client_id,
+            Audience::Multiple(audiences) => audiences.len() == 1 && audiences[0] == client_id,
+        };
+        if claims.iss != ISSUER
+            || !audience_ok
+            || claims.azp.as_deref().is_some_and(|azp| azp != client_id)
+            || claims.exp <= now
+            || claims.iat > now.saturating_add(60)
+            || claims.iat >= claims.exp
+            || claims.nbf.is_some_and(|nbf| nbf > now)
+            || claims.nonce != nonce
+            || claims.sub.is_empty()
+            || claims.sub.len() > 512
+            || claims
+                .sub
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(reject());
+        }
+        let identity = VerifiedIdentity {
+            subject: claims.sub,
+            client_id: client_id.to_owned(),
+        };
+        if returning.is_some_and(|expected| expected != &identity) {
+            return Err(reject());
+        }
+        Ok(identity)
+    }
+
+    impl UnverifiedAuthorization {
+        /// Consumes the authorization and discards the tokens after identity
+        /// verification. Protected credential activation is a later stage.
+        pub fn verify(
+            self,
+            returning: Option<&VerifiedIdentity>,
+            cancellation: &super::CancellationToken,
+        ) -> super::Result<VerifiedIdentity> {
+            cancellation.check()?;
+            let client = reqwest::blocking::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .user_agent(super::OAUTH_USER_AGENT)
+                .build()
+                .map_err(|_| invalid("Cannot build ChatGPT JWKS transport"))?;
+            let transport = super::ReqwestOAuthTransport::with_client(client);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| invalid("Invalid host clock"))?
+                .as_secs();
+            self.verify_with(returning, cancellation, &transport, now)
+        }
+
+        fn verify_with(
+            self,
+            returning: Option<&VerifiedIdentity>,
+            cancellation: &super::CancellationToken,
+            transport: &dyn super::OAuthTransport,
+            now: u64,
+        ) -> super::Result<VerifiedIdentity> {
+            cancellation.check()?;
+            let response = super::OAuthTransport::execute(
+                transport,
+                super::OAuthRequest {
+                    method: reqwest::Method::GET,
+                    url: Url::parse(JWKS).expect("constant JWKS endpoint"),
+                    headers: BTreeMap::from([("accept".into(), "application/json".into())]),
+                    body: Vec::new(),
+                    timeout: super::DEFAULT_TOKEN_REQUEST_TIMEOUT,
+                },
+                cancellation,
+            )
+            .map_err(|_| invalid("ChatGPT JWKS retrieval failed"))?;
+            cancellation.check()?;
+            if response.status != 200 {
+                return Err(invalid("ChatGPT JWKS retrieval was unsuccessful"));
+            }
+            verify_identity(
+                &self.tokens.id_token,
+                &response.body,
+                &self.issued_client_id,
+                &self.expected_nonce,
+                now,
+                returning,
+            )
+        }
+    }
+
+    /// Dormant account binding, not an active credential or billing grant.
+    /// No access, refresh or ID token is persisted by this stage.
+    #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct AccountBinding {
+        version: u32,
+        host_id: String,
+        subject: String,
+        client_id: String,
+    }
+
+    impl AccountBinding {
+        pub fn from_verified(
+            directory: &std::path::Path,
+            identity: &VerifiedIdentity,
+        ) -> super::Result<Self> {
+            let host_id = load_or_create_host_id(directory)
+                .map_err(|_| invalid("Cannot establish ChatGPT host identity"))?;
+            Ok(Self {
+                version: 1,
+                host_id,
+                subject: identity.subject.clone(),
+                client_id: identity.client_id.clone(),
+            })
+        }
+
+        /// A persisted binding is never sufficient to activate credentials.
+        pub fn matches_verified(&self, identity: &VerifiedIdentity) -> bool {
+            self.version == 1
+                && self.subject == identity.subject
+                && self.client_id == identity.client_id
+        }
+
+        /// Requires a trusted owner-controlled private application directory.
+        /// Existing bindings are immutable: replacement requires an explicit
+        /// account reset flow, which is not implemented here.
+        #[cfg(unix)]
+        pub fn persist(&self, directory: &std::path::Path) -> super::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            check_binding_directory(directory)?;
+            if load_or_create_host_id(directory).ok().as_deref() != Some(&self.host_id) {
+                return Err(invalid("ChatGPT account host mismatch"));
+            }
+            let path = directory.join("chatgpt-account-binding.json");
+            let bytes = serde_json::to_vec(self)
+                .map_err(|_| invalid("Cannot encode ChatGPT account binding"))?;
+            let temporary = directory.join(format!(".chatgpt-binding-{}", uuid::Uuid::new_v4()));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)
+                .map_err(|_| invalid("Cannot create private ChatGPT binding"))?;
+            let result = (|| {
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                drop(file);
+                // Atomic publication without replacing an existing identity.
+                std::fs::hard_link(&temporary, &path)?;
+                std::fs::remove_file(&temporary)?;
+                std::fs::File::open(directory)?.sync_all()
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(invalid("Cannot publish ChatGPT account binding"));
+            }
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        pub fn persist(&self, _directory: &std::path::Path) -> super::Result<()> {
+            Err(invalid(
+                "Protected ChatGPT account storage is unavailable on this platform",
+            ))
+        }
+
+        #[cfg(unix)]
+        pub fn load(directory: &std::path::Path) -> super::Result<Self> {
+            use std::io::Read;
+            use std::os::unix::fs::MetadataExt;
+            check_binding_directory(directory)?;
+            let path = directory.join("chatgpt-account-binding.json");
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|_| invalid("Cannot inspect ChatGPT account binding"))?;
+            if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1 {
+                return Err(invalid("Insecure ChatGPT account binding"));
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path)
+                .map_err(|_| invalid("Cannot open ChatGPT account binding"))?
+                .take(8193)
+                .read_to_end(&mut bytes)
+                .map_err(|_| invalid("Cannot read ChatGPT account binding"))?;
+            if bytes.len() > 8192 {
+                return Err(invalid("Oversized ChatGPT account binding"));
+            }
+            let binding: Self = serde_json::from_slice(&bytes)
+                .map_err(|_| invalid("Invalid ChatGPT account binding"))?;
+            if binding.version != 1
+                || !valid_client(&binding.client_id)
+                || binding.subject.is_empty()
+                || binding.subject.len() > 512
+                || binding
+                    .subject
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+                || load_or_create_host_id(directory).ok().as_deref() != Some(&binding.host_id)
+            {
+                return Err(invalid("Invalid ChatGPT account identity binding"));
+            }
+            Ok(binding)
+        }
+
+        #[cfg(not(unix))]
+        pub fn load(_directory: &std::path::Path) -> super::Result<Self> {
+            Err(invalid(
+                "Protected ChatGPT account storage is unavailable on this platform",
+            ))
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_binding_directory(directory: &std::path::Path) -> super::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(directory)
+            .map_err(|_| invalid("Cannot inspect ChatGPT account directory"))?;
+        if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+            return Err(invalid("ChatGPT account directory must be private"));
+        }
+        Ok(())
+    }
+
+    /// Isolated OS protection primitive. Not wired to credentials or inference.
+    /// A successful operation does not establish subscription entitlement.
+    pub mod protected_storage {
+        use super::{AccountBinding, VerifiedIdentity, invalid};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use sha2::{Digest, Sha256};
+
+        const MAX_SECRET: usize = 131072;
+
+        // Never use identity strings as executable arguments or file paths.
+        fn binding_key(
+            binding: &AccountBinding,
+            identity: &VerifiedIdentity,
+        ) -> super::super::Result<String> {
+            if !binding.matches_verified(identity) {
+                return Err(invalid("Protected storage identity mismatch"));
+            }
+            let encoded = serde_json::to_vec(binding)
+                .map_err(|_| invalid("Cannot encode protected storage binding"))?;
+            Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(encoded)))
+        }
+
+        /// OS adapters must not fall back to plaintext or environment keys.
+        pub trait Backend {
+            fn seal(&self, key: &str, secret: &[u8]) -> super::super::Result<Vec<u8>>;
+            fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>>;
+            fn delete(&self, _key: &str, _record: &[u8]) -> super::super::Result<()> {
+                Err(invalid("Protected backend deletion unavailable"))
+            }
+        }
+
+        pub fn seal(
+            backend: &dyn Backend,
+            binding: &AccountBinding,
+            identity: &VerifiedIdentity,
+            secret: &[u8],
+        ) -> super::super::Result<Vec<u8>> {
+            if secret.is_empty() || secret.len() > MAX_SECRET {
+                return Err(invalid("Invalid protected secret size"));
+            }
+            let key = binding_key(binding, identity)?;
+            let record = backend.seal(&key, secret)?;
+            if record.is_empty() || record.len() > MAX_SECRET * 4 {
+                return Err(invalid("Invalid protected storage record"));
+            }
+            Ok(record)
+        }
+
+        pub fn open(
+            backend: &dyn Backend,
+            binding: &AccountBinding,
+            identity: &VerifiedIdentity,
+            record: &[u8],
+        ) -> super::super::Result<Vec<u8>> {
+            if record.is_empty() || record.len() > MAX_SECRET * 4 {
+                return Err(invalid("Invalid protected storage record"));
+            }
+            let key = binding_key(binding, identity)?;
+            let secret = backend.open(&key, record)?;
+            if secret.is_empty() || secret.len() > MAX_SECRET {
+                return Err(invalid("Invalid protected secret size"));
+            }
+            Ok(secret)
+        }
+
+        /// A durable opaque record, never a plaintext credential.
+        /// The caller must supply a trusted owner-controlled application directory.
+        /// Creation never overwrites; deletion must be explicitly requested.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct ProtectedRecord {
+            version: u32,
+            binding: String,
+            payload: String,
+        }
+
+        impl ProtectedRecord {
+            pub fn create(
+                backend: &dyn Backend,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+                secret: &[u8],
+            ) -> super::super::Result<Self> {
+                Ok(Self {
+                    version: 1,
+                    binding: binding_key(binding, identity)?,
+                    payload: URL_SAFE_NO_PAD.encode(seal(backend, binding, identity, secret)?),
+                })
+            }
+
+            fn checked_payload(
+                &self,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::Result<Vec<u8>> {
+                if self.version != 1
+                    || self.binding != binding_key(binding, identity)?
+                    || self.payload.len() > MAX_SECRET * 6
+                {
+                    return Err(invalid("Invalid protected record binding or version"));
+                }
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(&self.payload)
+                    .map_err(|_| invalid("Invalid protected record encoding"))?;
+                if bytes.is_empty() || bytes.len() > MAX_SECRET * 4 {
+                    return Err(invalid("Invalid protected record length"));
+                }
+                Ok(bytes)
+            }
+
+            pub fn recover(
+                &self,
+                backend: &dyn Backend,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::Result<Vec<u8>> {
+                let bytes = self.checked_payload(binding, identity)?;
+                open(backend, binding, identity, &bytes)
+            }
+
+            #[cfg(unix)]
+            pub fn persist(&self, directory: &std::path::Path) -> super::super::Result<()> {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                super::check_binding_directory(directory)?;
+                let path = directory.join("chatgpt-protected-record.json");
+                let temporary = directory.join(format!(".protected-{}", uuid::Uuid::new_v4()));
+                let bytes = serde_json::to_vec(self)
+                    .map_err(|_| invalid("Cannot encode protected record"))?;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)
+                    .map_err(|_| invalid("Cannot create protected record"))?;
+                let result = (|| {
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::hard_link(&temporary, &path)?;
+                    std::fs::remove_file(&temporary)?;
+                    std::fs::File::open(directory)?.sync_all()
+                })();
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(invalid("Cannot publish protected record"));
+                }
+                Ok(())
+            }
+
+            #[cfg(unix)]
+            pub fn load(directory: &std::path::Path) -> super::super::Result<Self> {
+                use std::io::Read;
+                use std::os::unix::fs::MetadataExt;
+                super::check_binding_directory(directory)?;
+                let path = directory.join("chatgpt-protected-record.json");
+                let metadata = std::fs::symlink_metadata(&path)
+                    .map_err(|_| invalid("Cannot inspect protected record"))?;
+                if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1
+                {
+                    return Err(invalid("Insecure protected record"));
+                }
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .map_err(|_| invalid("Cannot open protected record"))?
+                    .take((MAX_SECRET * 6 + 1025) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| invalid("Cannot read protected record"))?;
+                if bytes.len() > MAX_SECRET * 6 + 1024 {
+                    return Err(invalid("Oversized protected record"));
+                }
+                serde_json::from_slice(&bytes).map_err(|_| invalid("Malformed protected record"))
+            }
+
+            #[cfg(unix)]
+            pub fn delete(
+                directory: &std::path::Path,
+                backend: &dyn Backend,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::Result<()> {
+                let record = Self::load(directory)?;
+                let payload = record.checked_payload(binding, identity)?;
+                backend.delete(&record.binding, &payload)?;
+                std::fs::remove_file(directory.join("chatgpt-protected-record.json"))
+                    .map_err(|_| invalid("Cannot remove protected record"))?;
+                std::fs::File::open(directory)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|_| invalid("Cannot sync protected record removal"))
+            }
+        }
+
+        /// Windows-only durable state. Only the native DPAPI adapter may create
+        /// or recover its payload. A tombstone is retained after deletion so a
+        /// missing or interrupted write cannot silently resurrect an old record.
+        #[cfg(windows)]
+        pub mod windows_record {
+            use super::{AccountBinding, ProtectedRecord, VerifiedIdentity, WindowsDpapi, invalid};
+            use std::{
+                fs::{self, File, OpenOptions},
+                io::{Read, Write},
+                os::windows::fs::{MetadataExt, OpenOptionsExt},
+                path::{Path, PathBuf},
+            };
+
+            const LIMIT: usize = super::MAX_SECRET * 6 + 4096;
+            const REPARSE_POINT: u32 = 0x400;
+
+            #[derive(serde::Serialize, serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct State {
+                version: u32,
+                binding: String,
+                generation: u64,
+                record: Option<ProtectedRecord>,
+            }
+
+            /// Open the exclusive, non-inheritable OS file handle for this
+            /// transaction. A process crash releases the handle automatically.
+            fn lock(directory: &Path) -> super::super::super::Result<File> {
+                let metadata = fs::symlink_metadata(directory)
+                    .map_err(|_| invalid("Cannot inspect Windows credential directory"))?;
+                if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+                    return Err(invalid("Unsafe Windows credential directory"));
+                }
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .share_mode(0)
+                    .custom_flags(0x00200000)
+                    .open(directory.join("chatgpt-record.lock"))
+                    .map_err(|_| invalid("Windows credential transaction unavailable"))?;
+                let metadata = file
+                    .metadata()
+                    .map_err(|_| invalid("Cannot inspect Windows credential lock"))?;
+                if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+                    return Err(invalid("Unsafe Windows credential lock"));
+                }
+                Ok(file)
+            }
+
+            fn state_path(directory: &Path) -> PathBuf {
+                directory.join("chatgpt-protected-state.json")
+            }
+
+            fn read_state(directory: &Path) -> super::super::super::Result<Option<State>> {
+                let path = state_path(directory);
+                let file = match OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .custom_flags(0x00200000)
+                    .open(path)
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(_) => return Err(invalid("Cannot open Windows credential state")),
+                };
+                let metadata = file
+                    .metadata()
+                    .map_err(|_| invalid("Cannot inspect Windows credential state"))?;
+                if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+                    return Err(invalid("Unsafe Windows credential state"));
+                }
+                let mut bytes = Vec::new();
+                file.take((LIMIT + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| invalid("Cannot read Windows credential state"))?;
+                if bytes.len() > LIMIT {
+                    return Err(invalid("Oversized Windows credential state"));
+                }
+                let state: State = serde_json::from_slice(&bytes)
+                    .map_err(|_| invalid("Malformed Windows credential state"))?;
+                if state.version != 1 || state.generation == 0 {
+                    return Err(invalid("Invalid Windows credential state"));
+                }
+                Ok(Some(state))
+            }
+
+            fn write_state(directory: &Path, state: &State) -> super::super::super::Result<()> {
+                use std::os::windows::ffi::OsStrExt;
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn MoveFileExW(old: *const u16, new: *const u16, flags: u32) -> i32;
+                }
+                let bytes = serde_json::to_vec(state)
+                    .map_err(|_| invalid("Cannot encode Windows credential state"))?;
+                if bytes.len() > LIMIT {
+                    return Err(invalid("Oversized Windows credential state"));
+                }
+                let temp = directory.join(format!(".dpapi-{}.tmp", uuid::Uuid::new_v4()));
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(0)
+                    .open(&temp)
+                    .map_err(|_| invalid("Cannot create Windows credential state"))?;
+                let result = (|| {
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                    drop(file);
+                    let wide = |path: &Path| {
+                        path.as_os_str()
+                            .encode_wide()
+                            .chain(std::iter::once(0))
+                            .collect::<Vec<_>>()
+                    };
+                    let old = wide(&temp);
+                    let new = wide(&state_path(directory));
+                    // SAFETY: both buffers are NUL-terminated and live for the
+                    // call. Same-directory replacement; no cross-volume copy.
+                    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 1 | 8) } == 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    let _ = fs::remove_file(&temp);
+                    return Err(invalid("Cannot commit Windows credential state"));
+                }
+                Ok(())
+            }
+
+            fn verify_state(
+                state: &State,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::super::Result<()> {
+                if state.binding != super::binding_key(binding, identity)? {
+                    return Err(invalid("Windows credential identity mismatch"));
+                }
+                Ok(())
+            }
+
+            /// The caller supplies an owner-controlled directory. DPAPI, not
+            /// inherited directory permissions, protects credential contents.
+            pub fn create(
+                directory: &Path,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+                secret: &[u8],
+            ) -> super::super::super::Result<()> {
+                let _guard = lock(directory)?;
+                if read_state(directory)?.is_some() {
+                    return Err(invalid("Windows credential state already exists"));
+                }
+                let record = ProtectedRecord::create(&WindowsDpapi, binding, identity, secret)?;
+                write_state(
+                    directory,
+                    &State {
+                        version: 1,
+                        binding: super::binding_key(binding, identity)?,
+                        generation: 1,
+                        record: Some(record),
+                    },
+                )
+            }
+
+            pub fn recover(
+                directory: &Path,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+            ) -> super::super::super::Result<(u64, Vec<u8>)> {
+                let _guard = lock(directory)?;
+                let state = read_state(directory)?
+                    .ok_or_else(|| invalid("Windows credential state absent"))?;
+                verify_state(&state, binding, identity)?;
+                let record = state
+                    .record
+                    .ok_or_else(|| invalid("Windows credential state deleted"))?;
+                Ok((
+                    state.generation,
+                    record.recover(&WindowsDpapi, binding, identity)?,
+                ))
+            }
+
+            /// Compare-and-swap the current generation. Validate the old
+            /// ciphertext before replacing it; stale writers fail closed.
+            pub fn rotate(
+                directory: &Path,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+                expected_generation: u64,
+                secret: &[u8],
+            ) -> super::super::super::Result<()> {
+                let _guard = lock(directory)?;
+                let mut state = read_state(directory)?
+                    .ok_or_else(|| invalid("Windows credential state absent"))?;
+                verify_state(&state, binding, identity)?;
+                if state.generation != expected_generation {
+                    return Err(invalid("Stale Windows credential generation"));
+                }
+                let old = state
+                    .record
+                    .as_ref()
+                    .ok_or_else(|| invalid("Windows credential state deleted"))?;
+                old.recover(&WindowsDpapi, binding, identity)?;
+                state.generation = state
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("Windows credential generation exhausted"))?;
+                state.record = Some(ProtectedRecord::create(
+                    &WindowsDpapi,
+                    binding,
+                    identity,
+                    secret,
+                )?);
+                write_state(directory, &state)
+            }
+
+            /// Publish a tombstone instead of unlinking the active state.
+            /// This is logical deletion, not secure erasure or token revocation.
+            pub fn delete(
+                directory: &Path,
+                binding: &AccountBinding,
+                identity: &VerifiedIdentity,
+                expected_generation: u64,
+            ) -> super::super::super::Result<()> {
+                let _guard = lock(directory)?;
+                let mut state = read_state(directory)?
+                    .ok_or_else(|| invalid("Windows credential state absent"))?;
+                verify_state(&state, binding, identity)?;
+                if state.generation != expected_generation || state.record.is_none() {
+                    return Err(invalid("Stale or deleted Windows credential state"));
+                }
+                state.generation = state
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("Windows credential generation exhausted"))?;
+                state.record = None;
+                write_state(directory, &state)
+            }
+        }
+
+        #[cfg(windows)]
+        pub struct WindowsDpapi;
+
+        #[cfg(windows)]
+        impl Backend for WindowsDpapi {
+            fn seal(&self, key: &str, secret: &[u8]) -> super::super::Result<Vec<u8>> {
+                bounded_dpapi(key, secret, false)
+            }
+
+            fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>> {
+                bounded_dpapi(key, record, true)
+            }
+        }
+
+        // At most one native operation may remain in flight after a timeout.
+        // DPAPI itself is synchronous and cannot safely be cancelled by killing a thread.
+        #[cfg(windows)]
+        fn bounded_dpapi(key: &str, data: &[u8], decrypt: bool) -> super::super::Result<Vec<u8>> {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            if key.len() > 1024 || data.is_empty() || data.len() > MAX_SECRET * 4 {
+                return Err(invalid("Invalid DPAPI request size"));
+            }
+            if BUSY.swap(true, Ordering::AcqRel) {
+                return Err(invalid("DPAPI operation already in flight"));
+            }
+            let key = key.to_owned();
+            let data = data.to_vec();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new().spawn(move || {
+                struct Release;
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        BUSY.store(false, Ordering::Release);
+                    }
+                }
+                let release = Release;
+                let result = dpapi(&key, &data, decrypt);
+                drop(release);
+                let _ = tx.send(result);
+            });
+            if worker.is_err() {
+                BUSY.store(false, Ordering::Release);
+                return Err(invalid("Cannot start DPAPI operation"));
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| invalid("DPAPI operation timed out or failed"))?
+        }
+
+        // Native current-user DPAPI; no machine scope, UI, subprocess or key file.
+        #[cfg(windows)]
+        fn dpapi(key: &str, data: &[u8], decrypt: bool) -> super::super::Result<Vec<u8>> {
+            use std::{ffi::c_void, ptr};
+            #[repr(C)]
+            struct Blob {
+                size: u32,
+                data: *mut u8,
+            }
+            #[link(name = "crypt32")]
+            unsafe extern "system" {
+                fn CryptProtectData(
+                    input: *const Blob,
+                    description: *const u16,
+                    entropy: *const Blob,
+                    reserved: *mut c_void,
+                    prompt: *mut c_void,
+                    flags: u32,
+                    output: *mut Blob,
+                ) -> i32;
+                fn CryptUnprotectData(
+                    input: *const Blob,
+                    description: *mut *mut u16,
+                    entropy: *const Blob,
+                    reserved: *mut c_void,
+                    prompt: *mut c_void,
+                    flags: u32,
+                    output: *mut Blob,
+                ) -> i32;
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn LocalFree(memory: *mut c_void) -> *mut c_void;
+            }
+            let input = Blob {
+                size: data.len() as u32,
+                data: data.as_ptr().cast_mut(),
+            };
+            let entropy = Blob {
+                size: key.len() as u32,
+                data: key.as_ptr().cast_mut(),
+            };
+            let mut output = Blob {
+                size: 0,
+                data: ptr::null_mut(),
+            };
+            // SAFETY: buffers remain live throughout synchronous DPAPI call;
+            // returned allocation belongs to LocalFree.
+            let result = unsafe {
+                if decrypt {
+                    CryptUnprotectData(
+                        &input,
+                        ptr::null_mut(),
+                        &entropy,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        1,
+                        &mut output,
+                    )
+                } else {
+                    CryptProtectData(
+                        &input,
+                        ptr::null(),
+                        &entropy,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        1,
+                        &mut output,
+                    )
+                }
+            };
+            if result == 0 || output.data.is_null() {
+                return Err(invalid("Windows DPAPI operation failed"));
+            }
+            let bytes = if output.size as usize <= MAX_SECRET * 4 {
+                // SAFETY: DPAPI owns a valid buffer of the returned length.
+                Some(unsafe {
+                    std::slice::from_raw_parts(output.data, output.size as usize).to_vec()
+                })
+            } else {
+                None
+            };
+            // SAFETY: release the allocation exactly once using its allocator.
+            unsafe {
+                LocalFree(output.data.cast());
+            }
+            bytes.ok_or_else(|| invalid("Oversized DPAPI response"))
+        }
+
+        /// Linux Secret Service adapter using the installed libsecret helper.
+        /// The opaque reference is not a secret; actual bytes live in the keyring.
+        #[cfg(target_os = "linux")]
+        pub struct LinuxSecretService;
+
+        #[cfg(target_os = "linux")]
+        impl Backend for LinuxSecretService {
+            fn seal(&self, key: &str, secret: &[u8]) -> super::super::Result<Vec<u8>> {
+                let reference = uuid::Uuid::new_v4().to_string();
+                let encoded = URL_SAFE_NO_PAD.encode(secret);
+                secret_tool("store", key, &reference, Some(encoded.as_bytes()))?;
+                Ok(reference.into_bytes())
+            }
+
+            fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>> {
+                let reference = std::str::from_utf8(record)
+                    .map_err(|_| invalid("Invalid Secret Service reference"))?;
+                let id = uuid::Uuid::parse_str(reference)
+                    .map_err(|_| invalid("Invalid Secret Service reference"))?;
+                if id.is_nil() || id.to_string() != reference {
+                    return Err(invalid("Invalid Secret Service reference"));
+                }
+                let output = secret_tool("lookup", key, reference, None)?;
+                let encoded = std::str::from_utf8(&output)
+                    .map_err(|_| invalid("Invalid Secret Service response"))?;
+                URL_SAFE_NO_PAD
+                    .decode(encoded.trim_end_matches(['\r', '\n']))
+                    .map_err(|_| invalid("Invalid Secret Service response"))
+            }
+
+            fn delete(&self, key: &str, record: &[u8]) -> super::super::Result<()> {
+                let reference = std::str::from_utf8(record)
+                    .map_err(|_| invalid("Invalid Secret Service reference"))?;
+                let id = uuid::Uuid::parse_str(reference)
+                    .map_err(|_| invalid("Invalid Secret Service reference"))?;
+                if id.is_nil() || id.to_string() != reference {
+                    return Err(invalid("Invalid Secret Service reference"));
+                }
+                secret_tool("clear", key, reference, None)?;
+                Ok(())
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn secret_tool(
+            operation: &str,
+            key: &str,
+            reference: &str,
+            input: Option<&[u8]>,
+        ) -> super::super::Result<Vec<u8>> {
+            use std::{
+                io::{Read, Write},
+                process::{Command, Stdio},
+                thread,
+                time::{Duration, Instant},
+            };
+            // Fixed executable path; no shell, no secret in argv or environment.
+            let mut command = Command::new("/usr/bin/secret-tool");
+            command.arg(operation);
+            if operation == "store" {
+                command.arg("--label=Aicoder dormant credential");
+            }
+            let mut child = command
+                .args([
+                    "application",
+                    "aicoder",
+                    "binding",
+                    key,
+                    "record",
+                    reference,
+                ])
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| invalid("Secret Service helper unavailable"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| invalid("Secret Service output unavailable"))?;
+            let reader = thread::spawn(move || {
+                let mut bytes = Vec::new();
+                stdout
+                    .take((MAX_SECRET * 4 + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            });
+            let writer = input.map(|bytes| {
+                let bytes = bytes.to_vec();
+                let stdin = child.stdin.take();
+                thread::spawn(move || {
+                    stdin
+                        .ok_or_else(|| std::io::Error::other("missing stdin"))?
+                        .write_all(&bytes)
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(invalid("Secret Service operation timed out or failed"));
+                    }
+                }
+            };
+            if !status.success() {
+                return Err(invalid("Secret Service operation failed"));
+            }
+            while !reader.is_finished() || writer.as_ref().is_some_and(|w| !w.is_finished()) {
+                if Instant::now() >= deadline {
+                    return Err(invalid("Secret Service pipe timed out"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(writer) = writer {
+                writer
+                    .join()
+                    .map_err(|_| invalid("Secret Service input failed"))?
+                    .map_err(|_| invalid("Secret Service input failed"))?;
+            }
+            let output = reader
+                .join()
+                .map_err(|_| invalid("Secret Service output failed"))?
+                .map_err(|_| invalid("Secret Service output failed"))?;
+            if output.len() > MAX_SECRET * 4 {
+                return Err(invalid("Oversized Secret Service response"));
+            }
+            Ok(output)
+        }
+    }
+
+    fn valid_client(value: &str) -> bool {
+        value.starts_with("oaiapp_")
+            && value.len() > 7
+            && value.len() <= 256
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    }
+
+    /// Check the token response's grants, never the callback's scope hint.
+    pub fn has_plan_permission(granted: &str) -> bool {
+        let scopes: std::collections::BTreeSet<_> = granted.split_ascii_whitespace().collect();
+        [
+            "openid",
+            "offline_access",
+            "resource.invoke",
+            "chatgpt.tokens.use.direct",
+        ]
+        .iter()
+        .all(|scope| scopes.contains(scope))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const HOST: &str = "urn:uuid:12345678-1234-4234-8234-123456789abc";
+
+        fn callback(attempt: &RegistrationAttempt, client: Option<&str>) -> Url {
+            let mut url = Url::parse(&attempt.redirect).unwrap();
+            url.query_pairs_mut()
+                .append_pair("state", &attempt.state)
+                .append_pair("code", "fixture-code");
+            if let Some(client) = client {
+                url.query_pairs_mut().append_pair("client_id", client);
+            }
+            url
+        }
+
+        #[test]
+        fn registration_and_exchange_use_issued_identity_and_exact_redirect() {
+            let attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            let url = attempt.authorization_url();
+            let fields: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(fields["client_id"], "dynamic_agent_client");
+            assert_eq!(fields["agent_name_hint"], "Aicoder");
+            assert_eq!(fields["scope"], SCOPES);
+            assert_eq!(fields["ext_agent_host_id"], HOST);
+            assert_eq!(fields["resource"], RESOURCE);
+            assert_eq!(fields["code_challenge_method"], "S256");
+            assert!(!url.as_str().contains("credit"));
+            let response = callback(&attempt, Some("oaiapp_fixture"));
+            let exchange = attempt.accept(&response).unwrap();
+            assert_eq!(exchange.issued_client_id, "oaiapp_fixture");
+            assert_eq!(exchange.form["client_id"], "oaiapp_fixture");
+            assert_eq!(exchange.form["redirect_uri"], fields["redirect_uri"]);
+            assert_eq!(exchange.expected_nonce, fields["nonce"]);
+            assert!(!exchange.form.contains_key("client_secret"));
+        }
+
+        #[test]
+        fn rejects_wrong_state_duplicate_callback_and_identity_replacement() {
+            let attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            let mut response = callback(&attempt, Some("oaiapp_fixture"));
+            response.query_pairs_mut().append_pair("state", "forged");
+            assert!(attempt.accept(&response).is_err());
+            let attempt = RegistrationAttempt::new(HOST, 12345, Some("oaiapp_original")).unwrap();
+            let response = callback(&attempt, Some("oaiapp_other"));
+            assert!(attempt.accept(&response).is_err());
+            let attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            let response = callback(&attempt, Some("dynamic_agent_client"));
+            assert!(attempt.accept(&response).is_err());
+            let attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            let mut response = callback(&attempt, Some("oaiapp_fixture"));
+            response.set_path("/other");
+            assert!(attempt.accept(&response).is_err());
+        }
+
+        #[test]
+        fn callback_headers_require_exact_host_and_complete_request() {
+            let good =
+                "GET /auth/callback?code=a&state=b HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n";
+            assert!(parse_callback_headers(good.as_bytes(), 12345).is_some());
+            assert!(parse_callback_headers(good.as_bytes(), 12346).is_none());
+            assert!(parse_callback_headers(good.trim_end().as_bytes(), 12345).is_none());
+            let duplicate = good.replace("\r\n\r\n", "\r\nHost: evil.example\r\n\r\n");
+            assert!(parse_callback_headers(duplicate.as_bytes(), 12345).is_none());
+        }
+
+        #[cfg(windows)]
+        static DPAPI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        #[cfg(any(unix, windows))]
+        #[test]
+        fn issued_registration_survives_failed_exchange_and_rejects_identity_change() {
+            use std::io::Write;
+            #[cfg(unix)]
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            #[cfg(windows)]
+            let _guard = DPAPI_TEST_LOCK.lock().unwrap();
+
+            struct Browser<'a> {
+                expected: &'a str,
+                returned: Option<&'a str>,
+                obstruct: Option<&'a std::path::Path>,
+            }
+            impl super::super::BrowserOpener for Browser<'_> {
+                fn open(&self, url: &Url) -> super::super::Result<()> {
+                    let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+                    assert_eq!(query["client_id"], self.expected);
+                    assert_eq!(
+                        query.contains_key("agent_name_hint"),
+                        self.expected == "dynamic_agent_client"
+                    );
+                    if let Some(path) = self.obstruct {
+                        std::fs::create_dir(path).unwrap();
+                    }
+                    let mut callback = Url::parse(&query["redirect_uri"]).unwrap();
+                    callback
+                        .query_pairs_mut()
+                        .append_pair("state", &query["state"])
+                        .append_pair("code", "fixture-code");
+                    if let Some(client) = self.returned {
+                        callback.query_pairs_mut().append_pair("client_id", client);
+                    }
+                    let port = callback.port().unwrap();
+                    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    write!(
+                        stream,
+                        "GET {}?{} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+                        callback.path(),
+                        callback.query().unwrap()
+                    )
+                    .unwrap();
+                    Ok(())
+                }
+            }
+            struct Transport<'a> {
+                directory: &'a std::path::Path,
+                calls: AtomicUsize,
+                fail: bool,
+            }
+            impl super::super::OAuthTransport for Transport<'_> {
+                fn execute(
+                    &self,
+                    request: super::super::OAuthRequest,
+                    _: &super::super::CancellationToken,
+                ) -> super::super::Result<super::super::OAuthResponse> {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(request.url().as_str(), TOKEN);
+                    let host = load_or_create_host_id(self.directory).unwrap();
+                    let persisted = load_registration(self.directory, &host).unwrap().unwrap();
+                    let form: BTreeMap<_, _> = url::form_urlencoded::parse(request.body())
+                        .into_owned()
+                        .collect();
+                    assert_eq!(persisted.client_id, "oaiapp_fixture");
+                    assert_eq!(form["client_id"], persisted.client_id);
+                    assert_eq!(form["code"], "fixture-code");
+                    assert!(!form["code_verifier"].is_empty());
+                    if self.fail {
+                        return Err(invalid("Offline fixture transport failure"));
+                    }
+                    Ok(super::super::OAuthResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "id_token": "fixture.id.token",
+                            "access_token": "fixture-access",
+                            "refresh_token": "fixture-refresh",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "scope": SCOPES
+                        }))
+                        .unwrap(),
+                    })
+                }
+            }
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-registration-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(unix)]
+            let path = directory.join("chatgpt-issued-registration.json");
+            #[cfg(windows)]
+            let path = directory.join("chatgpt-issued-registration.dpapi");
+            let cancellation = super::super::CancellationToken::new();
+            let mut transport = Transport {
+                directory: &directory,
+                calls: AtomicUsize::new(0),
+                fail: true,
+            };
+
+            // A storage failure blocks the exchange, even after a valid callback.
+            let browser = Browser {
+                expected: "dynamic_agent_client",
+                returned: Some("oaiapp_fixture"),
+                obstruct: Some(&path),
+            };
+            let result = authorize_with(&directory, None, &browser, &transport, &cancellation);
+            assert!(result.is_err());
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+            std::fs::remove_dir(&path).unwrap();
+
+            let browser = Browser {
+                expected: "dynamic_agent_client",
+                returned: Some("oaiapp_fixture"),
+                obstruct: None,
+            };
+            let result = authorize_with(&directory, None, &browser, &transport, &cancellation);
+            assert!(result.is_err());
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+            let original = std::fs::read(&path).unwrap();
+            assert!(!String::from_utf8_lossy(&original).contains("fixture-code"));
+            assert!(!String::from_utf8_lossy(&original).contains("token"));
+            transport.fail = false;
+
+            // Fresh sign-in reuses the durable identity; changed callback and
+            // caller-supplied identities do not reach the token endpoint.
+            let changed = Browser {
+                expected: "oaiapp_fixture",
+                returned: Some("oaiapp_other"),
+                obstruct: None,
+            };
+            let result = authorize_with(&directory, None, &changed, &transport, &cancellation);
+            assert!(result.is_err());
+            assert!(
+                authorize_with(
+                    &directory,
+                    Some("oaiapp_other"),
+                    &changed,
+                    &transport,
+                    &cancellation
+                )
+                .is_err()
+            );
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+            let returning = Browser {
+                expected: "oaiapp_fixture",
+                returned: None,
+                obstruct: None,
+            };
+            let authorization =
+                authorize_with(&directory, None, &returning, &transport, &cancellation).unwrap();
+            assert_eq!(authorization.issued_client_id, "oaiapp_fixture");
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(!directory.join("chatgpt-account-binding.json").exists());
+            assert!(!directory.join("chatgpt-protected-record.json").exists());
+
+            // Corrupt or insecure records are not replaced or bypassed.
+            std::fs::write(&path, b"corrupt").unwrap();
+            let result = authorize_with(&directory, None, &returning, &transport, &cancellation);
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(), b"corrupt");
+            std::fs::write(&path, original).unwrap();
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let result =
+                    authorize_with(&directory, None, &returning, &transport, &cancellation);
+                assert!(result.is_err());
+            }
+            #[cfg(windows)]
+            {
+                assert!(load_registration(&directory, HOST).is_err());
+                let host = load_or_create_host_id(&directory).unwrap();
+                assert!(persist_registration(&directory, &host, "oaiapp_other").is_err());
+                assert!(load_registration(&directory, &host).unwrap().is_some());
+                assert!(!directory.join("chatgpt-protected-state.json").exists());
+            }
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[test]
+        fn token_response_is_unverified_and_requires_exact_plan_grants() {
+            let body = serde_json::json!({
+                "id_token": "fixture.id.token",
+                "access_token": "fixture-access",
+                "refresh_token": "fixture-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": SCOPES
+            });
+            let response = |status, body: &serde_json::Value| super::super::OAuthResponse {
+                status,
+                body: serde_json::to_vec(body).unwrap(),
+            };
+            assert!(parse_tokens(response(200, &body)).is_ok());
+            assert!(parse_tokens(response(302, &body)).is_err());
+            let mut invalid = body.clone();
+            invalid["scope"] = serde_json::json!("openid offline_access resource.invoke");
+            assert!(parse_tokens(response(200, &invalid)).is_err());
+            invalid["scope"] = serde_json::json!(format!("{SCOPES} unexpected.credit"));
+            assert!(parse_tokens(response(200, &invalid)).is_err());
+            invalid = body;
+            invalid["refresh_token"] = serde_json::json!("");
+            assert!(parse_tokens(response(200, &invalid)).is_err());
+        }
+
+        #[test]
+        fn host_identity_persists_and_corruption_is_not_replaced() {
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-host-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let first = load_or_create_host_id(&directory).unwrap();
+            assert_eq!(load_or_create_host_id(&directory).unwrap(), first);
+            std::fs::write(directory.join("chatgpt-host-id"), "corrupt").unwrap();
+            assert!(load_or_create_host_id(&directory).is_err());
+            assert_eq!(
+                std::fs::read_to_string(directory.join("chatgpt-host-id")).unwrap(),
+                "corrupt"
+            );
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // Public, offline-only RSA-2048 fixture; no live account or private key.
+        const SIGNED_IDENTITY: &str = r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSJ9.qU9gm02Beav2c_c5kISLW-kwSzg65mXRLMWp3qJL54-58HOlbCs9wiWiUQkx1gxCdxU49RwQu658IK4qkWCmh1ssGpXnW6MF6JHOz403TGXrW0OaFuj_Hb5haqCk544mT1wJDC__3pVNAmWANPPDLCgxs0hrfGmN0wkf92xR0FHPnIKhwhsp9qwElyCLRp0VO8M3OXrDLSEzQixREozku6d7h-cHkq1RqD52SW_zZiyOb0p6lO_JrV1_XlLMWzjSpfAD3sWgvC1qO5uPxUvrf63hbhcjXt5oqHr4lc32z0REUfvqkymCcb89usFAHE01VFjS-4xirPz-jAu7k5U7wA"#;
+        const FIXTURE_JWKS: &[u8] = br#"{"keys":[{"kid":"offline-fixture","kty":"RSA","alg":"RS256","use":"sig","key_ops":["verify"],"n":"r0peJGL9YybwbKCm-z23rMU985Hocn2mrO0hI3sQ0Zz3nHaX5V3jcWmAakzx4x5-Oz6XrOPWQPf1T4hbU7xpd6-nVh9XEkSTdUmTftMj-fitbIyotg2xAByzSaCCcteSsqmiYmiFFJ0hEg__gKU_U3bVc2eCakNdKWq0VZdQRJ1PAPoCrG-q3FKCN5ZMQtQFqfLMrpGS3dqBqmJ3lh-POyDw6BnFYVKbeE4lYdz5vDt46dPP8Ho4zraMI4aNwECcn-3Ofl78Ma20jRpxSIBHxWroNPAOU-H1uN_cM7thobdpBAsAGACczHFEYZNv9jSUTZKrgEeeqGD1xnDo81UwzQ","e":"AQAB"}]}"#;
+
+        #[test]
+        fn signed_identity_accepts_valid_and_rejects_signed_invalid_claims() {
+            let verified = verify_identity(
+                SIGNED_IDENTITY,
+                FIXTURE_JWKS,
+                "oaiapp_fixture",
+                "fixture-nonce",
+                100,
+                None,
+            )
+            .unwrap();
+            assert_eq!(verified.subject(), "fixture-subject");
+            assert_eq!(verified.client_id(), "oaiapp_fixture");
+            let invalid = [
+                (
+                    "issuer",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2ludmFsaWQuZXhhbXBsZSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSJ9.BHvFxSLgvLa4rW4S7DxgbvCrz4D1NVUK1tQZX8N1v_SM2WnDFlTGVVxcmLaRkQARA5RLXTWWVnCN0nLOur6RAuWf0Qnsyzn6qs_DIFvlYutnrQJWOs-5PVfmXhbLfqEDJrSB-jg4z4cuIlhK5MNL4GH1EKNBr-bn9OzvmtwNUOk6PGdijwod3r6aUdtEG-go5FHMXyocQqh7iZKG2CqN0dFSDmzFHm6Z5IDLzMTKAWjkODRI6ITJLuJHYguEcCCz_XNO0CIQq4-9mOMhh2aRePIw6hxUmrhZEQumKbOilz-DT1q27osKr5pixDi6TihlFZpmI3YFg4x6lqNOGHuu_w"#,
+                ),
+                (
+                    "audience",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9vdGhlciIsImV4cCI6MjAwLCJpYXQiOjkwLCJub25jZSI6ImZpeHR1cmUtbm9uY2UifQ.q2XHhvx8-QRIGlGa463W4GuHYVcEp9JspHLjjT66kluwcqyi6gMUV1qdeVVJkNQtd96VhdGJ1Ip0Q42gPD_JzkgwjBy49ucAUc0I3NNGFlLtKNqBu4kQwu6nmv5-YKL0LYeuJgT_fuAzJWA7eZuEvG7XFdMGngh4gA_lG2jYtSipFVCJRaifXn1dhKOfCOK0Dhg4Cc9o0h4EQ3_b0O_SskGXl2BXvjSK-sE_ioaf-EE5XDG5z32YiOFBeCeBqYmvvRCLayp6e5nr3Z-x92DNMPMvlqoK-JvMqcGZ882pD2A_2DWazSN2_H0hYps4sm5Pr4E4dG6lpLDvT61UiE3E_w"#,
+                ),
+                (
+                    "nonce",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoib3RoZXIifQ.h7pCR-0eRsQyZ4PVTbvS955B-EaDgfnnD7Y5l5PbcIyyvZ87EgQyOi1FJgu4uMzXl8xzTMSrOphcf2wqzk9xjyU56QuFWLiixUn0GxZh3dAhPl6vuGBcPM-WI8R_XIXB9uR2Wgtsnd4O5Qm6oC83Dz1rPgDbSSWV4pSOyhLbsOseIIPaK9zlJXzEfFhZeFH3YVNUVGe194hXlpNiwlW5EWQGyLIGZ4OaCJ8olmuUg_mM_xwVU8HKXkxXqgsBXcj7GfDIxGdJ4F2lelzzcp237slzSa4QfgtdzucFqXC2fWfgpxZZNQDBkpjxdfrJxKLUt-K2pNU3vMxq0kv-v0y2xw"#,
+                ),
+                (
+                    "expiry",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoxMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSJ9.hg8RzF6vkYmA8gXXnqRDDUYrnMRKqAm-jmiRxP86iacySAzMdWh4SQxfxj5fI9gKEB-cq83LschKc15R6Ka7FkHrFvDj6s8cTqUpC8BmzqjCKf_M-6U6QDb5hOOXtEqvcfG42QQs0WdyC2i7hBaXxo0HQdtkiF01oFOXuxDQ2gEesIIOj11XAg4QXrqITDVys1G1szOty6FYc88aK0x-ftIy5XsUcLk7KhEEJ2G3smYqOYqyvVdoBsHbAbyVire3gXHCNO7ns7HZz533TAruAuSlcuvcSR5Ie15xVRsx4hKkrJNNrygiWxOQZekJs75TPq7mzytGnw7Ra10Or11Cng"#,
+                ),
+                (
+                    "future iat",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6MTYxLCJub25jZSI6ImZpeHR1cmUtbm9uY2UifQ.cJRkgbqpTA-46svIf9W6UkOa84Hh_oGt8qCt0ZK0ESswDSaLcVkVoJxxiDbUdlixn7JQIF4fLiXk_ZK83alRF9IYtEOD_ieT9QXKo3fX-3cGSRQ_G0cZGpEqA32fHf-UrGVufW27MCKJagDCOk8QLUK6FYJmoWoKOhmAZUvrocMTDGkK0pQ7INumZO43EbITeg8wj0_kJmOISX154g7_sSjpt9lcKpT6UF1u1i26JF6JDFtYJ_L0WmeB3bSEYr-vXiCaYADc0GcNOg1p0hx1x22HpP3Enm_Hk922Mkx19pwpux4jRNqEOCXRGYW2-XweY3ccEGD1XLNn3AFO_RlLgw"#,
+                ),
+                (
+                    "future nbf",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSIsIm5iZiI6MTAxfQ.Gd3Cntk-9QnfHLOGKM7qk3bTasECNFAZ9-ASChKiWQExZDDl7P_sNl5p5SJN7jF4dyKCjyq02h2RSVAnkmSnYNLAMXuZ3CXgXlvXeQAfoUTomizLlKTeNBs6Fb7PY47hDfCR-yohueeWs0ARR4Kyeesv22OeYcF9G-AQKyI7tpMPs7ke8NkKGJi05HxQuBmDvqO7tc8A1RrexnAmIoKib8lXQIDuA1LlQmcvnXhI_mzya0_5pD93RMSfr12SQkrNoFdPTMQLhKuA8n0hbKruH9uG5Igwqe0eGZ0ruU2TYT2eCe4gLmxN_7Czi1a81eWAX1bZpIP60h6t-kXaOl47sg"#,
+                ),
+                (
+                    "subject",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6IiIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSJ9.nzFrU4dYnZw6QoSu8dUNLpdELQFopqeHLvPBgIM63Dyhf1Dz2mSaKBHLuoth2aAod-eNQa8YnxenUgLcBu2eR4v1dWqn6_feg84DP2tYnn2Lh7HAdTOx1T82RAlK3Q-FXBKkQusoFzBX0vxlbcYLPDzqEONBoQVOEYGtdFWpvhaxq_Etnd26bj_Kp5nVixGw1HCf3k8pIy6HKp2wqj4G8sp62-L-x8Y-nZ0yKm2E3S6VDE-mJqBSSy3vpr68Ec_5V_p9p21zwEaue1GQg44p2xwooyNx505bbvyG_vmiPeVM6T1SU0T7Z4u4A4WE3HC389DX8YBM_D4mfDDMa0y4DQ"#,
+                ),
+                (
+                    "azp",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwiZXhwIjoyMDAsImlhdCI6OTAsIm5vbmNlIjoiZml4dHVyZS1ub25jZSIsImF6cCI6Im9haWFwcF9vdGhlciJ9.eWqPj90TSl1Q5xXSdmixBvvpg4VbIpntUmmcc4mBxOvLvjDehqw71g_kJQhfwj8IpXE8KXWUnAZGrNP6cyTt1RRo-WKYeUFPA7HnWID-FnvVqRcRR45VDKECkgkuD2DBmR2AN4_lOI2W_XYITa7Tj01PGqt6Xsi5Mq5PqCl2tgSQ6lzoV_babydWeI1YBQaYdW6Uto-plKpBlLp8QrL0V4L2_6pKWDedJLuQNdAgSy8CRWVUgeQDXqcggGMI-wkA_TPMBTodorBkzNVuTaKFSV9rCcl9aBJObO1SHmig7-fXFKS0FlqBeIwTEAW7k6SpvZmpVw-7XWq8p8wwx9hsXA"#,
+                ),
+                (
+                    "multiple audience",
+                    r#"eyJhbGciOiJSUzI1NiIsImtpZCI6Im9mZmxpbmUtZml4dHVyZSJ9.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImZpeHR1cmUtc3ViamVjdCIsImF1ZCI6WyJvYWlhcHBfZml4dHVyZSIsIm90aGVyIl0sImV4cCI6MjAwLCJpYXQiOjkwLCJub25jZSI6ImZpeHR1cmUtbm9uY2UifQ.X3GGXwvM074QVJIjwQ1qlsM1JOn47aHD5Z2EtN3TqQNNqBvXSc8FEr8Zij4CjRYOKxwAdJLDjCrAtOjx6xarrPK524um8sU1kv2G9oCosrEwdA8n72WF2qsJchQBOe_4XSwfSpWgqV8yJQMvNRgvQHwpKpFKoMhCOLM5YlhQJM6QqszumOC474AYiA2PqvYXBr0RQLhkV3P8P99cKY-VuLmHiydn2HCMXU8gQHV3rJ7AZvHz_tTgr94xs4F-Vl1Pe34MW247kHv8xgHe0zm5wRj0SHNOz4TrGI04PQREiNdYSEHpmsOn6nxtu0i7Dp5-kl5NigX66K5nL5qKxs95yg"#,
+                ),
+            ];
+            for (label, token) in invalid {
+                assert!(
+                    verify_identity(
+                        token,
+                        FIXTURE_JWKS,
+                        "oaiapp_fixture",
+                        "fixture-nonce",
+                        100,
+                        None,
+                    )
+                    .is_err(),
+                    "{label}"
+                );
+            }
+            assert!(
+                verify_identity(
+                    SIGNED_IDENTITY,
+                    FIXTURE_JWKS,
+                    "oaiapp_fixture",
+                    "fixture-nonce",
+                    100,
+                    Some(&verified),
+                )
+                .is_ok()
+            );
+            let other = VerifiedIdentity {
+                subject: "other-subject".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            assert!(
+                verify_identity(
+                    SIGNED_IDENTITY,
+                    FIXTURE_JWKS,
+                    "oaiapp_fixture",
+                    "fixture-nonce",
+                    100,
+                    Some(&other),
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn signed_identity_rejects_tampering_and_ambiguous_keys() {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            let parts: Vec<_> = SIGNED_IDENTITY.split('.').collect();
+            let mut signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+            signature[0] ^= 1;
+            let bad_signature = format!(
+                "{}.{}.{}",
+                parts[0],
+                parts[1],
+                URL_SAFE_NO_PAD.encode(signature)
+            );
+            let mut claims: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+            claims["sub"] = serde_json::json!("tampered-subject");
+            let bad_payload = format!(
+                "{}.{}.{}",
+                parts[0],
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap()),
+                parts[2]
+            );
+            let mut keys: serde_json::Value = serde_json::from_slice(FIXTURE_JWKS).unwrap();
+            let duplicate = keys["keys"][0].clone();
+            keys["keys"].as_array_mut().unwrap().push(duplicate);
+            let duplicate_keys = serde_json::to_vec(&keys).unwrap();
+            for (token, jwks) in [
+                (bad_signature.as_str(), FIXTURE_JWKS),
+                (bad_payload.as_str(), FIXTURE_JWKS),
+                (SIGNED_IDENTITY, duplicate_keys.as_slice()),
+            ] {
+                assert!(
+                    verify_identity(token, jwks, "oaiapp_fixture", "fixture-nonce", 100, None)
+                        .is_err()
+                );
+            }
+        }
+
+        struct SignedMockTransport;
+
+        impl super::super::OAuthTransport for SignedMockTransport {
+            fn execute(
+                &self,
+                request: super::super::OAuthRequest,
+                cancellation: &super::super::CancellationToken,
+            ) -> super::super::Result<super::super::OAuthResponse> {
+                cancellation.check()?;
+                let body = if request.url().as_str() == TOKEN {
+                    assert_eq!(request.method(), reqwest::Method::POST);
+                    let form: BTreeMap<_, _> = url::form_urlencoded::parse(request.body())
+                        .into_owned()
+                        .collect();
+                    assert_eq!(form["client_id"], "oaiapp_fixture");
+                    assert_eq!(form["code"], "fixture-code");
+                    assert_eq!(form["redirect_uri"], "http://127.0.0.1:12345/auth/callback");
+                    assert!(!form["code_verifier"].is_empty());
+                    assert!(!form.contains_key("client_secret"));
+                    serde_json::to_vec(&serde_json::json!({
+                        "id_token": SIGNED_IDENTITY,
+                        "access_token": "offline-access-fixture",
+                        "refresh_token": "offline-refresh-fixture",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "scope": SCOPES
+                    }))
+                    .unwrap()
+                } else {
+                    assert_eq!(request.url().as_str(), JWKS);
+                    assert_eq!(request.method(), reqwest::Method::GET);
+                    assert!(request.body().is_empty());
+                    assert!(!request.headers().contains_key("authorization"));
+                    FIXTURE_JWKS.to_vec()
+                };
+                Ok(super::super::OAuthResponse { status: 200, body })
+            }
+        }
+
+        #[test]
+        fn mock_registration_exchange_and_signed_identity_verification() {
+            let mut attempt = RegistrationAttempt::new(HOST, 12345, None).unwrap();
+            // Fixed nonce only for this pre-signed offline fixture.
+            attempt.nonce = "fixture-nonce".into();
+            let response = callback(&attempt, Some("oaiapp_fixture"));
+            let pending = attempt.accept(&response).unwrap();
+            let cancellation = super::super::CancellationToken::new();
+            let authorization = exchange(pending, &SignedMockTransport, &cancellation).unwrap();
+            let identity = authorization
+                .verify_with(None, &cancellation, &SignedMockTransport, 100)
+                .unwrap();
+            assert_eq!(identity.subject(), "fixture-subject");
+            assert_eq!(identity.client_id(), "oaiapp_fixture");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn protected_record_lifecycle_rejects_overwrite_and_corruption() {
+            use protected_storage::{Backend, ProtectedRecord};
+            use std::os::unix::fs::PermissionsExt;
+            struct Fixture;
+            impl Backend for Fixture {
+                fn seal(&self, key: &str, _: &[u8]) -> super::super::Result<Vec<u8>> {
+                    Ok(key.as_bytes().to_vec())
+                }
+
+                fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>> {
+                    if key.as_bytes() != record {
+                        return Err(invalid("Fixture mismatch"));
+                    }
+                    Ok(b"synthetic-only".to_vec())
+                }
+
+                fn delete(&self, key: &str, record: &[u8]) -> super::super::Result<()> {
+                    self.open(key, record).map(|_| ())
+                }
+            }
+            let directory =
+                std::env::temp_dir().join(format!("protected-record-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let identity = VerifiedIdentity {
+                subject: "fixture".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            let binding = AccountBinding::from_verified(&directory, &identity).unwrap();
+            let record =
+                ProtectedRecord::create(&Fixture, &binding, &identity, b"synthetic-only").unwrap();
+            record.persist(&directory).unwrap();
+            assert!(record.persist(&directory).is_err());
+            let loaded = ProtectedRecord::load(&directory).unwrap();
+            assert_eq!(
+                loaded.recover(&Fixture, &binding, &identity).unwrap(),
+                b"synthetic-only"
+            );
+            let mut wrong = identity.clone();
+            wrong.subject = "other".into();
+            assert!(ProtectedRecord::delete(&directory, &Fixture, &binding, &wrong).is_err());
+            let path = directory.join("chatgpt-protected-record.json");
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"corrupt").unwrap();
+            assert!(ProtectedRecord::load(&directory).is_err());
+            std::fs::write(&path, original).unwrap();
+            ProtectedRecord::delete(&directory, &Fixture, &binding, &identity).unwrap();
+            assert!(!path.exists());
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn native_dpapi_synthetic_roundtrip_rejects_wrong_entropy() {
+            use protected_storage::{Backend, WindowsDpapi};
+            let _guard = DPAPI_TEST_LOCK.lock().unwrap();
+            let backend = WindowsDpapi;
+            let secret = b"aicoder synthetic fixture only";
+            let record = backend.seal("fixture-a", secret).unwrap();
+            assert_ne!(record.as_slice(), secret);
+            assert_eq!(backend.open("fixture-a", &record).unwrap(), secret);
+            assert!(backend.open("fixture-b", &record).is_err());
+            let mut corrupt = record;
+            corrupt.truncate(1);
+            assert!(backend.open("fixture-a", &corrupt).is_err());
+
+            use protected_storage::windows_record;
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-dpapi-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let identity = VerifiedIdentity {
+                subject: "fixture-subject".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            let binding = AccountBinding::from_verified(&directory, &identity).unwrap();
+            windows_record::create(&directory, &binding, &identity, b"first").unwrap();
+            assert!(windows_record::create(&directory, &binding, &identity, b"other").is_err());
+            assert_eq!(
+                windows_record::recover(&directory, &binding, &identity).unwrap(),
+                (1, b"first".to_vec())
+            );
+            windows_record::rotate(&directory, &binding, &identity, 1, b"second").unwrap();
+            assert!(windows_record::rotate(&directory, &binding, &identity, 1, b"stale").is_err());
+            assert_eq!(
+                windows_record::recover(&directory, &binding, &identity).unwrap(),
+                (2, b"second".to_vec())
+            );
+            let mut wrong = identity.clone();
+            wrong.subject = "other".into();
+            assert!(windows_record::delete(&directory, &binding, &wrong, 2).is_err());
+            let path = directory.join("chatgpt-protected-state.json");
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"broken").unwrap();
+            assert!(windows_record::recover(&directory, &binding, &identity).is_err());
+            std::fs::write(&path, original).unwrap();
+            windows_record::delete(&directory, &binding, &identity, 2).unwrap();
+            assert!(windows_record::recover(&directory, &binding, &identity).is_err());
+            assert!(windows_record::create(&directory, &binding, &identity, b"resurrect").is_err());
+            assert!(windows_record::rotate(&directory, &binding, &identity, 2, b"stale").is_err());
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires an isolated unlocked Secret Service test keyring"]
+        fn native_secret_service_synthetic_roundtrip() {
+            use protected_storage::{Backend, LinuxSecretService};
+            let backend = LinuxSecretService;
+            let key = format!("aicoder-test-{}", uuid::Uuid::new_v4());
+            let secret = b"aicoder synthetic fixture only";
+            let record = backend.seal(&key, secret).unwrap();
+            let result = backend.open(&key, &record);
+            let wrong = backend.open("wrong-fixture", &record);
+            let reference = std::str::from_utf8(&record).unwrap();
+            let cleanup = std::process::Command::new("/usr/bin/secret-tool")
+                .args([
+                    "clear",
+                    "application",
+                    "aicoder",
+                    "binding",
+                    &key,
+                    "record",
+                    reference,
+                ])
+                .status()
+                .unwrap();
+            assert!(cleanup.success());
+            assert_eq!(result.unwrap(), secret);
+            assert!(wrong.is_err());
+            assert!(backend.open(&key, &record).is_err());
+        }
+
+        #[test]
+        fn protected_storage_rejects_wrong_identity_and_backend_failure() {
+            use protected_storage::{Backend, open, seal};
+            struct FixtureBackend;
+            impl Backend for FixtureBackend {
+                fn seal(&self, key: &str, _: &[u8]) -> super::super::Result<Vec<u8>> {
+                    Ok(key.as_bytes().to_vec())
+                }
+
+                fn open(&self, key: &str, record: &[u8]) -> super::super::Result<Vec<u8>> {
+                    if key.as_bytes() != record {
+                        return Err(invalid("Fixture binding mismatch"));
+                    }
+                    Ok(b"synthetic-secret".to_vec())
+                }
+            }
+            let identity = VerifiedIdentity {
+                subject: "fixture-subject".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            let binding = AccountBinding {
+                version: 1,
+                host_id: HOST.into(),
+                subject: identity.subject.clone(),
+                client_id: identity.client_id.clone(),
+            };
+            let record = seal(&FixtureBackend, &binding, &identity, b"synthetic-secret").unwrap();
+            assert_eq!(
+                open(&FixtureBackend, &binding, &identity, &record).unwrap(),
+                b"synthetic-secret"
+            );
+            let mut wrong = identity.clone();
+            wrong.subject = "another-subject".into();
+            assert!(open(&FixtureBackend, &binding, &wrong, &record).is_err());
+            let mut other_host = binding.clone();
+            other_host.host_id = "urn:uuid:another-host".into();
+            assert!(open(&FixtureBackend, &other_host, &identity, &record).is_err());
+            assert!(open(&FixtureBackend, &binding, &identity, b"corrupt").is_err());
+            assert!(seal(&FixtureBackend, &binding, &identity, b"").is_err());
+            assert!(seal(&FixtureBackend, &binding, &identity, &vec![0; 131073]).is_err());
+        }
+
+        #[test]
+        fn dormant_binding_matches_only_verified_identity() {
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-binding-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let identity = verify_identity(
+                SIGNED_IDENTITY,
+                FIXTURE_JWKS,
+                "oaiapp_fixture",
+                "fixture-nonce",
+                100,
+                None,
+            )
+            .unwrap();
+            let binding = AccountBinding::from_verified(&directory, &identity).unwrap();
+            assert!(binding.matches_verified(&identity));
+            let other = VerifiedIdentity {
+                subject: "another-subject".into(),
+                client_id: "oaiapp_fixture".into(),
+            };
+            assert!(!binding.matches_verified(&other));
+            let other = VerifiedIdentity {
+                subject: identity.subject.clone(),
+                client_id: "oaiapp_other".into(),
+            };
+            assert!(!binding.matches_verified(&other));
+            #[cfg(not(unix))]
+            {
+                assert!(binding.persist(&directory).is_err());
+                assert!(AccountBinding::load(&directory).is_err());
+                assert!(!directory.join("chatgpt-account-binding.json").exists());
+            }
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn private_binding_roundtrip_rejects_overwrite_and_insecure_storage() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let directory =
+                std::env::temp_dir().join(format!("aicoder-binding-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let identity = verify_identity(
+                SIGNED_IDENTITY,
+                FIXTURE_JWKS,
+                "oaiapp_fixture",
+                "fixture-nonce",
+                100,
+                None,
+            )
+            .unwrap();
+            let binding = AccountBinding::from_verified(&directory, &identity).unwrap();
+            binding.persist(&directory).unwrap();
+            let loaded = AccountBinding::load(&directory).unwrap();
+            assert!(loaded == binding);
+            let path = directory.join("chatgpt-account-binding.json");
+            let original = std::fs::read(&path).unwrap();
+            assert!(binding.persist(&directory).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            let json: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            assert!(json.get("access_token").is_none());
+            assert!(json.get("refresh_token").is_none());
+            assert!(json.get("id_token").is_none());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(AccountBinding::load(&directory).is_err());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(directory.join("chatgpt-host-id"), "corrupt").unwrap();
+            assert!(AccountBinding::load(&directory).is_err());
+            std::fs::remove_file(&path).unwrap();
+            symlink(directory.join("chatgpt-host-id"), &path).unwrap();
+            assert!(AccountBinding::load(&directory).is_err());
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        #[test]
+        fn unsigned_identity_and_missing_signing_key_are_rejected() {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","kid":"fixture"}"#);
+            let token = format!("{header}.e30.AA");
+            assert!(
+                verify_identity(
+                    &token,
+                    br#"{"keys":[]}"#,
+                    "oaiapp_fixture",
+                    "nonce",
+                    100,
+                    None,
+                )
+                .is_err()
+            );
+            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","kid":"fixture"}"#);
+            let token = format!("{header}.e30.AA");
+            assert!(
+                verify_identity(
+                    &token,
+                    br#"{"keys":[]}"#,
+                    "oaiapp_fixture",
+                    "nonce",
+                    100,
+                    None,
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn returning_client_and_scope_checks_fail_closed() {
+            let attempt = RegistrationAttempt::new(HOST, 12345, Some("oaiapp_original")).unwrap();
+            assert!(
+                !attempt
+                    .authorization_url()
+                    .as_str()
+                    .contains("agent_name_hint")
+            );
+            let response = callback(&attempt, None);
+            assert_eq!(
+                attempt.accept(&response).unwrap().issued_client_id,
+                "oaiapp_original"
+            );
+            assert!(has_plan_permission(SCOPES));
+            assert!(!has_plan_permission(
+                "openid offline_access resource.invoke"
+            ));
+            assert!(!has_plan_permission(
+                "openid offline_access resource.invoke chatgpt.tokens.use.direct.fake"
+            ));
+            assert!(RegistrationAttempt::new("invalid", 12345, None).is_err());
+        }
+    }
+}

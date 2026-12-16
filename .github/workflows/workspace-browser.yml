@@ -1,0 +1,22 @@
+name: Workspace browser verification
+on:
+  push:
+    branches: [verify/workspace-browser, feature/aicoder-workspace, main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Playwright
+        run: python -m pip install playwright==1.51.0
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Real browser workspace regression
+        run: python tests/workspace_browser.py

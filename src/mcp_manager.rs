@@ -119,6 +119,7 @@ struct State {
     started: bool,
     closed: bool,
     generations: u64,
+    retiring: Vec<thread::JoinHandle<()>>,
 }
 
 struct Inner {
@@ -253,14 +254,22 @@ impl Manager {
             if state.started {
                 Inner::launch_waiting(&self.inner, &mut state);
             }
+            Self::retire_clients(&mut state, ended);
             self.inner.note_unsettled(&state);
         }
         self.inner.changed.notify_all();
-        // Ending a server can take a moment, which is nobody's to wait for.
-        if !ended.is_empty() {
-            thread::spawn(move || Client::close_all(&ended));
-        }
         unknown.map_or(Ok(()), Err)
+    }
+
+    // Keep cleanup ownership until shutdown. Finished workers need no join
+    // for process lifetime, but reclaim their handles on subsequent changes.
+    fn retire_clients(state: &mut State, ended: Vec<Arc<Client>>) {
+        state.retiring.retain(|worker| !worker.is_finished());
+        if !ended.is_empty() {
+            state
+                .retiring
+                .push(thread::spawn(move || Client::close_all(&ended)));
+        }
     }
 
     /// Starts the servers, each on a thread of its own, and every server
@@ -406,18 +415,22 @@ impl Manager {
     /// each is gone, which is a moment: a server leaves when its input
     /// closes, and one that does not is ended.
     pub fn shutdown(&self) {
-        let ended = {
+        let (ended, retiring) = {
             let mut state = lock(&self.inner.state);
             state.closed = true;
             let slots = std::mem::take(&mut state.slots);
             self.inner.unsettled.store(false, Ordering::Release);
-            slots
+            let ended = slots
                 .into_values()
                 .filter_map(|slot| slot.client)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (ended, std::mem::take(&mut state.retiring))
         };
         self.inner.changed.notify_all();
         Client::close_all(&ended);
+        for worker in retiring {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -508,12 +521,10 @@ impl Inner {
                 slot.announced = false;
             }
             state.generations = generation;
+            Manager::retire_clients(&mut state, ended);
             inner.note_unsettled(&state);
         }
         inner.changed.notify_all();
-        if !ended.is_empty() {
-            thread::spawn(move || Client::close_all(&ended));
-        }
     }
 
     /// Starts every server that is waiting to be, each on its own thread.

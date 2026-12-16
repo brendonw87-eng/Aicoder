@@ -83,6 +83,7 @@ const RESPONSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// SIGTERM-to-SIGKILL grace, matching the MCP SDK stdio transport that
 /// upstream's Pi client bundles.
+#[cfg(unix)]
 const TERMINATE_GRACE: Duration = Duration::from_secs(1);
 /// Server stderr kept for error messages (`stderrTail` in upstream's
 /// `mcp-client.ts`).
@@ -1972,6 +1973,7 @@ mod tests {
     /// A relative spelling of `absolute`, resolved from the current
     /// directory, so a test can name a temporary file relatively without
     /// writing anything under the working tree.
+    #[cfg(unix)]
     fn relative_from_cwd(absolute: &Path) -> PathBuf {
         let cwd = env::current_dir().expect("current directory");
         let depth = cwd.components().count().saturating_sub(1);

@@ -355,6 +355,7 @@ impl Config {
         }
 
         let directory = parent_directory(path);
+        #[cfg(unix)]
         let directory_existed = directory.exists();
         fs::create_dir_all(directory)?;
         #[cfg(unix)]

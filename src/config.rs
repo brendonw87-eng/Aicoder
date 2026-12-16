@@ -311,6 +311,8 @@ pub(crate) fn is_transient_windows_fs_contention(err: &io::Error) -> bool {
 }
 
 pub(crate) fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

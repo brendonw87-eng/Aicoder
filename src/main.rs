@@ -68,6 +68,9 @@ mod tui_login;
 pub mod turns;
 mod ui;
 pub mod webaccess;
+pub mod workspace_mode;
+mod workspace_plans;
+pub mod workspace_projects;
 
 use std::{
     collections::BTreeSet,
@@ -382,13 +385,16 @@ mod interrupt {
     mod sys {
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn SetConsoleCtrlHandler(handler: usize, add: i32) -> i32;
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
         }
 
         pub fn ignore() -> usize {
             // SAFETY: a null handler toggles the process's Ctrl-C flag.
             unsafe {
-                SetConsoleCtrlHandler(0, 1);
+                SetConsoleCtrlHandler(None, 1);
             }
             0
         }
@@ -400,7 +406,7 @@ mod interrupt {
         pub fn reset_default() {
             // SAFETY: a null handler toggles the process's Ctrl-C flag.
             unsafe {
-                SetConsoleCtrlHandler(0, 0);
+                SetConsoleCtrlHandler(None, 0);
             }
         }
     }
@@ -605,6 +611,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("mcp") => mcp_config::command(&args[1..]),
         Some("ralph") => ralph_cli::command(&args[1..]),
         Some("auto") => auto_command(&args[1..]),
+        Some("workspace") => workspace_mode::launch_workspace(&args[1..]),
         Some("chat") => run_interactive(&args[1..]),
         None => run_interactive(&[]),
         Some(argument) if argument.starts_with('-') => run_interactive(&args),
