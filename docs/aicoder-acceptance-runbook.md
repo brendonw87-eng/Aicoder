@@ -82,8 +82,9 @@ host browser. Don't share the URL or include it in screenshots or logs.
 If any criterion fails, stop and record the exact error without keys, private
 URLs, credentials, or real project data. This is a physical Windows
 credential-empty portable preview installation/setup check; it does not prove
-a real model works or replace the hosted script-installation evidence. The hosted installer/tamper check already exists for the previous
-accepted installer; do not run it again solely to increase counts.
+a real model works or replace the hosted script-installation evidence. The exact current archive has hosted native Windows installation, tamper
+rejection and credential-empty four-mode and Free API-only setup evidence in
+[49762306872](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49762306872). Do not repeat this check solely to increase counts.
 
 ## B. Physical iPhone access — provider-dependent, not yet authorized
 

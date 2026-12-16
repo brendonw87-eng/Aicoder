@@ -6,7 +6,7 @@ Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCode
 
 The accepted recovery application commit `66829a14ac2890f08cea267840dc55db3d6ddfbb` passed isolated validator [49735504724](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49735504724) and independent Linux/Windows CI, Chromium and mock native graphical integrations. Its exact tree `b2e9ab6c4b6de2ba8e252a1faaa084d9a02d1ec6` matches the PR CI merge commit. The resulting Windows archive passed hosted native Windows installation, tamper refusal and four-mode setup with no credentials. Real provider, physical Windows installation and iPhone acceptance remain outstanding.
 
-The current recovery application `96c4ca1656b5135abd11f3f598e4a17396704c93` fixes the Free API graphical default and passed isolated validator [49746993598](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49746993598), independent [CI 49748189876](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748189876), [Chromium 49748189885](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748189885) and [native graphical 49748190133](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748190133). The CI application tree `a373c922f630e85081dbdbeb62604a6673dd5af2` matches the verified recovery tree. The downloadable archive below was independently digest-checked and its actual Linux amd64 executable passed credential-empty setup checks. See the [owner acceptance runbook](docs/aicoder-acceptance-runbook.md) for physical Windows, iPhone and real-provider acceptance steps.
+The current recovery application `96c4ca1656b5135abd11f3f598e4a17396704c93` fixes the Free API graphical default and passed isolated validator [49746993598](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49746993598), independent [CI 49748189876](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748189876), [Chromium 49748189885](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748189885) and [native graphical 49748190133](https://github.com/brendonw87-eng/Aicoder/actions/runs/49748190133). The CI application tree `a373c922f630e85081dbdbeb62604a6673dd5af2` matches the verified recovery tree. The downloadable archive below was independently digest-checked and its actual Linux amd64 and Windows amd64 executables passed credential-empty setup checks; the Windows package also passed native installation and tamper rejection. See the [owner acceptance runbook](docs/aicoder-acceptance-runbook.md) for physical Windows, iPhone and real-provider acceptance steps.
 
 **A fast Rust terminal agent that turns your existing coding CLIs, subscriptions, and API keys into one governed engineering team.**
 
@@ -92,11 +92,13 @@ then extract the desired platform archive to a separate directory and
 run its executable explicitly. Do not treat locally calculated inner
 archive hashes as official release checksums. The current PR package passed
 Linux archive round-trip CI and the actual Linux amd64 binary passed
-credential-empty Free API-default/setup checks. The current Windows amd64
-archive has a verified AMD64 executable header; it was not executed in this
-checkpoint. The predecessor Windows package (unchanged installer source) passed
-hosted native Windows PowerShell installation, tamper rejection and actual
-four-mode graphical setup in [isolated validation run 49738651885](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49738651885).
+credential-empty Free API-default/setup checks. The current Windows amd64 archive passed hosted native Windows PowerShell
+installation, tamper rejection, the Free API-default four-mode graphical setup
+and dedicated Free API-only setup with no credentials in [validation run
+49762306872](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49762306872). Its inner ZIP SHA-256 is
+`7a234f413e4094cbd2018efd234dd0582c914609dc7b5ecf8f8be46a621f988c`
+(observed from the digest-verified outer artifact, not an official release
+checksum). The earlier Windows package also passed [49738651885](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49738651885).
 Physical owner workstation installation remains unverified. These are
 development artifacts, not a production release.
 
