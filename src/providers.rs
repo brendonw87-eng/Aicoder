@@ -1683,12 +1683,28 @@ pub fn assistant_responder_from_catalog(
     Ok(transport.catalog_assistant_responder(catalog))
 }
 
+pub fn workspace_assistant_responder_from_catalog(
+    catalog: Arc<catalog::Catalog>,
+    config: ProviderConfig,
+) -> Result<agent::AssistantResponder> {
+    let transport = ProviderResponderFactory::configured(ProviderCredentials::default(), config)?;
+    Ok(transport.catalog_responder_with_route_policy(catalog, true))
+}
+
 impl ProviderResponderFactory {
     /// Like [`assistant_responder_from_catalog`], but reuses this factory's
     /// configured reqwest client and transport policy.
     pub fn catalog_assistant_responder(
         &self,
         catalog: Arc<catalog::Catalog>,
+    ) -> agent::AssistantResponder {
+        self.catalog_responder_with_route_policy(catalog, false)
+    }
+
+    fn catalog_responder_with_route_policy(
+        &self,
+        catalog: Arc<catalog::Catalog>,
+        direct: bool,
     ) -> agent::AssistantResponder {
         let transport = self.clone();
         Arc::new(move |model, context, options| {
@@ -1709,6 +1725,20 @@ impl ProviderResponderFactory {
             // recognizes it (cmd/goshcoder/aperture_session.go).
             let routed = catalog.aperture_request_model(model, &options.session_id);
             let gateway_routed = matches!(routed, Cow::Owned(_));
+            // The workspace must not delegate billed traffic to a gateway
+            // or change a pinned route. Existing upstream adapters are reused.
+            if direct
+                && (options.required_auth.is_none()
+                    || gateway_routed
+                    || model.provider != resolved.model.provider
+                    || model.id != resolved.model.id
+                    || model.api != resolved.model.api
+                    || model.base_url != resolved.model.base_url
+                    || (crate::workspace_mode::free_api_model(model)
+                        && !crate::workspace_mode::free_api_model(&resolved.model)))
+            {
+                return Err("Workspace billing route changed before transport".into());
+            }
             let result = transport
                 .respond_with_credentials(&routed, context, options, credentials)
                 .map_err(|error| error.to_string());

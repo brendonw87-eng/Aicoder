@@ -326,10 +326,11 @@ try {
     Write-Host 'Next steps' -ForegroundColor White
     Write-Host '  1. open graphical setup: goshcoder workspace --graphical-setup'
     Write-Host '      Open the private localhost URL printed in the terminal.'
-    Write-Host '  2. review subscription setup: goshcoder workspace setup'
+    Write-Host '  2. review billing setup: goshcoder workspace setup'
     Write-Host '      Manage ChatGPT usage: https://chatgpt.com/settings/usage'
     Write-Host '      For eligible personal plans, keep app credit use off and set the app limit below 100%.'
-    Write-Host '  Production inference remains on hold pending verified included-allowance admission.'
+    Write-Host '  Free API: named zero-cost routes only. Paid API and Mixed require explicit per-model approval.'
+    Write-Host '  Subscription admission remains restricted to verified included-allowance access.'
     Write-Host '  Setup does not activate credentials or authorize paid fallback.'
 } finally {
     Remove-Item -Recurse -Force $workdir -ErrorAction SilentlyContinue

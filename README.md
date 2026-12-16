@@ -2,9 +2,9 @@
 
 # Aicoder
 
-Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCoder) with a graphical workspace, persistent project memory and multi-model Council planning. The executable remains `goshcoder` for CLI and credential compatibility. **Development preview: no official Aicoder release is available yet.** Do not use upstream release binaries to test Aicoder functionality. Until a verified Aicoder release is published, use the exact development-branch CI artifacts or build the selected development commit from source. Run `goshcoder workspace setup` to inspect eligibility or `goshcoder workspace --graphical-setup` to inspect the private localhost setup page. Production provider login and inference remain on hold until included-allowance-only access is verified. Setup does not activate credentials or permit metered fallback.
+Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCoder) with a graphical workspace, persistent project memory and multi-model Council planning. The executable remains `goshcoder` for CLI and credential compatibility. **Development preview: no official Aicoder release is available yet.** Do not use upstream release binaries to test Aicoder functionality. Until a verified Aicoder release is published, use the exact development-branch CI artifacts or build the selected development commit from source. Run `goshcoder workspace setup` to inspect eligibility or `goshcoder workspace --graphical-setup` to inspect the private localhost setup page. Subscription admission remains on hold until included-allowance-only access is verified. Free API (zero additional cost) is the default graphical choice; Paid API and Mixed require explicit per-model paid authorization. During development do not activate live credentials or perform inference. Setup does not activate credentials or permit silent metered fallback.
 
-Application commit `885829e78264f06c1a0b0323e0a62007fccd5870` passed isolated validator 49687489918 and all six independent CI workflows, including Linux/Windows regressions, mock native graphical integrations and both archive round trips. The exact Linux amd64 CI artifact was also independently downloaded, digest-verified, installed and tested in an isolated environment with inference held. The original Windows archive also passed the hosted native Windows installer and setup smoke. Real provider, physical Windows installation and iPhone acceptance remain outstanding.
+The accepted recovery application commit `66829a14ac2890f08cea267840dc55db3d6ddfbb` passed isolated validator [49735504724](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49735504724) and independent Linux/Windows CI, Chromium and mock native graphical integrations. Its exact tree `b2e9ab6c4b6de2ba8e252a1faaa084d9a02d1ec6` matches the PR CI merge commit. The resulting Windows archive passed hosted native Windows installation, tamper refusal and four-mode setup with no credentials. Real provider, physical Windows installation and iPhone acceptance remain outstanding.
 
 **A fast Rust terminal agent that turns your existing coding CLIs, subscriptions, and API keys into one governed engineering team.**
 
@@ -51,13 +51,14 @@ feature branch.
 **Exact source build (Windows/Linux)**
 
 Use Git and Rust stable, and check out an independently verified application
-commit. For example, commit `885829e78264f06c1a0b0323e0a62007fccd5870` passed
-both comprehensive workflows, browser and native integration checks:
+commit. For example, commit `66829a14ac2890f08cea267840dc55db3d6ddfbb` passed
+isolated validation, independent CI, browser and native integration checks.
+This earlier preview opens with Subscription selected; explicitly select Free API to use the zero-cost mode:
 
 ```sh
 git clone https://github.com/brendonw87-eng/Aicoder.git
 cd Aicoder
-git checkout --detach 885829e78264f06c1a0b0323e0a62007fccd5870
+git checkout --detach 66829a14ac2890f08cea267840dc55db3d6ddfbb
 cargo build --release --locked --bin goshcoder
 ```
 
@@ -67,15 +68,18 @@ Launch the resulting executable explicitly (avoid an older binary on PATH):
 - Linux: `./target/release/goshcoder workspace --graphical-setup`
 
 Alternatively, download the `goshcoder-Linux` artifact from the exact
-[successful push CI run](https://github.com/brendonw87-eng/Aicoder/actions/runs/49688483603)
-for application commit `885829e78264f06c1a0b0323e0a62007fccd5870`
-(artifact ID 16950256329), if still available. The CI bundle contains three
+[successful PR CI run](https://github.com/brendonw87-eng/Aicoder/actions/runs/49738436615)
+for recovery application commit `66829a14ac2890f08cea267840dc55db3d6ddfbb`
+(artifact ID 16971661652), if still available. The package version suffix is
+`eaed0f8` because CI checked out the temporary PR merge commit
+`eaed0f8e687d232fa2a8ff111813c53dc9202a60`, whose Git tree is identical to the
+validated recovery application. The CI bundle contains three
 platform archives (Linux amd64/arm64 and Windows amd64); it does **not**
 include the generated release `checksums.txt`. Verify the downloaded outer
 ZIP against GitHub's artifact SHA-256 before extracting:
 
 ```text
-59c2cddf7f1ff1cc1aedb5a1b6ad98ea07180e0b44f6dee5538c1308cb7cdcae
+294c518b406708ed46e01772ba88b06f03389cff7fd92e9711a3e836832a4d4f
 ```
 
 Use `Get-FileHash -Algorithm SHA256 .\goshcoder-Linux.zip` on Windows
@@ -84,25 +88,27 @@ filename). If the digest differs, or this exact artifact is unavailable,
 stop and use the pinned source build instead. Extract the outer ZIP,
 then extract the desired platform archive to a separate directory and
 run its executable explicitly. Do not treat locally calculated inner
-archive hashes as official release checksums. The exact Linux amd64
-development bundle was downloaded, digest-verified, locally installed,
-and its real graphical setup exercised without provider activation.
-The original Windows amd64 archive also passed native hosted Windows
-PowerShell installation, tamper rejection and actual graphical setup in
-[isolated validation run 49697298144](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49697298144).
+archive hashes as official release checksums. The current PR package passed
+Linux archive round-trip CI; the original Windows amd64 archive passed
+hosted native Windows PowerShell installation, tamper rejection and actual
+four-mode graphical setup in [isolated validation run 49738651885](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49738651885).
 Physical owner workstation installation remains unverified. These are
 development artifacts, not a production release.
 
-The graphical setup page can be opened without enabling inference. No production-eligible
-model appears under the current inference hold.
-Never use an API key, metered provider, or existing credential as a workaround.
+The graphical setup page can be opened and inspected with an isolated empty
+credential store. The four modes are Free API (named zero-priced routes only),
+Subscription (verified included allowances only, currently fail-closed), Paid API
+(explicit per-model approval required), and Mixed (same restrictions per route).
+No eligible models should appear in an empty credential store. Real free and
+paid routes have not been accepted on actual accounts; do not configure or
+activate credentials, authorize charges or perform inference during development.
 
 
 ---
 
 ## Upstream GoshCoder terminal reference
 
-The following inherited CLI examples describe upstream functionality, not the Aicoder subscription-only workspace acceptance path. Do not use them for live inference during the production hold. For reference, upstream GoshCoder can be run in a project directory:
+The following inherited CLI examples describe upstream functionality, not the Aicoder governed graphical workspace acceptance path. Do not use them for live inference during development. For reference, upstream GoshCoder can be run in a project directory:
 
 ```sh
 goshcoder                              # open the terminal UI (guided provider picker on first run)

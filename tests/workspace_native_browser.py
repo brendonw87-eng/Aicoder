@@ -77,7 +77,31 @@ class NativeBrowser(unittest.TestCase):
                         page.goto("about:blank")
                         page.goto(url)
                         expect(page.locator("#status")).to_have_text("Select a model explicitly.")
+                        expect(page.locator("#billingMode")).to_have_value("free-api")
+                        expect(page.locator("#paidControls")).to_be_hidden()
+                        self.assertEqual(post("models:free-api"), {"models":models, "paid":[]})
                         self.assertEqual(page.url, origin+"/")
+                        expect(page.locator("#choose")).to_be_disabled()
+                        self.assertEqual(post("models:paid-api")["paid"], models)
+                        for body in (
+                            {"mode":"paid-api","model":models[0],"confirm":True,"paid":[],"authorize_paid":True},
+                            {"mode":"paid-api","model":models[0],"confirm":True,"paid":models,"authorize_paid":False},
+                            {"mode":"unknown","model":models[0],"confirm":True,"paid":[],"authorize_paid":False},
+                        ):
+                            with self.assertRaises(urllib.error.HTTPError) as rejected:
+                                post(json.dumps(body))
+                            self.assertEqual(rejected.exception.code, 400)
+                            rejected.exception.close()
+                        page.locator("#billingMode").select_option("paid-api")
+                        expect(page.locator("#status")).to_have_text("Select a model explicitly.")
+                        expect(page.locator("#paidControls")).to_be_visible()
+                        page.locator("#model").select_option(models[0])
+                        expect(page.locator("#choose")).to_be_disabled()
+                        page.locator("#approvePaid").check()
+                        expect(page.locator("#choose")).to_be_enabled()
+                        page.locator("#billingMode").select_option("subscription")
+                        expect(page.locator("#status")).to_have_text("Select a model explicitly.")
+                        expect(page.locator("#paidControls")).to_be_hidden()
                         expect(page.locator("#choose")).to_be_disabled()
                         page.locator("#model").select_option(models[0])
                         expect(page.locator("#choose")).to_be_enabled()
