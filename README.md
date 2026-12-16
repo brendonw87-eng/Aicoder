@@ -4,7 +4,7 @@
 
 Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCoder) with a graphical workspace, persistent project memory and multi-model Council planning. The executable remains `goshcoder` for CLI and credential compatibility. **Development preview: no official Aicoder release is available yet.** Do not use upstream release binaries to test Aicoder functionality. Until a verified Aicoder release is published, use the exact development-branch CI artifacts or build the selected development commit from source. Run `goshcoder workspace setup` to inspect eligibility or `goshcoder workspace --graphical-setup` to inspect the private localhost setup page. Production provider login and inference remain on hold until included-allowance-only access is verified. Setup does not activate credentials or permit metered fallback.
 
-Predecessor comprehensive CI 49478589853 and 49478596438 passed Linux/Windows regressions and release archive jobs; Linux installer round-trip and tampered archive rejection passed. Subscription setup validated by 49479243966/job 152318365286 (1366 Rust, 35 JS passes). Real subscription-provider acceptance is still required.
+Application commit `885829e78264f06c1a0b0323e0a62007fccd5870` passed isolated validator 49687489918 and all six independent CI workflows, including Linux/Windows regressions, mock native graphical integrations and both archive round trips. The exact Linux amd64 CI artifact was also independently downloaded, digest-verified, installed and tested in an isolated environment with inference held. Real provider, physical Windows installation and iPhone acceptance remain outstanding.
 
 **A fast Rust terminal agent that turns your existing coding CLIs, subscriptions, and API keys into one governed engineering team.**
 
@@ -51,13 +51,13 @@ feature branch.
 **Exact source build (Windows/Linux)**
 
 Use Git and Rust stable, and check out an independently verified application
-commit. For example, commit `26539df404a19d473d32ec94168f5abb1f0e04f6` passed
+commit. For example, commit `885829e78264f06c1a0b0323e0a62007fccd5870` passed
 both comprehensive workflows, browser and native integration checks:
 
 ```sh
 git clone https://github.com/brendonw87-eng/Aicoder.git
 cd Aicoder
-git checkout --detach 26539df404a19d473d32ec94168f5abb1f0e04f6
+git checkout --detach 885829e78264f06c1a0b0323e0a62007fccd5870
 cargo build --release --locked --bin goshcoder
 ```
 
@@ -67,11 +67,26 @@ Launch the resulting executable explicitly (avoid an older binary on PATH):
 - Linux: `./target/release/goshcoder workspace --graphical-setup`
 
 Alternatively, download the `goshcoder-Linux` artifact from the exact
-[successful push CI run](https://github.com/brendonw87-eng/Aicoder/actions/runs/49680962768)
-(artifact ID 16946626365), if still available. This bundle contains Linux and
-Windows archives and the matching `checksums.txt`. Extract the outer bundle,
-verify the selected platform archive's SHA-256 against that file, then extract
-the archive into a separate directory and launch its executable explicitly.
+[successful push CI run](https://github.com/brendonw87-eng/Aicoder/actions/runs/49688483603)
+for application commit `885829e78264f06c1a0b0323e0a62007fccd5870`
+(artifact ID 16950256329), if still available. The CI bundle contains three
+platform archives (Linux amd64/arm64 and Windows amd64); it does **not**
+include the generated release `checksums.txt`. Verify the downloaded outer
+ZIP against GitHub's artifact SHA-256 before extracting:
+
+```text
+59c2cddf7f1ff1cc1aedb5a1b6ad98ea07180e0b44f6dee5538c1308cb7cdcae
+```
+
+Use `Get-FileHash -Algorithm SHA256 .\goshcoder-Linux.zip` on Windows
+or `sha256sum goshcoder-Linux.zip` on Linux (use the actual downloaded
+filename). If the digest differs, or this exact artifact is unavailable,
+stop and use the pinned source build instead. Extract the outer ZIP,
+then extract the desired platform archive to a separate directory and
+run its executable explicitly. Do not treat locally calculated inner
+archive hashes as official release checksums. The exact Linux amd64
+development bundle was downloaded, digest-verified, locally installed,
+and its real graphical setup exercised without provider activation.
 Native Windows workstation installation remains unverified. These are
 development artifacts, not a production release.
 
