@@ -188,6 +188,8 @@ fn included_allowance_provider(provider: &str) -> bool {
 
 // Freeze the host's billing selection for the lifetime of the workspace.
 // Paid authorization is scoped to explicit model references and auth sources.
+// The graphical selector starts with Free API; implicit legacy subscription
+// requests retain their separate fail-closed compatibility policy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum BillingMode {
     FreeApi,
@@ -3146,7 +3148,7 @@ fn subscription_login_allowed(provider: &str) -> bool {
             == crate::advisor::BillingKind::Subscription
 }
 
-const SETUP_PAGE: &str = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Aicoder setup</title><style>body{font:16px system-ui;max-width:44rem;margin:3rem auto;padding:1rem}select,button{font:inherit;padding:.7rem;max-width:100%}label{display:block;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Welcome to Aicoder</h1><p>Choose a billing mode and a configured model. Paid models require explicit approval; no silent fallback. Configure credentials through the existing GoshCoder authentication commands.</p><p>The Subscription mode remains restricted to verified included-allowance-only access. For eligible personal ChatGPT accounts, review <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">ChatGPT usage settings</a>: keep app credit use off and set the registered app limit below 100% where available. These settings do not unlock Aicoder or activate credentials.</p><label for="billingMode">Billing mode</label><select id="billingMode"><option value="subscription">Subscription</option><option value="free-api">Free API (zero cost)</option><option value="paid-api">Paid API</option><option value="mixed">Mixed</option></select><label for="model">Primary model</label><select id="model"><option value="">Choose a model</option></select><div id="paidControls" hidden><label for="paidModels">Additional paid models authorized for Council (optional)</label><select id="paidModels" multiple size="5"></select><label><input id="approvePaid" type="checkbox"> I authorize API usage charges for the selected paid models during this workspace session.</label></div><button id="choose" disabled>Open workspace</button><p id="status" role="status"></p><script>
+const SETUP_PAGE: &str = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Aicoder setup</title><style>body{font:16px system-ui;max-width:44rem;margin:3rem auto;padding:1rem}select,button{font:inherit;padding:.7rem;max-width:100%}label{display:block;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Welcome to Aicoder</h1><p>Choose a billing mode and a configured model. Paid models require explicit approval; no silent fallback. Configure credentials through the existing GoshCoder authentication commands.</p><p>The Subscription mode remains restricted to verified included-allowance-only access. For eligible personal ChatGPT accounts, review <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">ChatGPT usage settings</a>: keep app credit use off and set the registered app limit below 100% where available. These settings do not unlock Aicoder or activate credentials.</p><label for="billingMode">Billing mode</label><select id="billingMode"><option value="free-api">Free API (zero cost)</option><option value="subscription">Subscription</option><option value="paid-api">Paid API</option><option value="mixed">Mixed</option></select><label for="model">Primary model</label><select id="model"><option value="">Choose a model</option></select><div id="paidControls" hidden><label for="paidModels">Additional paid models authorized for Council (optional)</label><select id="paidModels" multiple size="5"></select><label><input id="approvePaid" type="checkbox"> I authorize API usage charges for the selected paid models during this workspace session.</label></div><button id="choose" disabled>Open workspace</button><p id="status" role="status"></p><script>
 const token=location.hash.slice(1);history.replaceState(null,"",location.pathname);
 const model=document.getElementById("model"),choose=document.getElementById("choose"),status=document.getElementById("status"),billing=document.getElementById("billingMode"),paid=document.getElementById("paidModels"),approval=document.getElementById("approvePaid"),controls=document.getElementById("paidControls");
 let paidRefs=new Set(),generation=0,loading=false;
@@ -3353,7 +3355,7 @@ fn graphical_workspace_setup_with(
                         .get()
                         .is_some_and(|policy| policy.mode == BillingMode::FreeApi)
                     {
-                        SETUP_PAGE.replace("<option value=\"subscription\">Subscription</option><option value=\"free-api\">Free API (zero cost)</option><option value=\"paid-api\">Paid API</option><option value=\"mixed\">Mixed</option>", "<option value=\"free-api\">Free API (zero cost)</option>")
+                        SETUP_PAGE.replace("<option value=\"free-api\">Free API (zero cost)</option><option value=\"subscription\">Subscription</option><option value=\"paid-api\">Paid API</option><option value=\"mixed\">Mixed</option>", "<option value=\"free-api\">Free API (zero cost)</option>")
                     } else {
                         SETUP_PAGE.to_owned()
                     },
@@ -3684,6 +3686,12 @@ mod tests {
             Some(deadline),
             deadline + Duration::from_secs(1)
         ));
+    }
+
+    #[test]
+    fn graphical_setup_defaults_to_free_api() {
+        let prefix = r#"<select id="billingMode"><option value="free-api">"#;
+        assert!(SETUP_PAGE.contains(prefix));
     }
 
     #[test]
