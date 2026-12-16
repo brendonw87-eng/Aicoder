@@ -4,7 +4,7 @@
 
 Aicoder extends upstream [GoshCoder](https://github.com/goshitsarch-eng/GoshCoder) with a graphical workspace, persistent project memory and multi-model Council planning. The executable remains `goshcoder` for CLI and credential compatibility. **Development preview: no official Aicoder release is available yet.** Do not use upstream release binaries to test Aicoder functionality. Until a verified Aicoder release is published, use the exact development-branch CI artifacts or build the selected development commit from source. Run `goshcoder workspace setup` to inspect eligibility or `goshcoder workspace --graphical-setup` to inspect the private localhost setup page. Production provider login and inference remain on hold until included-allowance-only access is verified. Setup does not activate credentials or permit metered fallback.
 
-Application commit `885829e78264f06c1a0b0323e0a62007fccd5870` passed isolated validator 49687489918 and all six independent CI workflows, including Linux/Windows regressions, mock native graphical integrations and both archive round trips. The exact Linux amd64 CI artifact was also independently downloaded, digest-verified, installed and tested in an isolated environment with inference held. Real provider, physical Windows installation and iPhone acceptance remain outstanding.
+Application commit `885829e78264f06c1a0b0323e0a62007fccd5870` passed isolated validator 49687489918 and all six independent CI workflows, including Linux/Windows regressions, mock native graphical integrations and both archive round trips. The exact Linux amd64 CI artifact was also independently downloaded, digest-verified, installed and tested in an isolated environment with inference held. The original Windows archive also passed the hosted native Windows installer and setup smoke. Real provider, physical Windows installation and iPhone acceptance remain outstanding.
 
 **A fast Rust terminal agent that turns your existing coding CLIs, subscriptions, and API keys into one governed engineering team.**
 
@@ -87,7 +87,10 @@ run its executable explicitly. Do not treat locally calculated inner
 archive hashes as official release checksums. The exact Linux amd64
 development bundle was downloaded, digest-verified, locally installed,
 and its real graphical setup exercised without provider activation.
-Native Windows workstation installation remains unverified. These are
+The original Windows amd64 archive also passed native hosted Windows
+PowerShell installation, tamper rejection and actual graphical setup in
+[isolated validation run 49697298144](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49697298144).
+Physical owner workstation installation remains unverified. These are
 development artifacts, not a production release.
 
 The graphical setup page can be opened without enabling inference. No production-eligible
