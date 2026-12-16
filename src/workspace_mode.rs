@@ -3443,23 +3443,31 @@ fn setup_login_guidance(providers: &[&str]) -> String {
 fn workspace_setup(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args {
         [] => {
-            println!("Aicoder subscription-only setup");
+            println!("Aicoder workspace billing setup (no inference or credential activation)");
+            println!("Open the graphical selector: goshcoder workspace --graphical-setup");
+            println!("Free API: named zero-cost routes only; no paid fallback.");
+            println!("Paid API and Mixed: explicit per-model paid authorization required.");
+            println!(
+                "Subscription admission remains subject to verified included-allowance access."
+            );
             let providers: Vec<_> = crate::oauth::implemented_provider_ids()
                 .into_iter()
                 .filter(|provider| subscription_login_allowed(provider))
                 .collect();
             println!("{}", setup_login_guidance(&providers));
             let catalog = crate::catalog::Catalog::with_default_credentials()?;
-            let models = council_models(&catalog);
-            if models.is_empty() {
-                println!("No eligible models with verified included-allowance-only access.");
-            } else {
-                println!("Eligible signed-in models (select explicitly):");
-                for model in models {
-                    println!("  goshcoder workspace --subscription-model {model}");
-                }
+            for (mode, label) in [
+                (BillingMode::FreeApi, "Free API"),
+                (BillingMode::Subscription, "Subscription"),
+                (BillingMode::PaidApi, "Paid API"),
+                (BillingMode::Mixed, "Mixed"),
+            ] {
+                let count = discovery_models(&catalog, mode).len();
+                println!("{label}: {count} eligible configured models");
             }
-            println!("No API keys, external coding agents or metered fallback in this workspace.");
+            println!(
+                "Configure credentials with existing GoshCoder auth commands. No silent metered fallback or external coding agents in this workspace."
+            );
             Ok(())
         }
         [command, provider] if command == "login" && subscription_login_allowed(provider) => {
@@ -3696,7 +3704,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_guidance_preserves_subscription_only_setup() {
+    fn installer_guidance_describes_explicit_billing_selection() {
         for installer in [
             include_str!("../install.sh"),
             include_str!("../install.ps1"),
@@ -3709,7 +3717,11 @@ mod tests {
             assert!(guidance.contains("https://chatgpt.com/settings/usage"));
             assert!(guidance.contains("keep app credit use off"));
             assert!(guidance.contains("app limit below 100%"));
-            assert!(guidance.contains("Production inference remains on hold"));
+            assert!(guidance.contains("Free API"));
+            assert!(guidance.contains("Paid API"));
+            assert!(guidance.contains("Mixed"));
+            assert!(guidance.contains("Subscription admission remains restricted"));
+            assert!(guidance.contains("explicit per-model approval"));
             assert!(guidance.contains("does not activate credentials or authorize paid fallback"));
             for forbidden in [
                 "auth set",

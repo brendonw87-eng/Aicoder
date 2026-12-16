@@ -333,8 +333,9 @@ suggest_path
 printf '\n%sNext steps%s\n' "$C_BOLD" "$C_OFF"
 printf '  %s1.%s open graphical setup: %sgoshcoder workspace --graphical-setup%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
 printf '      Open the private localhost URL printed in the terminal.\n'
-printf '  %s2.%s review subscription setup: %sgoshcoder workspace setup%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
+printf '  %s2.%s review billing setup: %sgoshcoder workspace setup%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
 printf '      Manage ChatGPT usage: https://chatgpt.com/settings/usage\n'
 printf '      For eligible personal plans, keep app credit use off and set the app limit below 100%%.\n'
-printf '  Production inference remains on hold pending verified included-allowance admission.\n'
+printf '  Free API: named zero-cost routes only. Paid API and Mixed require explicit per-model approval.\n'
+printf '  Subscription admission remains restricted to verified included-allowance access.\n'
 printf '  Setup does not activate credentials or authorize paid fallback.\n'
