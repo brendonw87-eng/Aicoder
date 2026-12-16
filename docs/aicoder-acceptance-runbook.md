@@ -4,7 +4,9 @@ This is a development-preview checklist, not a release or a claim of physical
 device or real-provider acceptance. Keep main and both draft PRs unmerged.
 No live credential activation or inference during development. Preparation and
 credential-empty setup inspection are authorized; the provider-dependent steps
-below are conditional on a separate, explicit owner acceptance authorization.
+below are conditional on the specific authorized scope and safe account preflight.
+
+**Owner acceptance authorization (2026-12-16 AEST):** the owner explicitly authorized final real-provider acceptance using only `openrouter/google/gemma-4-26b-a4b-it:free` and `openrouter/google/gemma-4-31b-it:free` via the normal OpenRouter API key mechanism, zero monetary spend, no credit purchases and no paid fallback. This is a tightly scoped acceptance authorization, not authorization for other routes, metered inference, subscription activation, or autonomous release/merge. Account preflight (Free plan, no purchased credits/payment method/auto top-up/BYOK; current zero prices and remaining allowance), isolated credentials, usage/balance evidence and physical-device steps remain mandatory. Only the owner enters the key locally; never request it in chat or persist it in Git. No account/key/inference or physical test was executed in this checkpoint. Follow the runbook and stop on ambiguity or charge.
 
 ## A. Credential-empty Windows workstation check
 
@@ -86,7 +88,7 @@ a real model works or replace the hosted script-installation evidence. The exact
 rejection and credential-empty four-mode and Free API-only setup evidence in
 [49762306872](https://github.com/brendonw87-eng/Aicoder-validation/actions/runs/49762306872). Do not repeat this check solely to increase counts.
 
-## B. Physical iPhone access — provider-dependent, not yet authorized
+## B. Physical iPhone access — provider-dependent and preflight-gated
 
 The production workspace requires an eligible model to start. Mock-browser
 and lease tests prove mechanics, not physical iPhone access. Do not bypass
@@ -128,7 +130,7 @@ HTTP port directly through a firewall/router, or publish the workspace URL.
   Record iOS/browser version, success or precise failure and revocation results,
   not private device URLs, SSH credentials or host addresses.
 
-## C. Real-provider and product acceptance — separate authorization required
+## C. Real-provider and product acceptance — exact owner-authorized scope
 
 No accounts, keys, credits, subscriptions or inference are to be activated
 during development. Before real acceptance, obtain owner approval for an exact
