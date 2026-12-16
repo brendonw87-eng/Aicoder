@@ -2980,7 +2980,7 @@ fn subscription_login_allowed(provider: &str) -> bool {
             == crate::advisor::BillingKind::Subscription
 }
 
-const SETUP_PAGE: &str = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Aicoder setup</title><style>body{font:16px system-ui;max-width:44rem;margin:3rem auto;padding:1rem}select,button{font:inherit;padding:.7rem;max-width:100%}label{display:block;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Welcome to Aicoder</h1><p>Choose an existing authenticated subscription model. No API keys or metered fallback.</p><p>If no models appear, run <code>goshcoder workspace setup</code> in a terminal and follow the existing OAuth login instructions, then refresh.</p><label for="model">Subscription model</label><select id="model"><option value="">Choose a model</option></select><button id="choose" disabled>Open workspace</button><p id="status" role="status"></p><script>
+const SETUP_PAGE: &str = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Aicoder setup</title><style>body{font:16px system-ui;max-width:44rem;margin:3rem auto;padding:1rem}select,button{font:inherit;padding:.7rem;max-width:100%}label{display:block;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Welcome to Aicoder</h1><p>Choose an existing authenticated subscription model. No API keys or metered fallback.</p><p>If no eligible models appear, Aicoder is holding model access until included-allowance-only access is verified. For eligible personal ChatGPT accounts, review <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">ChatGPT usage settings</a>: keep app credit use off and set the registered app limit below 100% where available. These settings do not unlock Aicoder or activate credentials.</p><label for="model">Subscription model</label><select id="model"><option value="">Choose a model</option></select><button id="choose" disabled>Open workspace</button><p id="status" role="status"></p><script>
 const token=location.hash.slice(1);history.replaceState(null,"",location.pathname);
 const model=document.getElementById("model"),choose=document.getElementById("choose"),status=document.getElementById("status");
 async function request(body){const r=await fetch("/chat",{method:"POST",headers:{"Content-Type":"text/plain;charset=UTF-8","X-Aicoder-Token":token},body,credentials:"omit",redirect:"error",cache:"no-store"});if(!r.ok)throw Error("Setup request rejected");return r.json();}
@@ -3132,16 +3132,31 @@ fn graphical_workspace_setup_with(
     Ok(())
 }
 
+fn setup_login_guidance(providers: &[&str]) -> String {
+    if providers.is_empty() {
+        return [
+            "Provider sign-in remains disabled pending included-allowance verification.",
+            "Review ChatGPT usage settings: https://chatgpt.com/settings/usage",
+            "For eligible personal plans, keep app credit use off and the app limit below 100% where available.",
+            "These settings do not unlock Aicoder or activate credentials.",
+        ]
+        .join("\n");
+    }
+    format!(
+        "Sign in using: goshcoder workspace setup login <provider>\n  {}",
+        providers.join("\n  ")
+    )
+}
+
 fn workspace_setup(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args {
         [] => {
             println!("Aicoder subscription-only setup");
-            println!("Sign in using: goshcoder workspace setup login <provider>");
-            for provider in crate::oauth::implemented_provider_ids() {
-                if subscription_login_allowed(provider) {
-                    println!("  {provider}");
-                }
-            }
+            let providers: Vec<_> = crate::oauth::implemented_provider_ids()
+                .into_iter()
+                .filter(|provider| subscription_login_allowed(provider))
+                .collect();
+            println!("{}", setup_login_guidance(&providers));
             let catalog = crate::catalog::Catalog::with_default_credentials()?;
             let models = council_models(&catalog);
             if models.is_empty() {
@@ -3364,6 +3379,26 @@ mod tests {
         ] {
             assert!(setup_selection(invalid, &models).is_none());
         }
+    }
+
+    #[test]
+    fn setup_usage_guidance_does_not_grant_model_admission() {
+        assert!(SETUP_PAGE.contains("https://chatgpt.com/settings/usage"));
+        assert!(SETUP_PAGE.contains(r#"target="_blank" rel="noopener noreferrer""#));
+        assert!(SETUP_PAGE.contains("keep app credit use off"));
+        assert!(SETUP_PAGE.contains("app limit below 100%"));
+        assert!(SETUP_PAGE.contains("do not unlock Aicoder or activate credentials"));
+        assert!(!SETUP_PAGE.contains("follow the existing OAuth login instructions"));
+        let guidance = setup_login_guidance(&[]);
+        assert!(guidance.contains("https://chatgpt.com/settings/usage"));
+        assert!(guidance.contains("keep app credit use off"));
+        assert!(guidance.contains("app limit below 100%"));
+        assert!(guidance.contains("do not unlock Aicoder or activate credentials"));
+        assert!(!guidance.contains("workspace setup login"));
+        assert!(setup_login_guidance(&["fixture"]).contains("workspace setup login <provider>"));
+        assert!(setup_selection(r#"{"model":"openai/model","confirm":true}"#, &[]).is_none());
+        assert!(!subscription_login_allowed("openai"));
+        assert!(workspace_setup(&["login".into(), "openai".into()]).is_err());
     }
 
     #[test]
